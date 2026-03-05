@@ -27,6 +27,18 @@ agent_loop :: proc(a: ^Agent) {
         }
 
         fmt.printf("[Core] Nova msg: %s\n", msg.content)
+        
+        // Comando especial para retornar ao modo bootstrap
+        if strings.has_prefix(msg.content, "/bootstrap") {
+            a.is_first_run = true
+            fmt.println("[Core] Modo Bootstrap reativado manualmente pelo usuário.")
+            a.channel.send(a.channel.data, agnt_types.Message{
+                role = .Assistant,
+                content = "Comando recebido. Modo Bootstrap reativado! Como posso ajudar na configuração da minha identidade?",
+                timestamp = time.now(),
+            })
+            continue
+        }
 
         // Controle de mensagens temporárias para este ciclo
         temp_msgs_count := 0
