@@ -138,18 +138,24 @@ interactive_setup :: proc() {
         if len(free_models) > 0 {
             fmt.println("Modelos gratuitos encontrados:")
             fmt.println("0. Manter padrão (openrouter/free)")
+            fmt.println("m. Manual (Digitar nome de modelo pago ou específico)")
             for m, i in free_models {
                 fmt.printf("%d. %s\n", i + 1, m.name)
             }
             fmt.print("Escolha um modelo: ")
             m_choice_str := read_line_stdin()
             if len(m_choice_str) > 0 {
-                m_choice, m_ok := strconv.parse_int(m_choice_str)
-                if m_ok && m_choice > 0 && m_choice <= len(free_models) {
-                    new_model = strings.clone(free_models[m_choice - 1].id)
-                    fmt.printf("Selecionado: %s\n", new_model)
-                } else if m_ok && m_choice == 0 {
-                    new_model = "openrouter/free"
+                if m_choice_str == "m" {
+                    fmt.print("Digite o ID do modelo (ex: anthropic/claude-3.5-sonnet): ")
+                    new_model = read_line_stdin()
+                } else {
+                    m_choice, m_ok := strconv.parse_int(m_choice_str)
+                    if m_ok && m_choice > 0 && m_choice <= len(free_models) {
+                        new_model = strings.clone(free_models[m_choice - 1].id)
+                        fmt.printf("Selecionado: %s\n", new_model)
+                    } else if m_ok && m_choice == 0 {
+                        new_model = "openrouter/free"
+                    }
                 }
             }
         }
