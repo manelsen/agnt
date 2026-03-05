@@ -1,4 +1,4 @@
-# GEMINI.md - Project Context: Agnt
+# GEMINI.md - Project Context: Agnt 🔨
 
 ## Project Overview
 **Agnt** is a minimalist AI agent CLI tool written in the Odin programming language. It follows a modular, hexagonal (ports and adapters) architecture, designed to be extensible for different communication channels and AI backend providers.
@@ -37,15 +37,15 @@ As an Odin project, it is managed using the `odin` compiler.
   *Currently, no automated tests are identified in the source directory.*
 
 ## Configuration
-The agent requires API keys to interact with services.
+The agent manages settings and state in a centralized location:
 
-- **`.env` File Support:** The project automatically loads variables from a `.env` file in the root directory.
-- **`ZAI_API_KEY`**: Required for the LLM provider.
-- **`TELEGRAM_TOKEN`**: If provided, the agent will use the Telegram channel instead of the CLI.
+- **Global Config Path:** `~/.agnt/config/` (contains `.env`).
+- **Workspace Path:** `~/.agnt/workspace/` (contains memory files like `IDENTITY.md`, `SOUL.md`, and `BOOTSTRAP.md`).
+- **Local Override:** A `.env` file in the project root will still override global settings.
 
 ## Development Conventions
 - **Mandatory Compilation:** After ANY code modification, you MUST run `odin build src` to verify and fix compilation errors immediately. Never assume a change is correct without verification from the compiler.
-- **Configuration Management:** Use the `config` package to access environment variables. It prioritizes values from the `.env` file and falls back to system environment variables.
+- **Configuration Management:** Use the `config` package to access environment variables. Use `config.get_config_path()` and `config.get_workspace_path()` to interact with these directories.
 - **Memory Management:** Be mindful of Odin's manual memory management. Ensure that `[dynamic]` arrays and cloned strings are appropriately handled (using `defer delete()` where applicable).
 - **Provider Implementation:** The Z-AI provider currently uses `os.process_exec` to call `curl`. When adding new providers, prefer native Odin libraries if available, or maintain this pattern if external dependencies like `curl` are acceptable.
 - **Odin Conventions:** Follow standard Odin naming conventions (snake_case for procedures and variables, PascalCase for types).

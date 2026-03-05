@@ -15,9 +15,12 @@ bootstrap_docs := [?]string{
 }
 
 bootstrap_memory :: proc(m: ^Memory) -> bool {
-    fmt.println("[Bootstrap] Inicializando memória a partir de arquivos .md...")
+    fmt.printf("[Bootstrap] Inicializando memória a partir de %s...\n", m.workspace_path)
     
-    is_first_run := os.exists("BOOTSTRAP.md")
+    bootstrap_path := strings.concatenate({m.workspace_path, "/BOOTSTRAP.md"}, context.allocator)
+    defer delete(bootstrap_path)
+    
+    is_first_run := os.exists(bootstrap_path)
     
     count := 0
     for doc in bootstrap_docs {

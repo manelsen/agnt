@@ -25,7 +25,7 @@ Message_JSON :: struct {
 Request_JSON :: struct {
     model:       string,
     messages:    [dynamic]Message_JSON,
-    tools:       [dynamic]Tool_Spec_JSON,
+    // Removido tools daqui para build manual e seguro do JSON final
     tool_choice: string,
 }
 

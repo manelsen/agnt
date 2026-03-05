@@ -21,11 +21,13 @@ Memory_Entry :: struct {
 
 Memory :: struct {
     entries: [dynamic]Memory_Entry,
+    workspace_path: string,
 }
 
-memory_init :: proc() -> Memory {
+memory_init :: proc(workspace: string) -> Memory {
     return Memory {
         entries = make([dynamic]Memory_Entry),
+        workspace_path = strings.clone(workspace),
     }
 }
 
@@ -64,7 +66,10 @@ memory_recall :: proc(m: ^Memory, query: string, limit: int = 5) -> [dynamic]Mem
 }
 
 memory_load_file :: proc(m: ^Memory, filename: string, category: Memory_Category) -> bool {
-    data, ok := os.read_entire_file(filename, context.allocator)
+    path := strings.concatenate({m.workspace_path, "/", filename}, context.allocator)
+    defer delete(path)
+
+    data, ok := os.read_entire_file(path, context.allocator)
     if ok != 0 {
         return false
     }

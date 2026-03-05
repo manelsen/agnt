@@ -55,6 +55,7 @@ agent_loop :: proc(a: ^Agent) {
                 role = .System,
                 content = "DIRETRIZ DE MEMÓRIA: Seja proativo. Sempre que aprender um fato novo, use 'remember'. Sempre que identificar uma relação entre entidades (pessoas, lugares, conceitos), use 'connect' para mapear seu mapa mental. Não peça permissão.",
                 timestamp = time.now(),
+                tool_calls = make([dynamic]agnt_types.Tool_Call),
             }
             append(&a.session.messages, memory_meta)
             temp_msgs_count += 1
@@ -62,19 +63,44 @@ agent_loop :: proc(a: ^Agent) {
             // 1. Injeção de Instruções de Bootstrap (omitida para brevidade ...)
 
             // 2. Busca fatos relevantes na memória (MD, SQLite e GRAFO)
-            last_msg := a.session.messages[len(a.session.messages)-1]
-            if last_msg.role == .User {
-                mem_results := memory_recall(a.memory, last_msg.content, 3)
+            // Corrigido: Busca memória baseada na mensagem atual do usuário (msg)
+            if msg.role == .User {
+                mem_results := memory_recall(a.memory, msg.content, 3)
                 defer delete(mem_results)
 
-                db_results := memory_db_recall(a.persistent_memory, last_msg.content)
-                defer delete(db_results)
+                if a.persistent_memory != nil {
+                    db_results := memory_db_recall(a.persistent_memory, msg.content)
+                    defer delete(db_results)
 
-                // NOVO: Busca no Grafo (Relações)
-                graph_results := memory_db_trace(a.persistent_memory, last_msg.content)
-                defer delete(graph_results)
+                    // NOVO: Busca no Grafo (Relações)
+                    graph_results := memory_db_trace(a.persistent_memory, msg.content)
+                    defer delete(graph_results)
 
-                if len(mem_results) > 0 || len(db_results) > 0 || len(graph_results) > 0 {
+                    if len(mem_results) > 0 || len(db_results) > 0 || len(graph_results) > 0 {
+                        context_msg_buf := strings.builder_make(context.allocator)
+                        defer strings.builder_destroy(&context_msg_buf)
+
+                        strings.write_string(&context_msg_buf, "Contexto relevante da memória:\n")
+                        for entry in mem_results {
+                            fmt.sbprintf(&context_msg_buf, "- [Static] %s: %s\n", entry.key, entry.content)
+                        }
+                        for entry in db_results {
+                            fmt.sbprintf(&context_msg_buf, "- [Learned] %s: %s\n", entry.key, entry.content)
+                        }
+                        for rel in graph_results {
+                            fmt.sbprintf(&context_msg_buf, "- [Relation] %s\n", rel)
+                        }
+
+                        system_context := agnt_types.Message {
+                            role = .System,
+                            content = strings.clone(strings.to_string(context_msg_buf)),
+                            timestamp = time.now(),
+                            tool_calls = make([dynamic]agnt_types.Tool_Call),
+                        }
+                        append(&a.session.messages, system_context)
+                        temp_msgs_count += 1
+                    }
+                } else if len(mem_results) > 0 {
                     context_msg_buf := strings.builder_make(context.allocator)
                     defer strings.builder_destroy(&context_msg_buf)
 
@@ -82,17 +108,12 @@ agent_loop :: proc(a: ^Agent) {
                     for entry in mem_results {
                         fmt.sbprintf(&context_msg_buf, "- [Static] %s: %s\n", entry.key, entry.content)
                     }
-                    for entry in db_results {
-                        fmt.sbprintf(&context_msg_buf, "- [Learned] %s: %s\n", entry.key, entry.content)
-                    }
-                    for rel in graph_results {
-                        fmt.sbprintf(&context_msg_buf, "- [Relation] %s\n", rel)
-                    }
 
                     system_context := agnt_types.Message {
                         role = .System,
-                        content = strings.to_string(context_msg_buf),
+                        content = strings.clone(strings.to_string(context_msg_buf)),
                         timestamp = time.now(),
+                        tool_calls = make([dynamic]agnt_types.Tool_Call),
                     }
                     append(&a.session.messages, system_context)
                     temp_msgs_count += 1
@@ -103,10 +124,10 @@ agent_loop :: proc(a: ^Agent) {
             reply, success := a.provider.complete(a.provider.data, a.session, a.tools[:])
 
             // 4. Limpa mensagens temporárias deste turno
-            for i := 0; i < temp_msgs_count; i += 1 {
-                ordered_remove(&a.session.messages, len(a.session.messages) - 2 - i) // Remove as mensagens injetadas antes da última
+            for _ in 0..<temp_msgs_count {
+                m := pop(&a.session.messages)
+                delete(m.tool_calls) // Limpar apenas o array dinâmico, não o conteúdo string que pode ser literal ou compartilhado
             }
-
             if !success {
                 fmt.println("[Core Error] Falha na resposta do LLM.")
                 break
@@ -131,6 +152,7 @@ agent_loop :: proc(a: ^Agent) {
                                 content = result.success ? result.output : result.error,
                                 tool_call_id = tc.id,
                                 timestamp = time.now(),
+                                tool_calls = make([dynamic]agnt_types.Tool_Call),
                             }
                             append(&a.session.messages, tool_msg)
                             tool_found = true
@@ -144,6 +166,7 @@ agent_loop :: proc(a: ^Agent) {
                             content = "Erro: Ferramenta não encontrada.",
                             tool_call_id = tc.id,
                             timestamp = time.now(),
+                            tool_calls = make([dynamic]agnt_types.Tool_Call),
                         })
                     }
                 }

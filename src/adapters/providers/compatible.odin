@@ -36,29 +36,41 @@ compatible_complete :: proc(self: rawptr, session: ^agnt_types.Session, tools: [
         append(&req_json.messages, m_json)
     }
 
-    // Adiciona Tools à requisição
+    body_base, marshal_err := json.marshal(req_json)
+    if marshal_err != nil {
+        fmt.println("[Compat Error] Falha ao serializar requisição JSON base:", marshal_err)
+        return {}, false
+    }
+    defer delete(body_base)
+
+    // Build final do JSON (Injetando ferramentas manualmente para segurança)
+    final_body_buf := strings.builder_make(context.allocator)
+    defer strings.builder_destroy(&final_body_buf)
+
+    // Escreve a base (removendo o último '}' para injetar campos extras)
+    base_str := string(body_base)
+    strings.write_string(&final_body_buf, base_str[:len(base_str)-1])
+
     if len(tools) > 0 {
-        req_json.tools = make([dynamic]Tool_Spec_JSON)
-        defer delete(req_json.tools)
-        for t in tools {
-            params_val: json.Value
-            json.unmarshal(transmute([]byte)t.parameters_json, &params_val)
-            
-            append(&req_json.tools, Tool_Spec_JSON{
-                type = "function",
-                function = {
-                    name = t.name,
-                    description = t.description,
-                    parameters = params_val,
-                },
-            })
+        strings.write_string(&final_body_buf, `,"tools":[`)
+        for t, i in tools {
+            if i > 0 do strings.write_string(&final_body_buf, ",")
+            fmt.sbprintf(&final_body_buf, `{"type":"function","function":{"name":"%s","description":"%s","parameters":%s}}`, 
+                         t.name, t.description, t.parameters_json)
         }
+        strings.write_string(&final_body_buf, "]")
     }
 
-    body, _ := json.marshal(req_json)
-    defer delete(body)
+    // Fecha o JSON final
+    strings.write_string(&final_body_buf, "}")
+    
+    body := strings.to_string(final_body_buf)
+    // Nota: Aqui não precisamos de delete(body) pois o builder foi destruído mas strings.to_string retorna um pedaço do buffer interno do builder se for usado dessa forma. 
+    // Corrigido para garantir que o body seja uma string clonada antes da destruição do builder:
+    final_payload := strings.clone(body)
+    defer delete(final_payload)
 
-    if write_err := os.write_entire_file("compat_req.json", body); write_err != 0 {
+    if write_err := os.write_entire_file("compat_req.json", transmute([]byte)final_payload); write_err != 0 {
         fmt.println("[Compat Error] Falha ao escrever compat_req.json:", write_err)
         return {}, false
     }

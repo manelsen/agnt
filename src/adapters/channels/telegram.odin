@@ -191,6 +191,7 @@ telegram_poll :: proc(self: rawptr) -> (agnt_types.Message, bool) {
         role = .User,
         content = strings.clone(update.message.text),
         timestamp = time.now(),
+        tool_calls = make([dynamic]agnt_types.Tool_Call),
     }
 
     return msg, true
