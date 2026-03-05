@@ -56,7 +56,11 @@ main :: proc() {
         channel = channels.make_cli_channel("Agnt> ")
     }
 
-    z_ai_provider := providers.make_z_ai_provider(api_key, "glm-4.7")
+    // Obtém modelo padrão
+    model, model_ok := config.get_env("DEFAULT_MODEL")
+    if !model_ok do model = "glm-4.7"
+
+    z_ai_provider := providers.make_z_ai_provider(api_key, model)
 
     // Inicialização da Memória
     workspace := config.get_workspace_path()

@@ -45,47 +45,58 @@ get_config_path :: proc() -> string {
 
 interactive_setup :: proc() {
     fmt.println("\n--- 🔨 Agnt Setup Interativo ---")
-    fmt.println("Vamos configurar seu ambiente global em:", _config_path)
+    fmt.println("Configurações em:", _config_path)
 
-    env_path := strings.concatenate({_config_path, "/.env"}, context.allocator)
-    defer delete(env_path)
+    // Status atual
+    zai_val, zai_ok := get_env("ZAI_API_KEY")
+    tg_val, tg_ok := get_env("TELEGRAM_TOKEN")
+    model_val, model_ok := get_env("DEFAULT_MODEL")
+    if !model_ok do model_val = "glm-4.7"
 
-    // Se já existe, pergunta se quer sobrescrever
-    if os.exists(env_path) {
-        fmt.print("O arquivo .env já existe. Sobrescrever? (s/N): ")
-        buf: [16]byte
-        n, _ := os.read(os.stdin, buf[:])
-        res := strings.trim_space(string(buf[:n]))
-        if strings.to_lower(res) != "s" {
-            fmt.println("Setup cancelado.")
-            return
-        }
+    fmt.println("\nStatus atual:")
+    fmt.printf("- Z.ai API Key:     %s\n", zai_ok ? "[OK] (Provedor Ativo)" : "[Vazio]")
+    fmt.printf("- Telegram Token:   %s\n", tg_ok ? "[OK] (Canal Ativo)" : "[Vazio]")
+    fmt.printf("- Modelo Padrão:    %s\n", model_val)
+
+    fmt.print("\nDeseja alterar as configurações? (s/N): ")
+    if strings.to_lower(read_line_stdin()) != "s" {
+        fmt.println("Setup finalizado sem alterações.")
+        return
     }
 
-    // Coleta de chaves
-    fmt.print("Digite sua ZAI_API_KEY: ")
-    zai_key := read_line_stdin()
+    // Coleta de chaves (mantém atual se deixar vazio)
+    fmt.printf("Digite sua ZAI_API_KEY [%s]: ", zai_ok ? "MANTENDO" : "OBRIGATÓRIO")
+    new_zai := read_line_stdin()
+    if len(new_zai) == 0 && zai_ok do new_zai = zai_val
     
-    fmt.print("Digite seu TELEGRAM_TOKEN (opcional, deixe vazio para CLI): ")
-    tg_token := read_line_stdin()
+    fmt.printf("Digite seu TELEGRAM_TOKEN [%s]: ", tg_ok ? "MANTENDO" : "OPCIONAL")
+    new_tg := read_line_stdin()
+    if len(new_tg) == 0 && tg_ok do new_tg = tg_val
+
+    fmt.printf("Qual modelo deseja usar? (Enter = %s): ", model_val)
+    new_model := read_line_stdin()
+    if len(new_model) == 0 do new_model = model_val
 
     // Monta o conteúdo do .env
     sb := strings.builder_make(context.allocator)
     defer strings.builder_destroy(&sb)
 
-    fmt.sbprintf(&sb, "ZAI_API_KEY=\"%s\"\n", zai_key)
-    if len(tg_token) > 0 {
-        fmt.sbprintf(&sb, "TELEGRAM_TOKEN=\"%s\"\n", tg_token)
+    fmt.sbprintf(&sb, "ZAI_API_KEY=\"%s\"\n", new_zai)
+    fmt.sbprintf(&sb, "DEFAULT_MODEL=\"%s\"\n", new_model)
+    if len(new_tg) > 0 {
+        fmt.sbprintf(&sb, "TELEGRAM_TOKEN=\"%s\"\n", new_tg)
     }
 
     // Salva o arquivo
+    env_path := strings.concatenate({_config_path, "/.env"}, context.allocator)
+    defer delete(env_path)
+    
     err := os.write_entire_file(env_path, transmute([]byte)strings.to_string(sb))
     if err == 0 {
-        fmt.println("\n✅ Configuração salva com sucesso em:", env_path)
-        // Recarrega as chaves na memória
+        fmt.println("\n✅ Configuração salva com sucesso!")
         load_env_file(env_path)
     } else {
-        fmt.printf("\n❌ Erro ao salvar configuração: %d\n", err)
+        fmt.printf("\n❌ Erro ao salvar: %d\n", err)
     }
 }
 
