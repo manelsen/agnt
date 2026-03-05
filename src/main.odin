@@ -9,6 +9,7 @@ import "agnt_ports"
 import "config"
 import "adapters/channels"
 import "adapters/providers"
+import "adapters/tools"
 
 main :: proc() {
     fmt.println("--- 🔨 Agnt v0.1 (Odin) ---")
@@ -71,11 +72,16 @@ main :: proc() {
     // Bootstrap inicial a partir de .md
     is_first_run := agnt_core.bootstrap_memory(&memory)
 
+    // Ferramentas (Tools)
+    workspace_tools := tools.make_workspace_tools(workspace)
+    defer delete(workspace_tools)
+
     agnt := agnt_core.Agent {
         session  = &session,
         channel  = channel,
         provider = provider,
         memory   = &memory,
+        tools    = workspace_tools,
         is_first_run = is_first_run,
     }
 

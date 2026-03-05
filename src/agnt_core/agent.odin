@@ -11,6 +11,7 @@ Agent :: struct {
     provider: agnt_ports.Provider,
     channel:  agnt_ports.Channel,
     memory:   ^Memory,
+    tools:    [dynamic]agnt_ports.Tool,
     is_first_run: bool,
 }
 
@@ -27,7 +28,7 @@ agent_loop :: proc(a: ^Agent) {
         }
 
         fmt.printf("[Core] Nova msg: %s\n", msg.content)
-        
+
         // Comando especial para retornar ao modo bootstrap
         if strings.has_prefix(msg.content, "/bootstrap") {
             a.is_first_run = true
@@ -40,75 +41,117 @@ agent_loop :: proc(a: ^Agent) {
             continue
         }
 
-        // Controle de mensagens temporárias para este ciclo
-        temp_msgs_count := 0
-
-        // 1. Injeção de Instruções de Bootstrap
-        if a.is_first_run {
-            bootstrap_content := ""
-            for entry in a.memory.entries {
-                if entry.key == "BOOTSTRAP.md" {
-                    bootstrap_content = entry.content
-                    break
-                }
-            }
-
-            if len(bootstrap_content) > 0 {
-                bootstrap_instr := agnt_types.Message {
-                    role = .System,
-                    content = fmt.tprintf("REGRAS DE IDENTIDADE (BOOTSTRAP):\n\n%s\n\nSiga estas instruções para descobrir quem você é.", bootstrap_content),
-                    timestamp = time.now(),
-                }
-                // Prepend ou Append? Se for a primeira mensagem, Prepend é melhor.
-                // Por simplicidade e histórico, vamos de append no início do ciclo.
-                append(&a.session.messages, bootstrap_instr)
-                temp_msgs_count += 1
-            }
-        }
-
-        // 2. Busca fatos relevantes na memória e injeta contexto
-        results := memory_recall(a.memory, msg.content, 3)
-        defer delete(results)
-
-        if len(results) > 0 {
-            context_msg_buf := strings.builder_make(context.allocator)
-            defer strings.builder_destroy(&context_msg_buf)
-
-            strings.write_string(&context_msg_buf, "Contexto relevante da memória:\n")
-            for entry in results {
-                fmt.sbprintf(&context_msg_buf, "- %s: %s\n", entry.key, entry.content)
-            }
-
-            system_context := agnt_types.Message {
-                role = .System,
-                content = strings.to_string(context_msg_buf),
-                timestamp = time.now(),
-            }
-            append(&a.session.messages, system_context)
-            temp_msgs_count += 1
-        }
-
-        // 3. Adiciona a mensagem do usuário
+        // Adiciona a mensagem do usuário à sessão
         append(&a.session.messages, msg)
 
-        // 4. Solicita resposta do LLM
-        reply, success := a.provider.complete(a.provider.data, a.session)
+        // Loop de processamento (incluindo possíveis chamadas de ferramentas)
+        for {
+            // Controle de mensagens temporárias para este ciclo
+            temp_msgs_count := 0
 
-        // 5. Remove as mensagens temporárias (Bootstrap e Contexto) ANTES de processar a resposta
-        // Fazemos isso para que o histórico persistente contenha apenas conversa real
-        for i := 0; i < temp_msgs_count; i += 1 {
-            // Remove as mensagens que inserimos nos passos 1 e 2
-            // Elas estão nas posições 0 até temp_msgs_count-1
-            ordered_remove(&a.session.messages, 0)
-        }
+            // 1. Injeção de Instruções de Bootstrap (apenas se a sessão for nova ou se quisermos reforçar)
+            if a.is_first_run {
+                bootstrap_content := ""
+                for entry in a.memory.entries {
+                    if entry.key == "BOOTSTRAP.md" {
+                        bootstrap_content = entry.content
+                        break
+                    }
+                }
 
-        if success {
+                if len(bootstrap_content) > 0 {
+                    bootstrap_instr := agnt_types.Message {
+                        role = .System,
+                        content = fmt.tprintf("REGRAS DE IDENTIDADE (BOOTSTRAP):\n\n%s\n\nSiga estas instruções para descobrir quem você é.", bootstrap_content),
+                        timestamp = time.now(),
+                    }
+                    append(&a.session.messages, bootstrap_instr)
+                    temp_msgs_count += 1
+                }
+            }
+
+            // 2. Busca fatos relevantes na memória e injeta contexto
+            last_msg := a.session.messages[len(a.session.messages)-1]
+            if last_msg.role == .User {
+                results := memory_recall(a.memory, last_msg.content, 3)
+                defer delete(results)
+
+                if len(results) > 0 {
+                    context_msg_buf := strings.builder_make(context.allocator)
+                    defer strings.builder_destroy(&context_msg_buf)
+
+                    strings.write_string(&context_msg_buf, "Contexto relevante da memória:\n")
+                    for entry in results {
+                        fmt.sbprintf(&context_msg_buf, "- %s: %s\n", entry.key, entry.content)
+                    }
+
+                    system_context := agnt_types.Message {
+                        role = .System,
+                        content = strings.to_string(context_msg_buf),
+                        timestamp = time.now(),
+                    }
+                    append(&a.session.messages, system_context)
+                    temp_msgs_count += 1
+                }
+            }
+
+            // 3. Solicita resposta do LLM
+            reply, success := a.provider.complete(a.provider.data, a.session, a.tools[:])
+
+            // 4. Limpa mensagens temporárias deste turno
+            for i := 0; i < temp_msgs_count; i += 1 {
+                ordered_remove(&a.session.messages, len(a.session.messages) - 2 - i) // Remove as mensagens injetadas antes da última
+            }
+
+            if !success {
+                fmt.println("[Core Error] Falha na resposta do LLM.")
+                break
+            }
+
+            // 5. Verifica se há Tool Calls
+            if len(reply.tool_calls) > 0 {
+                fmt.printf("[Core] IA solicitou %d tool calls.\n", len(reply.tool_calls))
+                append(&a.session.messages, reply)
+
+                for tc in reply.tool_calls {
+                    fmt.printf("[Core] Executando tool: %s(%s)\n", tc.function.name, tc.function.arguments)
+
+                    tool_found := false
+                    for t in a.tools {
+                        if t.name == tc.function.name {
+                            result := t.execute(t.data, tc.function.arguments)
+
+                            // Cria mensagem de resposta da tool
+                            tool_msg := agnt_types.Message {
+                                role = .Tool,
+                                content = result.success ? result.output : result.error,
+                                tool_call_id = tc.id,
+                                timestamp = time.now(),
+                            }
+                            append(&a.session.messages, tool_msg)
+                            tool_found = true
+                            break
+                        }
+                    }
+
+                    if !tool_found {
+                        append(&a.session.messages, agnt_types.Message {
+                            role = .Tool,
+                            content = "Erro: Ferramenta não encontrada.",
+                            tool_call_id = tc.id,
+                            timestamp = time.now(),
+                        })
+                    }
+                }
+                // Continua no loop para enviar os resultados de volta ao LLM
+                continue
+            }
+
+            // 6. Resposta final sem ferramentas
             fmt.printf("[Core] Resposta gerada: %s\n", reply.content)
             append(&a.session.messages, reply)
             a.channel.send(a.channel.data, reply)
-        } else {
-             fmt.println("[Core Error] Falha na resposta do LLM.")
+            break
         }
     }
 }
-

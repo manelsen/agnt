@@ -1,5 +1,6 @@
 package providers
 
+import "../../agnt_types"
 import "core:os"
 import "core:fmt"
 import "core:encoding/json"
@@ -9,7 +10,9 @@ import "core:strings"
 Completion_Response :: struct {
     choices: []struct {
         message: struct {
-            content: string,
+            role:       string,
+            content:    string,
+            tool_calls: []agnt_types.Tool_Call,
         },
     },
 }
@@ -20,8 +23,21 @@ Message_JSON :: struct {
 }
 
 Request_JSON :: struct {
-    model:    string,
-    messages: [dynamic]Message_JSON,
+    model:       string,
+    messages:    [dynamic]Message_JSON,
+    tools:       [dynamic]Tool_Spec_JSON,
+    tool_choice: string,
+}
+
+Tool_Spec_JSON :: struct {
+    type:     string,
+    function: Tool_Function_JSON,
+}
+
+Tool_Function_JSON :: struct {
+    name:        string,
+    description: string,
+    parameters:  json.Value,
 }
 
 // Lista de provedores conhecidos para facilitar o setup

@@ -14,7 +14,7 @@ Compatible_Provider :: struct {
     model:    string,
 }
 
-compatible_complete :: proc(self: rawptr, session: ^agnt_types.Session) -> (agnt_types.Message, bool) {
+compatible_complete :: proc(self: rawptr, session: ^agnt_types.Session, tools: []agnt_ports.Tool) -> (agnt_types.Message, bool) {
     s := cast(^Compatible_Provider)self
 
     req_json: Request_JSON
@@ -30,7 +30,29 @@ compatible_complete :: proc(self: rawptr, session: ^agnt_types.Session) -> (agnt
         case .Assistant: role_str = "assistant"
         case .Tool:      role_str = "tool"
         }
-        append(&req_json.messages, Message_JSON{role = role_str, content = msg.content})
+        
+        m_json := Message_JSON{role = role_str, content = msg.content}
+        // Nota: Idealmente aqui deveríamos enviar também os tool_calls anteriores se role == assistant
+        append(&req_json.messages, m_json)
+    }
+
+    // Adiciona Tools à requisição
+    if len(tools) > 0 {
+        req_json.tools = make([dynamic]Tool_Spec_JSON)
+        defer delete(req_json.tools)
+        for t in tools {
+            params_val: json.Value
+            json.unmarshal(transmute([]byte)t.parameters_json, &params_val)
+            
+            append(&req_json.tools, Tool_Spec_JSON{
+                type = "function",
+                function = {
+                    name = t.name,
+                    description = t.description,
+                    parameters = params_val,
+                },
+            })
+        }
     }
 
     body, _ := json.marshal(req_json)
@@ -97,10 +119,23 @@ compatible_complete :: proc(self: rawptr, session: ^agnt_types.Session) -> (agnt
 
     fmt.println("[Compat Provider] Resposta recebida com sucesso.")
 
+    resp_msg := resp_data.choices[0].message
     reply := agnt_types.Message {
         role = .Assistant,
-        content = strings.clone(resp_data.choices[0].message.content),
+        content = strings.clone(resp_msg.content),
         timestamp = time.now(),
+        tool_calls = make([dynamic]agnt_types.Tool_Call),
+    }
+
+    for tc in resp_msg.tool_calls {
+        append(&reply.tool_calls, agnt_types.Tool_Call {
+            id = strings.clone(tc.id),
+            type = strings.clone(tc.type),
+            function = {
+                name = strings.clone(tc.function.name),
+                arguments = strings.clone(tc.function.arguments),
+            },
+        })
     }
 
     return reply, true
