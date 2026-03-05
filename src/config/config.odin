@@ -49,12 +49,14 @@ interactive_setup :: proc() {
 
     // Status atual
     zai_val, zai_ok := get_env("ZAI_API_KEY")
+    or_val, or_ok := get_env("OPENROUTER_API_KEY")
     tg_val, tg_ok := get_env("TELEGRAM_TOKEN")
     model_val, model_ok := get_env("DEFAULT_MODEL")
     if !model_ok do model_val = "glm-4.7"
 
     fmt.println("\nStatus atual:")
     fmt.printf("- Z.ai API Key:     %s\n", zai_ok ? "[OK] (Provedor Ativo)" : "[Vazio]")
+    fmt.printf("- OpenRouter Key:   %s\n", or_ok ? "[OK] (Provedor Ativo)" : "[Vazio]")
     fmt.printf("- Telegram Token:   %s\n", tg_ok ? "[OK] (Canal Ativo)" : "[Vazio]")
     fmt.printf("- Modelo Padrão:    %s\n", model_val)
 
@@ -65,9 +67,13 @@ interactive_setup :: proc() {
     }
 
     // Coleta de chaves (mantém atual se deixar vazio)
-    fmt.printf("Digite sua ZAI_API_KEY [%s]: ", zai_ok ? "MANTENDO" : "OBRIGATÓRIO")
+    fmt.printf("Digite sua ZAI_API_KEY [%s]: ", zai_ok ? "MANTENDO" : "OPCIONAL")
     new_zai := read_line_stdin()
     if len(new_zai) == 0 && zai_ok do new_zai = zai_val
+
+    fmt.printf("Digite sua OPENROUTER_API_KEY [%s]: ", or_ok ? "MANTENDO" : "OPCIONAL")
+    new_or := read_line_stdin()
+    if len(new_or) == 0 && or_ok do new_or = or_val
     
     fmt.printf("Digite seu TELEGRAM_TOKEN [%s]: ", tg_ok ? "MANTENDO" : "OPCIONAL")
     new_tg := read_line_stdin()
@@ -81,7 +87,9 @@ interactive_setup :: proc() {
     sb := strings.builder_make(context.allocator)
     defer strings.builder_destroy(&sb)
 
-    fmt.sbprintf(&sb, "ZAI_API_KEY=\"%s\"\n", new_zai)
+    if len(new_zai) > 0 do fmt.sbprintf(&sb, "ZAI_API_KEY=\"%s\"\n", new_zai)
+    if len(new_or) > 0  do fmt.sbprintf(&sb, "OPENROUTER_API_KEY=\"%s\"\n", new_or)
+    
     fmt.sbprintf(&sb, "DEFAULT_MODEL=\"%s\"\n", new_model)
     if len(new_tg) > 0 {
         fmt.sbprintf(&sb, "TELEGRAM_TOKEN=\"%s\"\n", new_tg)

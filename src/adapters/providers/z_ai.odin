@@ -14,28 +14,10 @@ Z_AI_Provider :: struct {
     model:    string,
 }
 
-Message_JSON :: struct {
-    role:    string,
-    content: string,
-}
-
-Completion_Request :: struct {
-    model:    string,
-    messages: [dynamic]Message_JSON,
-}
-
-Completion_Response :: struct {
-    choices: []struct {
-        message: struct {
-            content: string,
-        },
-    },
-}
-
 z_ai_complete :: proc(self: rawptr, session: ^agnt_types.Session) -> (agnt_types.Message, bool) {
     s := cast(^Z_AI_Provider)self
     
-    req_json := Completion_Request {
+    req_json := Request_JSON {
         model = s.model,
         messages = make([dynamic]Message_JSON),
     }

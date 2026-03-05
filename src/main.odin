@@ -60,7 +60,21 @@ main :: proc() {
     model, model_ok := config.get_env("DEFAULT_MODEL")
     if !model_ok do model = "glm-4.7"
 
-    z_ai_provider := providers.make_z_ai_provider(api_key, model)
+    // Seleção de Provider (OpenRouter tem prioridade se a chave existir)
+    provider: agnt_ports.Provider
+    or_key, or_ok := config.get_env("OPENROUTER_API_KEY")
+    zai_key, zai_ok := config.get_env("ZAI_API_KEY")
+
+    if or_ok {
+        fmt.println("[Init] Usando OpenRouter Provider.")
+        provider = providers.make_openrouter_provider(or_key, model)
+    } else if zai_ok {
+        fmt.println("[Init] Usando Z-AI Provider.")
+        provider = providers.make_z_ai_provider(zai_key, model)
+    } else {
+        fmt.println("[Erro] Nenhum provider configurado (ZAI_API_KEY ou OPENROUTER_API_KEY).")
+        os.exit(1)
+    }
 
     // Inicialização da Memória
     workspace := config.get_workspace_path()
@@ -73,7 +87,7 @@ main :: proc() {
     agnt := agnt_core.Agent {
         session  = &session,
         channel  = channel,
-        provider = z_ai_provider,
+        provider = provider,
         memory   = &memory,
         is_first_run = is_first_run,
     }
