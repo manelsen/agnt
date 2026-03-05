@@ -14,14 +14,42 @@ Compatible_Provider :: struct {
     model:    string,
 }
 
-compatible_complete :: proc(self: rawptr, session: ^agnt_types.Session, tools: []agnt_ports.Tool) -> (agnt_types.Message, bool) {
+compatible_complete :: proc(self: rawptr, session: ^agnt_types.Session, tools: []agnt_ports.Tool, extra_system: []agnt_types.Message) -> (agnt_types.Message, bool) {
     s := cast(^Compatible_Provider)self
 
     req_json: Request_JSON
     req_json.model = s.model
     req_json.messages = make([dynamic]Message_JSON)
     defer delete(req_json.messages)
+    
+    // 1. Injeta mensagens de sistema extras no início
+    for msg in extra_system {
+        m_json := Message_JSON {
+            role = "system",
+            content = msg.content,
+        }
+        append(&req_json.messages, m_json)
+    }
 
+    // 2. Adiciona Tools à requisição se existirem (como strings placeholder)
+    if len(tools) > 0 {
+        req_json.tool_choice = "auto"
+        req_json.tools = make([dynamic]Tool_Spec_JSON)
+        defer delete(req_json.tools)
+
+        for t in tools {
+            append(&req_json.tools, Tool_Spec_JSON{
+                type = "function",
+                function = {
+                    name = t.name,
+                    description = t.description,
+                    parameters = "__AGNT_PARAMS_PLACEHOLDER__",
+                },
+            })
+        }
+    }
+
+    // 3. Adiciona o histórico da sessão
     for msg in session.messages {
         role_str: string
         switch msg.role {
@@ -31,8 +59,18 @@ compatible_complete :: proc(self: rawptr, session: ^agnt_types.Session, tools: [
         case .Tool:      role_str = "tool"
         }
         
-        m_json := Message_JSON{role = role_str, content = msg.content}
-        // Nota: Idealmente aqui deveríamos enviar também os tool_calls anteriores se role == assistant
+        m_json := Message_JSON {
+            role = role_str, 
+            tool_call_id = msg.tool_call_id,
+        }
+        
+        if len(msg.tool_calls) > 0 {
+            m_json.tool_calls = msg.tool_calls[:]
+            m_json.content = json.Null{}
+        } else {
+            m_json.content = msg.content
+        }
+        
         append(&req_json.messages, m_json)
     }
 
@@ -43,32 +81,18 @@ compatible_complete :: proc(self: rawptr, session: ^agnt_types.Session, tools: [
     }
     defer delete(body_base)
 
-    // Build final do JSON (Injetando ferramentas manualmente para segurança)
-    final_body_buf := strings.builder_make(context.allocator)
-    defer strings.builder_destroy(&final_body_buf)
-
-    // Escreve a base (removendo o último '}' para injetar campos extras)
-    base_str := string(body_base)
-    strings.write_string(&final_body_buf, base_str[:len(base_str)-1])
-
-    if len(tools) > 0 {
-        strings.write_string(&final_body_buf, `,"tools":[`)
-        for t, i in tools {
-            if i > 0 do strings.write_string(&final_body_buf, ",")
-            fmt.sbprintf(&final_body_buf, `{"type":"function","function":{"name":"%s","description":"%s","parameters":%s}}`, 
-                         t.name, t.description, t.parameters_json)
-        }
-        strings.write_string(&final_body_buf, "]")
+    // 4. Substituição manual dos placeholders de parâmetros pelo JSON bruto
+    // Isso evita o uso de json.Value que causa SEGV no marshal do Odin
+    final_payload := string(body_base)
+    for t in tools {
+        placeholder := `"parameters":"__AGNT_PARAMS_PLACEHOLDER__"`
+        target := fmt.tprintf(`"parameters":%s`, t.parameters_json)
+        
+        new_payload, _ := strings.replace(final_payload, placeholder, target, 1, context.allocator)
+        if final_payload != string(body_base) do delete(final_payload)
+        final_payload = new_payload
     }
-
-    // Fecha o JSON final
-    strings.write_string(&final_body_buf, "}")
-    
-    body := strings.to_string(final_body_buf)
-    // Nota: Aqui não precisamos de delete(body) pois o builder foi destruído mas strings.to_string retorna um pedaço do buffer interno do builder se for usado dessa forma. 
-    // Corrigido para garantir que o body seja uma string clonada antes da destruição do builder:
-    final_payload := strings.clone(body)
-    defer delete(final_payload)
+    defer if final_payload != string(body_base) do delete(final_payload)
 
     if write_err := os.write_entire_file("compat_req.json", transmute([]byte)final_payload); write_err != 0 {
         fmt.println("[Compat Error] Falha ao escrever compat_req.json:", write_err)
@@ -81,7 +105,6 @@ compatible_complete :: proc(self: rawptr, session: ^agnt_types.Session, tools: [
 
     fmt.printf("[Compat Provider] Solicitando completamento em %s (%s)...\n", s.api_base, s.model)
 
-    // Monta o comando curl com headers base
     cmd := make([dynamic]string, context.allocator)
     defer delete(cmd)
     
@@ -89,7 +112,6 @@ compatible_complete :: proc(self: rawptr, session: ^agnt_types.Session, tools: [
     append(&cmd, "-H", "Content-Type: application/json")
     append(&cmd, "-H", auth_header)
     
-    // Injeta headers específicos se for OpenRouter
     if strings.contains(s.api_base, "openrouter.ai") {
         append(&cmd, "-H", "HTTP-Referer: https://github.com/micelio/agnt")
         append(&cmd, "-H", "X-Title: Agnt (Odin)")
@@ -121,11 +143,13 @@ compatible_complete :: proc(self: rawptr, session: ^agnt_types.Session, tools: [
     unmarshal_err := json.unmarshal(stdout, &resp_data)
     if unmarshal_err != nil {
         fmt.println("[Compat Error] Falha ao parsear JSON:", unmarshal_err)
+        fmt.printf("[Debug Raw] %s\n", string(stdout))
         return {}, false
     }
 
     if len(resp_data.choices) == 0 {
         fmt.println("[Compat Error] Resposta sem choices")
+        fmt.printf("[Debug Raw] %s\n", string(stdout))
         return {}, false
     }
 

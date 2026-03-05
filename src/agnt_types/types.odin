@@ -20,13 +20,15 @@ Message :: struct {
     tool_call_id: string,
 }
 
+Tool_Function_Call :: struct {
+    name:      string `json:"name"`,
+    arguments: string `json:"arguments"`, // JSON string
+}
+
 Tool_Call :: struct {
-    id:        string,
-    type:      string, // Sempre "function" por enquanto
-    function: struct {
-        name:      string,
-        arguments: string, // JSON string
-    },
+    id:        string `json:"id"`,
+    type:      string `json:"type"`, // Sempre "function" por enquanto
+    function:  Tool_Function_Call `json:"function"`,
 }
 
 Session :: struct {

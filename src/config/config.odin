@@ -29,10 +29,16 @@ init :: proc() {
     // Tenta carregar .env do diretório de config
     env_in_config := strings.concatenate({_config_path, "/.env"}, context.allocator)
     defer delete(env_in_config)
-    load_env_file(env_in_config)
+    if os.exists(env_in_config) {
+        fmt.printf("[Config] Carregando config global: %s\n", env_in_config)
+        load_env_file(env_in_config)
+    }
     
     // Fallback/Override: Tenta carregar .env do diretório atual (projeto)
-    load_env_file(".env")
+    if os.exists(".env") {
+        fmt.println("[Config] AVISO: Sobrescrevendo com .env local do projeto.")
+        load_env_file(".env")
+    }
     
     fmt.printf("[Config] Config: %s | Workspace: %s\n", _config_path, _workspace_path)
 }
@@ -85,72 +91,133 @@ interactive_setup :: proc() {
         return
     }
 
-    fmt.println("\n[Seleção de Provedor]")
-    fmt.println("0. Personalizado (Digitar URL manual)")
-    for p, i in providers.known_providers {
-        fmt.printf("%d. %s\n", i + 1, p.display)
-    }
-    
-    fmt.print("Escolha uma opção (Enter para manter atual): ")
-    choice_str := read_line_stdin()
-    
+    // Variáveis de estado do setup
+    step := 0
     new_compat_base := compat_base
+    new_compat_key := compat_key
+    new_model := model_val
+    new_tg := tg_val
     selected_provider_name := ""
-    if len(choice_str) > 0 {
-        choice, ok := strconv.parse_int(choice_str)
-        if ok && choice > 0 && choice <= len(providers.known_providers) {
-            new_compat_base = providers.known_providers[choice - 1].url
-            selected_provider_name = providers.known_providers[choice - 1].name
-            fmt.printf("Selecionado: %s\n", providers.known_providers[choice - 1].display)
-        } else if ok && choice == 0 {
-            fmt.print("Digite a API_BASE manual (ex: https://api.openai.com/v1): ")
-            new_compat_base = read_line_stdin()
+    recommended_model := model_val
+
+    for step < 5 {
+        switch step {
+        case 0: // Seleção de Provedor
+            fmt.println("\n[Passo 1: Provedor]")
+            fmt.println("0. Personalizado (Digitar URL manual)")
+            for p, i in providers.known_providers {
+                fmt.printf("%d. %s\n", i + 1, p.display)
+            }
+            fmt.print("Escolha uma opção (Enter para manter, 'q' para sair): ")
+            choice_str := read_line_stdin()
+            
+            if choice_str == "q" do return
+            if len(choice_str) == 0 {
+                step += 1
+                continue
+            }
+
+            choice, ok := strconv.parse_int(choice_str)
+            if ok && choice > 0 && choice <= len(providers.known_providers) {
+                new_compat_base = providers.known_providers[choice - 1].url
+                selected_provider_name = providers.known_providers[choice - 1].name
+                recommended_model = providers.known_providers[choice - 1].default_model
+                fmt.printf("Selecionado: %s\n", providers.known_providers[choice - 1].display)
+                step += 1
+            } else if ok && choice == 0 {
+                fmt.print("Digite a API_BASE manual (ex: https://api.openai.com/v1): ")
+                new_compat_base = read_line_stdin()
+                selected_provider_name = "custom"
+                step += 1
+            }
+
+        case 1: // API Key
+            fmt.println("\n[Passo 2: API Key]")
+            suggested_key := new_compat_key
+            has_suggestion := len(new_compat_key) > 0
+
+            if selected_provider_name == "openrouter" && or_ok {
+                suggested_key = or_key
+                has_suggestion = true
+            } else if selected_provider_name == "zai" && zai_ok {
+                suggested_key = zai_key
+                has_suggestion = true
+            }
+
+            fmt.printf("Digite a API_KEY para este provedor [%s]: ", has_suggestion ? "Enter para manter, 'b' para voltar" : "OBRIGATÓRIO, 'b' para voltar")
+            input := read_line_stdin()
+            
+            if input == "b" {
+                step -= 1
+            } else {
+                if len(input) > 0 {
+                    new_compat_key = input
+                } else if !has_suggestion {
+                    fmt.println("API Key é obrigatória para este provedor.")
+                    continue
+                }
+                step += 1
+            }
+
+        case 2: // Seleção de Modelo
+            fmt.println("\n[Passo 3: Modelo]")
+            fmt.printf("Buscando modelos disponíveis em %s...\n", new_compat_base)
+            
+            models: [dynamic]providers.Provider_Model_Info
+            if selected_provider_name == "openrouter" {
+                models = providers.fetch_openrouter_free_models()
+            } else if len(new_compat_base) > 0 && len(new_compat_key) > 0 {
+                models = providers.fetch_generic_models(new_compat_base, new_compat_key)
+            }
+
+            model_choice := show_model_menu(models, recommended_model)
+            if model_choice == "back" {
+                step -= 1
+            } else if len(model_choice) > 0 {
+                new_model = model_choice
+                step += 1
+            } else {
+                // Se falhou o discovery ou deu enter vazio no manual
+                fmt.printf("Digite o ID do modelo manualmente (Enter = %s, 'b' para voltar): ", new_model)
+                input := read_line_stdin()
+                if input == "b" {
+                    step -= 1
+                } else {
+                    if len(input) > 0 do new_model = input
+                    step += 1
+                }
+            }
+
+        case 3: // Telegram
+            fmt.println("\n[Passo 4: Comunicação]")
+            fmt.printf("TELEGRAM_TOKEN (Opcional) [%s]: ", len(new_tg) > 0 ? "MANTENDO, 'b' para voltar" : "VAZIO, 'b' para voltar")
+            input := read_line_stdin()
+            if input == "b" {
+                step -= 1
+            } else {
+                if len(input) > 0 do new_tg = input
+                step += 1
+            }
+
+        case 4: // Confirmação Final
+            fmt.println("\n--- Resumo das Alterações ---")
+            fmt.printf("Provedor: %s\n", new_compat_base)
+            fmt.printf("Modelo:   %s\n", new_model)
+            fmt.printf("Telegram: %s\n", len(new_tg) > 0 ? "[Configurado]" : "[Vazio]")
+            fmt.print("\nSalvar estas configurações? (s/N/b para voltar): ")
+            confirm := strings.to_lower(read_line_stdin())
+            if confirm == "s" {
+                step += 1 // Vai para o salvamento
+            } else if confirm == "b" {
+                step -= 1
+            } else {
+                fmt.println("Setup cancelado.")
+                return
+            }
         }
     }
 
-    // Lógica inteligente para sugerir a melhor chave disponível
-    suggested_key := compat_key
-    has_suggestion := compat_key_ok
-
-    if selected_provider_name == "openrouter" && or_ok {
-        suggested_key = or_key
-        has_suggestion = true
-    } else if selected_provider_name == "zai" && zai_ok {
-        suggested_key = zai_key
-        has_suggestion = true
-    }
-
-    fmt.printf("Digite a API_KEY para este provedor [%s]: ", has_suggestion ? "Enter para MANTER ATUAL" : "OBRIGATÓRIO")
-    new_compat_key := read_line_stdin()
-    if len(new_compat_key) == 0 && has_suggestion do new_compat_key = suggested_key
-
-    // --- Seleção de Modelo (com Discovery) ---
-    fmt.printf("\nModelo Padrão (Enter = %s): ", model_val)
-    new_model := ""
-    
-    if selected_provider_name == "openrouter" {
-        fmt.println("\nBuscando modelos gratuitos do OpenRouter...")
-        models := providers.fetch_openrouter_free_models()
-        new_model = show_model_menu(models, "openrouter/free")
-    } else if selected_provider_name == "groq" && len(new_compat_key) > 0 {
-        fmt.println("\nBuscando modelos disponíveis no Groq...")
-        models := providers.fetch_groq_models(new_compat_key)
-        new_model = show_model_menu(models, "llama-3.3-70b-versatile")
-    }
-
-    if len(new_model) == 0 {
-        input := read_line_stdin()
-        if len(input) == 0 do new_model = model_val
-        else do new_model = input
-    }
-
-    // --- Canal (Telegram) ---
-    fmt.println("\n[Canais de Comunicação]")
-    fmt.printf("TELEGRAM_TOKEN (Opcional) [%s]: ", tg_ok ? "MANTENDO" : "VAZIO")
-    new_tg := read_line_stdin()
-    if len(new_tg) == 0 && tg_ok do new_tg = tg_val
-
-    // Monta o conteúdo do .env (Unificado)
+    // Salva o arquivo (Unificado)
     sb := strings.builder_make(context.allocator)
     defer strings.builder_destroy(&sb)
 
@@ -159,11 +226,9 @@ interactive_setup :: proc() {
     if len(new_tg) > 0          do fmt.sbprintf(&sb, "TELEGRAM_TOKEN=\"%s\"\n", new_tg)
     fmt.sbprintf(&sb, "DEFAULT_MODEL=\"%s\"\n", new_model)
     
-    // Preserva as chaves antigas apenas se o usuário as tiver, mas o Agnt usará a OPENAI_COMPATIBLE_*
     if zai_ok do fmt.sbprintf(&sb, "ZAI_API_KEY=\"%s\"\n", zai_key)
     if or_ok  do fmt.sbprintf(&sb, "OPENROUTER_API_KEY=\"%s\"\n", or_key)
 
-    // Salva o arquivo
     env_path := strings.concatenate({_config_path, "/.env"}, context.allocator)
     defer delete(env_path)
     
@@ -183,7 +248,7 @@ read_line_stdin :: proc() -> string {
     return strings.clone(strings.trim_space(string(buf[:n])))
 }
 
-// Auxiliar para mostrar menu de modelos e retornar o ID selecionado
+// Auxiliar para mostrar menu de modelos e retornar o ID selecionado (com paginação)
 show_model_menu :: proc(models: [dynamic]providers.Provider_Model_Info, default_id: string) -> string {
     defer {
         for m in models {
@@ -195,32 +260,55 @@ show_model_menu :: proc(models: [dynamic]providers.Provider_Model_Info, default_
 
     if len(models) == 0 do return ""
 
-    fmt.println("Modelos encontrados:")
-    fmt.printf("0. Manter padrão (%s)\n", default_id)
-    fmt.println("m. Manual (Digitar nome de modelo específico)")
-    for m, i in models {
-        fmt.printf("%d. %s\n", i + 1, m.name)
-    }
-    
-    fmt.print("Escolha um modelo: ")
-    choice_str := read_line_stdin()
-    if len(choice_str) == 0 do return ""
+    page_size := 10
+    current_page := 0
+    total_pages := (len(models) + page_size - 1) / page_size
 
-    if choice_str == "m" {
-        fmt.print("Digite o ID do modelo: ")
-        return read_line_stdin()
-    }
+    for {
+        fmt.printf("\n--- Modelos encontrados (Página %d/%d) ---\n", current_page + 1, total_pages)
+        fmt.printf("0. Manter padrão (%s)\n", default_id)
+        fmt.println("m. Manual (Digitar nome de modelo específico)")
+        
+        start := current_page * page_size
+        end := min(start + page_size, len(models))
 
-    choice, ok := strconv.parse_int(choice_str)
-    if ok && choice > 0 && choice <= len(models) {
-        id := strings.clone(models[choice - 1].id)
-        fmt.printf("Selecionado: %s\n", id)
-        return id
-    } else if ok && choice == 0 {
-        return strings.clone(default_id)
-    }
+        for i := start; i < end; i += 1 {
+            fmt.printf("%d. %s\n", i + 1, models[i].name)
+        }
 
-    return ""
+        if total_pages > 1 {
+            if current_page < total_pages - 1 do fmt.print("n. Próxima página | ")
+            if current_page > 0               do fmt.print("p. Página anterior | ")
+        }
+        fmt.print("\nEscolha um modelo ou comando ('b' para voltar): ")
+        
+        choice_str := read_line_stdin()
+        if len(choice_str) == 0 do return ""
+
+        if choice_str == "b" {
+            return "back"
+        } else if choice_str == "m" {
+            fmt.print("Digite o ID do modelo: ")
+            return read_line_stdin()
+        } else if choice_str == "n" && current_page < total_pages - 1 {
+            current_page += 1
+            continue
+        } else if choice_str == "p" && current_page > 0 {
+            current_page -= 1
+            continue
+        }
+
+        choice, ok := strconv.parse_int(choice_str)
+        if ok && choice > 0 && choice <= len(models) {
+            id := strings.clone(models[choice - 1].id)
+            fmt.printf("Selecionado: %s\n", id)
+            return id
+        } else if ok && choice == 0 {
+            return strings.clone(default_id)
+        }
+        
+        fmt.println("Opção inválida.")
+    }
 }
 
 load_env_file :: proc(filename: string) {

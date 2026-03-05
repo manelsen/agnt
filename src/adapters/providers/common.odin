@@ -18,45 +18,49 @@ Completion_Response :: struct {
 }
 
 Message_JSON :: struct {
-    role:    string,
-    content: string,
+    role:         string `json:"role"`,
+    content:      json.Value `json:"content"`,
+    tool_call_id: string `json:"tool_call_id,omitempty"`,
+    tool_calls:   []agnt_types.Tool_Call `json:"tool_calls,omitempty"`,
 }
 
 Request_JSON :: struct {
-    model:       string,
-    messages:    [dynamic]Message_JSON,
-    // Removido tools daqui para build manual e seguro do JSON final
-    tool_choice: string,
+    model:       string `json:"model"`,
+    messages:    [dynamic]Message_JSON `json:"messages"`,
+    tools:       [dynamic]Tool_Spec_JSON `json:"tools,omitempty"`,
+    tool_choice: string `json:"tool_choice,omitempty"`,
 }
 
 Tool_Spec_JSON :: struct {
-    type:     string,
-    function: Tool_Function_JSON,
+    type:     string `json:"type"`,
+    function: Tool_Function_JSON `json:"function"`,
 }
 
 Tool_Function_JSON :: struct {
-    name:        string,
-    description: string,
-    parameters:  json.Value,
+    name:        string `json:"name"`,
+    description: string `json:"description"`,
+    parameters:  string `json:"parameters"`, // Placeholder para substituição manual
 }
 
 // Lista de provedores conhecidos para facilitar o setup
 Compat_Provider_Info :: struct {
-    name:    string,
-    display: string,
-    url:     string,
+    name:          string,
+    display:       string,
+    url:           string,
+    default_model: string,
 }
 
 known_providers := []Compat_Provider_Info{
-    { "groq",       "Groq (Ultra Rápido!)", "https://api.groq.com/openai/v1/chat/completions" },
-    { "mistral",    "Mistral AI",           "https://api.mistral.ai/v1/chat/completions" },
-    { "deepseek",   "DeepSeek",             "https://api.deepseek.com/chat/completions" },
-    { "together",   "Together AI",          "https://api.together.xyz/v1/chat/completions" },
-    { "fireworks",  "Fireworks AI",         "https://api.fireworks.ai/inference/v1/chat/completions" },
-    { "openrouter", "OpenRouter",           "https://openrouter.ai/api/v1/chat/completions" },
-    { "lmstudio",   "LM Studio (Local)",    "http://localhost:1234/v1/chat/completions" },
-    { "ollama",     "Ollama (Local)",       "http://localhost:11434/v1/chat/completions" },
-    { "zai",        "Z-AI",                 "https://api.z.ai/api/coding/paas/v4/chat/completions" },
+    { "groq",       "Groq (Ultra Rápido!)", "https://api.groq.com/openai/v1/chat/completions", "llama-3.3-70b-versatile" },
+    { "mistral",    "Mistral AI",           "https://api.mistral.ai/v1/chat/completions",           "mistral-large-latest" },
+    { "deepseek",   "DeepSeek",             "https://api.deepseek.com/chat/completions",             "deepseek-chat" },
+    { "together",   "Together AI",          "https://api.together.xyz/v1/chat/completions",          "meta-llama/Llama-3.3-70B-Instruct-Turbo" },
+    { "fireworks",  "Fireworks AI",         "https://api.fireworks.ai/inference/v1/chat/completions", "accounts/fireworks/models/llama-v3p3-70b-instruct" },
+    { "openrouter", "OpenRouter",           "https://openrouter.ai/api/v1/chat/completions",           "openrouter/free" },
+    { "opencode",   "Opencode Zen",         "https://opencode.ai/zen/v1/chat/completions",             "gpt-4o-mini" },
+    { "lmstudio",   "LM Studio (Local)",    "http://localhost:1234/v1/chat/completions",            "local-model" },
+    { "ollama",     "Ollama (Local)",       "http://localhost:11434/v1/chat/completions",           "llama3" },
+    { "zai",        "Z-AI",                 "https://api.z.ai/api/coding/paas/v4/chat/completions",   "glm-4.7" },
 }
 
 Provider_Model_Info :: struct {
@@ -104,16 +108,34 @@ fetch_openrouter_free_models :: proc() -> [dynamic]Provider_Model_Info {
     return models
 }
 
-// Busca modelos no Groq (Exige API Key)
-fetch_groq_models :: proc(api_key: string) -> [dynamic]Provider_Model_Info {
+// Busca modelos em qualquer provedor compatível com OpenAI
+fetch_generic_models :: proc(api_base: string, api_key: string) -> [dynamic]Provider_Model_Info {
     models := make([dynamic]Provider_Model_Info)
+
+    // Tenta inferir o endpoint de modelos
+    // Se a base termina em /chat/completions, removemos isso.
+    models_url := api_base
+    if strings.has_suffix(api_base, "/chat/completions") {
+        models_url = api_base[:len(api_base) - len("/chat/completions")]
+    }
+    
+    // Garante que termina com /models
+    if !strings.has_suffix(models_url, "/models") {
+        if strings.has_suffix(models_url, "/") {
+            models_url = strings.concatenate({models_url, "models"}, context.allocator)
+        } else {
+            models_url = strings.concatenate({models_url, "/models"}, context.allocator)
+        }
+    }
+
+    fmt.printf("[Discovery] Buscando modelos em: %s\n", models_url)
 
     auth_header := strings.concatenate({"Authorization: Bearer ", api_key})
     defer delete(auth_header)
 
     desc := os.Process_Desc {
         command = []string{
-            "curl", "-s", "https://api.groq.com/openai/v1/models",
+            "curl", "-s", models_url,
             "-H", auth_header,
         },
     }
@@ -136,7 +158,7 @@ fetch_groq_models :: proc(api_key: string) -> [dynamic]Provider_Model_Info {
         for m in resp.data {
             append(&models, Provider_Model_Info{
                 id   = strings.clone(m.id),
-                name = strings.clone(m.id), // Groq não tem campo 'name' separado
+                name = strings.clone(m.id),
             })
         }
     }

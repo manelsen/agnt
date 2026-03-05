@@ -55,13 +55,21 @@ main :: proc() {
         fmt.println("[Erro] Nenhum provedor configurado. Rode ./agnt --setup")
         os.exit(1)
     }
+// Obtém modelo do .env ou usa o padrão correto
+model, model_ok := config.get_env("DEFAULT_MODEL")
 
-    model, model_ok := config.get_env("DEFAULT_MODEL")
-    if !model_ok {
-        if strings.contains(compat_base, "openrouter.ai") do model = "openrouter/free"
-        else if strings.contains(compat_base, "z.ai") do model = "glm-4.7"
-        else do model = "custom-model"
-    }
+// Auto-correção para Groq: se o modelo tem '/' mas o endpoint é Groq, ele está errado.
+if strings.contains(compat_base, "groq.com") && strings.contains(model, "/") {
+    fmt.printf("[Init] AVISO: Modelo '%s' parece inválido para Groq. Usando padrão.\n", model)
+    model = "llama-3.3-70b-versatile"
+}
+
+if !model_ok {
+    if strings.contains(compat_base, "openrouter.ai") do model = "openrouter/free"
+    else if strings.contains(compat_base, "z.ai") do model = "glm-4.7"
+    else if strings.contains(compat_base, "groq.com") do model = "llama-3.3-70b-versatile"
+    else do model = "custom-model"
+}
 
     if !compat_key_ok do compat_key = ""
     

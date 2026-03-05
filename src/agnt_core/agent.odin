@@ -48,33 +48,55 @@ agent_loop :: proc(a: ^Agent) {
 
         // Loop de processamento (incluindo possíveis chamadas de ferramentas)
         for {
-            // Controle de mensagens temporárias para este ciclo
-            temp_msgs_count := 0
+            // 1. Prepara mensagens de sistema temporárias
+            extra_system := make([dynamic]agnt_types.Message, context.allocator)
+            defer {
+                for m in extra_system {
+                    delete(m.content)
+                    delete(m.tool_calls)
+                }
+                delete(extra_system)
+            }
 
-            // 0. Meta-Instrução de Memória (Sempre presente)
-            memory_meta := agnt_types.Message {
+            // 0. Meta-Instrução de Memória
+            append(&extra_system, agnt_types.Message {
                 role = .System,
-                content = "DIRETRIZ DE MEMÓRIA: Seja proativo. Sempre que aprender um fato novo, use 'remember'. Sempre que identificar uma relação entre entidades (pessoas, lugares, conceitos), use 'connect' para mapear seu mapa mental. Não peça permissão.",
+                content = strings.clone("DIRETRIZ DE MEMÓRIA: Seja proativo. Sempre que aprender um fato novo, use 'remember'. Sempre que identificar uma relação entre entidades (pessoas, lugares, conceitos), use 'connect' para mapear seu mapa mental. Não peça permissão."),
                 timestamp = time.now(),
                 tool_calls = make([dynamic]agnt_types.Tool_Call),
+            })
+
+            // 1. Injeção de Instruções de Bootstrap
+            if a.is_first_run {
+                bootstrap_buf := strings.builder_make(context.allocator)
+                defer strings.builder_destroy(&bootstrap_buf)
+
+                strings.write_string(&bootstrap_buf, "INSTRUÇÕES DE IDENTIDADE E CAPACIDADES:\n")
+                for entry in a.memory.entries {
+                    if entry.category == .Core {
+                        fmt.sbprintf(&bootstrap_buf, "--- %s ---\n%s\n", entry.key, entry.content)
+                    }
+                }
+
+                append(&extra_system, agnt_types.Message {
+                    role = .System,
+                    content = strings.clone(strings.to_string(bootstrap_buf)),
+                    timestamp = time.now(),
+                    tool_calls = make([dynamic]agnt_types.Tool_Call),
+                })
             }
-            append(&a.session.messages, memory_meta)
-            temp_msgs_count += 1
 
-            // 1. Injeção de Instruções de Bootstrap (omitida para brevidade ...)
-
-            // 2. Busca fatos relevantes na memória (MD, SQLite e GRAFO)
-            // Corrigido: Busca memória baseada na mensagem atual do usuário (msg)
-            if msg.role == .User {
-                mem_results := memory_recall(a.memory, msg.content, 3)
+            // 2. Busca fatos relevantes na memória
+            last_msg := a.session.messages[len(a.session.messages)-1]
+            if last_msg.role == .User {
+                mem_results := memory_recall(a.memory, last_msg.content, 3)
                 defer delete(mem_results)
 
                 if a.persistent_memory != nil {
-                    db_results := memory_db_recall(a.persistent_memory, msg.content)
+                    db_results := memory_db_recall(a.persistent_memory, last_msg.content)
                     defer delete(db_results)
 
-                    // NOVO: Busca no Grafo (Relações)
-                    graph_results := memory_db_trace(a.persistent_memory, msg.content)
+                    graph_results := memory_db_trace(a.persistent_memory, last_msg.content)
                     defer delete(graph_results)
 
                     if len(mem_results) > 0 || len(db_results) > 0 || len(graph_results) > 0 {
@@ -92,14 +114,12 @@ agent_loop :: proc(a: ^Agent) {
                             fmt.sbprintf(&context_msg_buf, "- [Relation] %s\n", rel)
                         }
 
-                        system_context := agnt_types.Message {
+                        append(&extra_system, agnt_types.Message {
                             role = .System,
                             content = strings.clone(strings.to_string(context_msg_buf)),
                             timestamp = time.now(),
                             tool_calls = make([dynamic]agnt_types.Tool_Call),
-                        }
-                        append(&a.session.messages, system_context)
-                        temp_msgs_count += 1
+                        })
                     }
                 } else if len(mem_results) > 0 {
                     context_msg_buf := strings.builder_make(context.allocator)
@@ -110,29 +130,18 @@ agent_loop :: proc(a: ^Agent) {
                         fmt.sbprintf(&context_msg_buf, "- [Static] %s: %s\n", entry.key, entry.content)
                     }
 
-                    system_context := agnt_types.Message {
+                    append(&extra_system, agnt_types.Message {
                         role = .System,
                         content = strings.clone(strings.to_string(context_msg_buf)),
                         timestamp = time.now(),
                         tool_calls = make([dynamic]agnt_types.Tool_Call),
-                    }
-                    append(&a.session.messages, system_context)
-                    temp_msgs_count += 1
+                    })
                 }
             }
 
             // 3. Solicita resposta do LLM
-            reply, success := a.provider.complete(a.provider.data, a.session, a.tools[:])
+            reply, success := a.provider.complete(a.provider.data, a.session, a.tools[:], extra_system[:])
 
-            // 4. Limpa mensagens temporárias deste turno
-            for _ in 0..<temp_msgs_count {
-                m := pop(&a.session.messages)
-                // Se for uma mensagem que nós criamos aqui e clonamos o conteúdo, limpamos
-                if m.role == .System && strings.has_prefix(m.content, "Contexto relevante") {
-                    delete(m.content)
-                }
-                delete(m.tool_calls) 
-            }
             if !success {
                 fmt.println("[Core Error] Falha na resposta do LLM.")
                 break

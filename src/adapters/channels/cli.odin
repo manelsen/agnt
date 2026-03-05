@@ -17,13 +17,16 @@ cli_send :: proc(self: rawptr, msg: agnt_types.Message) -> bool {
 }
 
 cli_poll :: proc(self: rawptr) -> (agnt_types.Message, bool) {
-    // Correção: Uso de cast para rawptr
     s := cast(^CLI_Channel)self
+    
+    // Se o stdin não for um terminal, precisamos de cuidado para não floodar
     fmt.print(s.prompt)
 
     buf: [1024]byte
     n, err := os.read(os.stdin, buf[:])
     if err != nil || n <= 0 {
+        // Se houve erro ou EOF, espera um pouco para não floodar o CPU
+        time.sleep(1000 * time.Millisecond)
         return {}, false
     }
 
