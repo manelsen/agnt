@@ -19,9 +19,15 @@ main :: proc() {
 
     // Lógica de argumentos CLI
     args := os.args
-    if len(args) > 1 && args[1] == "--setup" {
-        config.interactive_setup()
-        os.exit(0)
+    if len(args) > 1 {
+        switch args[1] {
+        case "--setup":
+            config.interactive_setup()
+            os.exit(0)
+        case "service":
+            agnt_core.handle_service_command(args[1:])
+            os.exit(0)
+        }
     }
 
     session := agnt_types.Session {

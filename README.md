@@ -25,9 +25,20 @@
 ```bash
 git clone https://github.com/manelsen/agnt
 cd agnt
+# Build normal
 odin build src -out:agnt
+# Build otimizado (apenas ~450KB)
+odin build src -out:agnt -o:speed
+strip agnt
 ./agnt --setup
 ```
+
+## 🖥️ Service Management
+Agnt can run as a background service on Linux:
+- `agnt service install`: Installs the systemd user service.
+- `agnt service uninstall`: Removes the service.
+- `agnt service start / stop / restart`: Controls the service.
+- `agnt service status`: Checks if the agent is running.
 
 ## 📂 Workspace Structure
 Agnt keeps your system clean by isolating its brain in:
