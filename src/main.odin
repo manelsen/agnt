@@ -64,11 +64,16 @@ main :: proc() {
     fmt.printf("[Init] Usando Provedor em %s (Modelo: %s).\n", compat_base, model)
     provider = providers.make_compatible_provider(compat_base, compat_key, model)
 
-    // Inicialização da Memória
+    // Inicialização da Memória (MD + SQLite)
     workspace := config.get_workspace_path()
     memory := agnt_core.memory_init(workspace)
     defer agnt_core.memory_deinit(&memory)
     
+    persistent_mem, db_ok := agnt_core.memory_db_init(workspace)
+    if db_ok {
+        defer agnt_core.memory_db_close(persistent_mem)
+    }
+
     // Bootstrap inicial a partir de .md
     is_first_run := agnt_core.bootstrap_memory(&memory)
 
@@ -79,19 +84,24 @@ main :: proc() {
     web_tools := tools.make_web_tools(workspace)
     defer delete(web_tools)
 
+    mem_tools := tools.make_memory_tools(persistent_mem)
+    defer delete(mem_tools)
+
     // Junta todas as ferramentas
     all_tools := make([dynamic]agnt_ports.Tool)
     defer delete(all_tools)
     for t in workspace_tools do append(&all_tools, t)
-    for t in web_tools do append(&all_tools, t)
+    for t in web_tools       do append(&all_tools, t)
+    for t in mem_tools       do append(&all_tools, t)
 
     agnt := agnt_core.Agent {
-        session  = &session,
-        channel  = channel,
-        provider = provider,
-        memory   = &memory,
-        tools    = all_tools,
-        is_first_run = is_first_run,
+        session           = &session,
+        channel           = channel,
+        provider          = provider,
+        memory            = &memory,
+        persistent_memory = persistent_mem,
+        tools             = all_tools,
+        is_first_run      = is_first_run,
     }
 
     fmt.println("[Init] Agente pronto. Digite algo para começar.")

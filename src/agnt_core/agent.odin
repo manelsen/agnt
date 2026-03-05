@@ -7,12 +7,13 @@ import "core:time"
 import "core:strings"
 
 Agent :: struct {
-    session:  ^agnt_types.Session,
-    provider: agnt_ports.Provider,
-    channel:  agnt_ports.Channel,
-    memory:   ^Memory,
-    tools:    [dynamic]agnt_ports.Tool,
-    is_first_run: bool,
+    session:           ^agnt_types.Session,
+    provider:          agnt_ports.Provider,
+    channel:           agnt_ports.Channel,
+    memory:            ^Memory,
+    persistent_memory: ^Memory_DB, // SQLite
+    tools:             [dynamic]agnt_ports.Tool,
+    is_first_run:      bool,
 }
 
 agent_loop :: proc(a: ^Agent) {
@@ -49,7 +50,7 @@ agent_loop :: proc(a: ^Agent) {
             // Controle de mensagens temporárias para este ciclo
             temp_msgs_count := 0
 
-            // 1. Injeção de Instruções de Bootstrap (apenas se a sessão for nova ou se quisermos reforçar)
+            // 1. Injeção de Instruções de Bootstrap
             if a.is_first_run {
                 bootstrap_content := ""
                 for entry in a.memory.entries {
@@ -70,19 +71,26 @@ agent_loop :: proc(a: ^Agent) {
                 }
             }
 
-            // 2. Busca fatos relevantes na memória e injeta contexto
+            // 2. Busca fatos relevantes na memória (MD e SQLite)
             last_msg := a.session.messages[len(a.session.messages)-1]
             if last_msg.role == .User {
-                results := memory_recall(a.memory, last_msg.content, 3)
-                defer delete(results)
+                // Combina memória volátil (.md) com persistente (SQLite)
+                mem_results := memory_recall(a.memory, last_msg.content, 3)
+                defer delete(mem_results)
 
-                if len(results) > 0 {
+                db_results := memory_db_recall(a.persistent_memory, last_msg.content)
+                defer delete(db_results)
+
+                if len(mem_results) > 0 || len(db_results) > 0 {
                     context_msg_buf := strings.builder_make(context.allocator)
                     defer strings.builder_destroy(&context_msg_buf)
 
                     strings.write_string(&context_msg_buf, "Contexto relevante da memória:\n")
-                    for entry in results {
-                        fmt.sbprintf(&context_msg_buf, "- %s: %s\n", entry.key, entry.content)
+                    for entry in mem_results {
+                        fmt.sbprintf(&context_msg_buf, "- [Static] %s: %s\n", entry.key, entry.content)
+                    }
+                    for entry in db_results {
+                        fmt.sbprintf(&context_msg_buf, "- [Learned] %s: %s\n", entry.key, entry.content)
                     }
 
                     system_context := agnt_types.Message {
@@ -94,7 +102,6 @@ agent_loop :: proc(a: ^Agent) {
                     temp_msgs_count += 1
                 }
             }
-
             // 3. Solicita resposta do LLM
             reply, success := a.provider.complete(a.provider.data, a.session, a.tools[:])
 
