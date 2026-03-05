@@ -1,5 +1,10 @@
 package providers
 
+import "core:os"
+import "core:fmt"
+import "core:encoding/json"
+import "core:strings"
+
 // Estruturas comuns para providers que usam o padrão OpenAI/ChatCompletions
 Completion_Response :: struct {
     choices: []struct {
@@ -36,4 +41,50 @@ known_providers := []Compat_Provider_Info{
     { "lmstudio",   "LM Studio (Local)",   "http://localhost:1234/v1/chat/completions" },
     { "ollama",     "Ollama (Local)",      "http://localhost:11434/v1/chat/completions" },
     { "zai",        "Z-AI",                "https://api.z.ai/api/coding/paas/v4/chat/completions" },
+}
+
+OpenRouter_Model_Info :: struct {
+    id:   string,
+    name: string,
+}
+
+fetch_openrouter_free_models :: proc() -> [dynamic]OpenRouter_Model_Info {
+    models := make([dynamic]OpenRouter_Model_Info)
+
+    desc := os.Process_Desc {
+        command = []string{"curl", "-s", "https://openrouter.ai/api/v1/models"},
+    }
+
+    state, stdout, stderr, err := os.process_exec(desc, context.allocator)
+    if err != nil || state.exit_code != 0 {
+        fmt.println("[OpenRouter] Falha ao buscar modelos.")
+        return models
+    }
+    defer delete(stdout)
+    defer delete(stderr)
+
+    // Parse minimalista do JSON retornado pelo OpenRouter
+    JSON_Data :: struct {
+        data: []struct {
+            id:      string,
+            name:    string,
+            pricing: struct {
+                prompt: string,
+            },
+        },
+    }
+
+    resp: JSON_Data
+    if json.unmarshal(stdout, &resp) == nil {
+        for m in resp.data {
+            if m.pricing.prompt == "0" {
+                append(&models, OpenRouter_Model_Info{
+                    id   = strings.clone(m.id),
+                    name = strings.clone(m.name),
+                })
+            }
+        }
+    }
+
+    return models
 }

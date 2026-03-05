@@ -121,8 +121,45 @@ interactive_setup :: proc() {
     if len(new_tg) == 0 && tg_ok do new_tg = tg_val
 
     fmt.printf("Modelo Padrão (Enter = %s): ", model_val)
-    new_model := read_line_stdin()
-    if len(new_model) == 0 do new_model = model_val
+    new_model := ""
+    
+    // Se OpenRouter foi selecionado, oferece lista de modelos free
+    if selected_provider_name == "openrouter" {
+        fmt.println("\nBuscando modelos gratuitos do OpenRouter...")
+        free_models := providers.fetch_openrouter_free_models()
+        defer {
+            for m in free_models {
+                delete(m.id)
+                delete(m.name)
+            }
+            delete(free_models)
+        }
+
+        if len(free_models) > 0 {
+            fmt.println("Modelos gratuitos encontrados:")
+            fmt.println("0. Manter padrão (openrouter/free)")
+            for m, i in free_models {
+                fmt.printf("%d. %s (%s)\n", i + 1, m.name, m.id)
+            }
+            fmt.print("Escolha um modelo: ")
+            m_choice_str := read_line_stdin()
+            if len(m_choice_str) > 0 {
+                m_choice, m_ok := strconv.parse_int(m_choice_str)
+                if m_ok && m_choice > 0 && m_choice <= len(free_models) {
+                    new_model = strings.clone(free_models[m_choice - 1].id)
+                    fmt.printf("Selecionado: %s\n", new_model)
+                } else if m_ok && m_choice == 0 {
+                    new_model = "openrouter/free"
+                }
+            }
+        }
+    }
+
+    if len(new_model) == 0 {
+        input := read_line_stdin()
+        if len(input) == 0 do new_model = model_val
+        else do new_model = input
+    }
 
     // Monta o conteúdo do .env (Unificado)
     sb := strings.builder_make(context.allocator)
