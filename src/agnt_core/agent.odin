@@ -44,13 +44,16 @@ agent_loop :: proc(a: ^Agent) {
         }
 
         // Adiciona a mensagem do usuário à sessão
+        fmt.println("[Debug Agent] Adicionando msg à sessão...")
         append(&a.session.messages, msg)
 
         // Loop de processamento (incluindo possíveis chamadas de ferramentas)
         for {
             // 1. Prepara mensagens de sistema temporárias
+            fmt.println("[Debug Agent] Criando extra_system dynamic array...")
             extra_system := make([dynamic]agnt_types.Message, context.allocator)
             defer {
+                fmt.println("[Debug Agent] Limpando extra_system...")
                 for m in extra_system {
                     delete(m.content)
                     delete(m.tool_calls)
@@ -59,6 +62,7 @@ agent_loop :: proc(a: ^Agent) {
             }
 
             // 0. Meta-Instrução de Memória
+            fmt.println("[Debug Agent] Adicionando memory_meta...")
             append(&extra_system, agnt_types.Message {
                 role = .System,
                 content = strings.clone("DIRETRIZ DE MEMÓRIA: Seja proativo. Sempre que aprender um fato novo, use 'remember'. Sempre que identificar uma relação entre entidades (pessoas, lugares, conceitos), use 'connect' para mapear seu mapa mental. Não peça permissão."),
@@ -68,6 +72,7 @@ agent_loop :: proc(a: ^Agent) {
 
             // 1. Injeção de Instruções de Bootstrap
             if a.is_first_run {
+                fmt.println("[Debug Agent] Gerando bootstrap context...")
                 bootstrap_buf := strings.builder_make(context.allocator)
                 defer strings.builder_destroy(&bootstrap_buf)
 
@@ -89,17 +94,21 @@ agent_loop :: proc(a: ^Agent) {
             // 2. Busca fatos relevantes na memória
             last_msg := a.session.messages[len(a.session.messages)-1]
             if last_msg.role == .User {
+                fmt.println("[Debug Agent] Buscando memória RAM...")
                 mem_results := memory_recall(a.memory, last_msg.content, 3)
                 defer delete(mem_results)
 
                 if a.persistent_memory != nil {
+                    fmt.println("[Debug Agent] Buscando memória SQLite...")
                     db_results := memory_db_recall(a.persistent_memory, last_msg.content)
                     defer delete(db_results)
 
+                    fmt.println("[Debug Agent] Buscando relações de grafo...")
                     graph_results := memory_db_trace(a.persistent_memory, last_msg.content)
                     defer delete(graph_results)
 
                     if len(mem_results) > 0 || len(db_results) > 0 || len(graph_results) > 0 {
+                        fmt.println("[Debug Agent] Gerando contexto de memória...")
                         context_msg_buf := strings.builder_make(context.allocator)
                         defer strings.builder_destroy(&context_msg_buf)
 
@@ -122,6 +131,7 @@ agent_loop :: proc(a: ^Agent) {
                         })
                     }
                 } else if len(mem_results) > 0 {
+                    fmt.println("[Debug Agent] Gerando contexto de memória (RAM only)...")
                     context_msg_buf := strings.builder_make(context.allocator)
                     defer strings.builder_destroy(&context_msg_buf)
 
@@ -140,7 +150,9 @@ agent_loop :: proc(a: ^Agent) {
             }
 
             // 3. Solicita resposta do LLM
+            fmt.println("[Debug Agent] Chamando complete do provider...")
             reply, success := a.provider.complete(a.provider.data, a.session, a.tools[:], extra_system[:])
+            fmt.printf("[Debug Agent] Complete retornado. Success: %v\n", success)
 
             if !success {
                 fmt.println("[Core Error] Falha na resposta do LLM.")
