@@ -1,0 +1,84 @@
+package agnt_core
+
+import "../agnt_types"
+import "core:os"
+import "core:strings"
+import "core:fmt"
+import "core:time"
+
+Memory_Category :: enum {
+    Core,
+    Daily,
+    Conversation,
+}
+
+Memory_Entry :: struct {
+    key:       string,
+    content:   string,
+    category:  Memory_Category,
+    timestamp: time.Time,
+}
+
+Memory :: struct {
+    entries: [dynamic]Memory_Entry,
+}
+
+memory_init :: proc() -> Memory {
+    return Memory {
+        entries = make([dynamic]Memory_Entry),
+    }
+}
+
+memory_store :: proc(m: ^Memory, key: string, content: string, category: Memory_Category) {
+    entry := Memory_Entry {
+        key       = strings.clone(key),
+        content   = strings.clone(content),
+        category  = category,
+        timestamp = time.now(),
+    }
+    append(&m.entries, entry)
+}
+
+// Recall busca entradas que contenham a query na chave ou no conteúdo (busca simples por enquanto)
+memory_recall :: proc(m: ^Memory, query: string, limit: int = 5) -> [dynamic]Memory_Entry {
+    results := make([dynamic]Memory_Entry)
+    
+    query_lower := strings.to_lower(query)
+    defer delete(query_lower)
+
+    for entry in m.entries {
+        key_lower := strings.to_lower(entry.key)
+        defer delete(key_lower)
+        
+        content_lower := strings.to_lower(entry.content)
+        defer delete(content_lower)
+
+        if strings.contains(key_lower, query_lower) || strings.contains(content_lower, query_lower) {
+            append(&results, entry)
+        }
+        
+        if len(results) >= limit do break
+    }
+    
+    return results
+}
+
+memory_load_file :: proc(m: ^Memory, filename: string, category: Memory_Category) -> bool {
+    data, ok := os.read_entire_file(filename, context.allocator)
+    if ok != 0 {
+        return false
+    }
+    defer delete(data)
+
+    content := string(data)
+    memory_store(m, filename, content, category)
+    return true
+}
+
+memory_deinit :: proc(m: ^Memory) {
+    for entry in m.entries {
+        delete(entry.key)
+        delete(entry.content)
+    }
+    delete(m.entries)
+}

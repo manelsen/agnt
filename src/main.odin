@@ -10,7 +10,7 @@ import "adapters/channels"
 import "adapters/providers"
 
 main :: proc() {
-    fmt.println("--- 🦞 Agnt v0.1 (Odin) ---")
+    fmt.println("--- 🔨 Agnt v0.1 (Odin) ---")
 
     // Inicializa carregamento do .env
     config.init()
@@ -40,10 +40,18 @@ main :: proc() {
 
     z_ai_provider := providers.make_z_ai_provider(api_key, "glm-4.7")
 
+    // Inicialização da Memória
+    memory := agnt_core.memory_init()
+    defer agnt_core.memory_deinit(&memory)
+    
+    // Bootstrap inicial a partir de .md
+    agnt_core.bootstrap_memory(&memory)
+
     agnt := agnt_core.Agent {
         session  = &session,
         channel  = channel,
         provider = z_ai_provider,
+        memory   = &memory,
     }
 
     fmt.println("[Init] Agente pronto. Digite algo para começar.")
