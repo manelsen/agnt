@@ -45,13 +45,14 @@ main :: proc() {
     defer agnt_core.memory_deinit(&memory)
     
     // Bootstrap inicial a partir de .md
-    agnt_core.bootstrap_memory(&memory)
+    is_first_run := agnt_core.bootstrap_memory(&memory)
 
     agnt := agnt_core.Agent {
         session  = &session,
         channel  = channel,
         provider = z_ai_provider,
         memory   = &memory,
+        is_first_run = is_first_run,
     }
 
     fmt.println("[Init] Agente pronto. Digite algo para começar.")

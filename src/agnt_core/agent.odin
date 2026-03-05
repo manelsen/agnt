@@ -11,9 +11,14 @@ Agent :: struct {
     provider: agnt_ports.Provider,
     channel:  agnt_ports.Channel,
     memory:   ^Memory,
+    is_first_run: bool,
 }
 
 agent_loop :: proc(a: ^Agent) {
+    if a.is_first_run {
+        fmt.println("[Core] Modo Bootstrap Ativado! (Arquivo BOOTSTRAP.md detectado)")
+    }
+
     for {
         msg, ok := a.channel.poll(a.channel.data)
         if !ok {
@@ -23,7 +28,29 @@ agent_loop :: proc(a: ^Agent) {
 
         fmt.printf("[Core] Nova msg: %s\n", msg.content)
 
-        // --- Memória e Contexto ---
+        // --- Injeção de Instruções de Bootstrap ---
+        if a.is_first_run {
+            bootstrap_content := ""
+            for entry in a.memory.entries {
+                if entry.key == "BOOTSTRAP.md" {
+                    bootstrap_content = entry.content
+                    break
+                }
+            }
+
+            if len(bootstrap_content) > 0 {
+                bootstrap_instr := agnt_types.Message {
+                    role = .System,
+                    content = fmt.tprintf("INSTRUÇÕES DE PRIMEIRO ACESSO (BOOTSTRAP):\n\n%s\n\nSiga estas instruções rigorosamente para configurar sua identidade.", bootstrap_content),
+                    timestamp = time.now(),
+                }
+                append(&a.session.messages, bootstrap_instr)
+                defer pop(&a.session.messages)
+            }
+        }
+
+        // --- Memória e Contexto Normal ---
+
         // 1. Busca fatos relevantes na memória Core e Daily
         results := memory_recall(a.memory, msg.content, 3)
         defer delete(results)

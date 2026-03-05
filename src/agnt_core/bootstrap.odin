@@ -14,8 +14,10 @@ bootstrap_docs := [?]string{
     "MEMORY.md",
 }
 
-bootstrap_memory :: proc(m: ^Memory) {
+bootstrap_memory :: proc(m: ^Memory) -> bool {
     fmt.println("[Bootstrap] Inicializando memória a partir de arquivos .md...")
+    
+    is_first_run := os.exists("BOOTSTRAP.md")
     
     count := 0
     for doc in bootstrap_docs {
@@ -26,4 +28,5 @@ bootstrap_memory :: proc(m: ^Memory) {
     }
     
     fmt.printf("[Bootstrap] %d arquivos carregados na memória Core.\n", count)
+    return is_first_run
 }
