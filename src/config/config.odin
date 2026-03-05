@@ -115,50 +115,18 @@ interactive_setup :: proc() {
     new_compat_key := read_line_stdin()
     if len(new_compat_key) == 0 && has_suggestion do new_compat_key = suggested_key
 
-    fmt.println("\n[Geral]")
-    fmt.printf("TELEGRAM_TOKEN (Opcional) [%s]: ", tg_ok ? "MANTENDO" : "VAZIO")
-    new_tg := read_line_stdin()
-    if len(new_tg) == 0 && tg_ok do new_tg = tg_val
-
-    fmt.printf("Modelo Padrão (Enter = %s): ", model_val)
+    // --- Seleção de Modelo (com Discovery) ---
+    fmt.printf("\nModelo Padrão (Enter = %s): ", model_val)
     new_model := ""
     
-    // Se OpenRouter foi selecionado, oferece lista de modelos free
     if selected_provider_name == "openrouter" {
         fmt.println("\nBuscando modelos gratuitos do OpenRouter...")
-        free_models := providers.fetch_openrouter_free_models()
-        defer {
-            for m in free_models {
-                delete(m.id)
-                delete(m.name)
-            }
-            delete(free_models)
-        }
-
-        if len(free_models) > 0 {
-            fmt.println("Modelos gratuitos encontrados:")
-            fmt.println("0. Manter padrão (openrouter/free)")
-            fmt.println("m. Manual (Digitar nome de modelo pago ou específico)")
-            for m, i in free_models {
-                fmt.printf("%d. %s\n", i + 1, m.name)
-            }
-            fmt.print("Escolha um modelo: ")
-            m_choice_str := read_line_stdin()
-            if len(m_choice_str) > 0 {
-                if m_choice_str == "m" {
-                    fmt.print("Digite o ID do modelo (ex: anthropic/claude-3.5-sonnet): ")
-                    new_model = read_line_stdin()
-                } else {
-                    m_choice, m_ok := strconv.parse_int(m_choice_str)
-                    if m_ok && m_choice > 0 && m_choice <= len(free_models) {
-                        new_model = strings.clone(free_models[m_choice - 1].id)
-                        fmt.printf("Selecionado: %s\n", new_model)
-                    } else if m_ok && m_choice == 0 {
-                        new_model = "openrouter/free"
-                    }
-                }
-            }
-        }
+        models := providers.fetch_openrouter_free_models()
+        new_model = show_model_menu(models, "openrouter/free")
+    } else if selected_provider_name == "groq" && len(new_compat_key) > 0 {
+        fmt.println("\nBuscando modelos disponíveis no Groq...")
+        models := providers.fetch_groq_models(new_compat_key)
+        new_model = show_model_menu(models, "llama-3.3-70b-versatile")
     }
 
     if len(new_model) == 0 {
@@ -166,6 +134,12 @@ interactive_setup :: proc() {
         if len(input) == 0 do new_model = model_val
         else do new_model = input
     }
+
+    // --- Canal (Telegram) ---
+    fmt.println("\n[Canais de Comunicação]")
+    fmt.printf("TELEGRAM_TOKEN (Opcional) [%s]: ", tg_ok ? "MANTENDO" : "VAZIO")
+    new_tg := read_line_stdin()
+    if len(new_tg) == 0 && tg_ok do new_tg = tg_val
 
     // Monta o conteúdo do .env (Unificado)
     sb := strings.builder_make(context.allocator)
@@ -198,6 +172,46 @@ read_line_stdin :: proc() -> string {
     buf: [512]byte
     n, _ := os.read(os.stdin, buf[:])
     return strings.clone(strings.trim_space(string(buf[:n])))
+}
+
+// Auxiliar para mostrar menu de modelos e retornar o ID selecionado
+show_model_menu :: proc(models: [dynamic]providers.Provider_Model_Info, default_id: string) -> string {
+    defer {
+        for m in models {
+            delete(m.id)
+            delete(m.name)
+        }
+        delete(models)
+    }
+
+    if len(models) == 0 do return ""
+
+    fmt.println("Modelos encontrados:")
+    fmt.printf("0. Manter padrão (%s)\n", default_id)
+    fmt.println("m. Manual (Digitar nome de modelo específico)")
+    for m, i in models {
+        fmt.printf("%d. %s\n", i + 1, m.name)
+    }
+    
+    fmt.print("Escolha um modelo: ")
+    choice_str := read_line_stdin()
+    if len(choice_str) == 0 do return ""
+
+    if choice_str == "m" {
+        fmt.print("Digite o ID do modelo: ")
+        return read_line_stdin()
+    }
+
+    choice, ok := strconv.parse_int(choice_str)
+    if ok && choice > 0 && choice <= len(models) {
+        id := strings.clone(models[choice - 1].id)
+        fmt.printf("Selecionado: %s\n", id)
+        return id
+    } else if ok && choice == 0 {
+        return strings.clone(default_id)
+    }
+
+    return ""
 }
 
 load_env_file :: proc(filename: string) {

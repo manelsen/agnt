@@ -32,24 +32,25 @@ Compat_Provider_Info :: struct {
 }
 
 known_providers := []Compat_Provider_Info{
-    { "groq",       "Groq (Rápido!)",      "https://api.groq.com/openai/v1/chat/completions" },
-    { "mistral",    "Mistral AI",          "https://api.mistral.ai/v1/chat/completions" },
-    { "deepseek",   "DeepSeek",            "https://api.deepseek.com/chat/completions" },
-    { "together",   "Together AI",         "https://api.together.xyz/v1/chat/completions" },
-    { "fireworks",  "Fireworks AI",        "https://api.fireworks.ai/inference/v1/chat/completions" },
-    { "openrouter", "OpenRouter",          "https://openrouter.ai/api/v1/chat/completions" },
-    { "lmstudio",   "LM Studio (Local)",   "http://localhost:1234/v1/chat/completions" },
-    { "ollama",     "Ollama (Local)",      "http://localhost:11434/v1/chat/completions" },
-    { "zai",        "Z-AI",                "https://api.z.ai/api/coding/paas/v4/chat/completions" },
+    { "groq",       "Groq (Ultra Rápido!)", "https://api.groq.com/openai/v1/chat/completions" },
+    { "mistral",    "Mistral AI",           "https://api.mistral.ai/v1/chat/completions" },
+    { "deepseek",   "DeepSeek",             "https://api.deepseek.com/chat/completions" },
+    { "together",   "Together AI",          "https://api.together.xyz/v1/chat/completions" },
+    { "fireworks",  "Fireworks AI",         "https://api.fireworks.ai/inference/v1/chat/completions" },
+    { "openrouter", "OpenRouter",           "https://openrouter.ai/api/v1/chat/completions" },
+    { "lmstudio",   "LM Studio (Local)",    "http://localhost:1234/v1/chat/completions" },
+    { "ollama",     "Ollama (Local)",       "http://localhost:11434/v1/chat/completions" },
+    { "zai",        "Z-AI",                 "https://api.z.ai/api/coding/paas/v4/chat/completions" },
 }
 
-OpenRouter_Model_Info :: struct {
+Provider_Model_Info :: struct {
     id:   string,
     name: string,
 }
 
-fetch_openrouter_free_models :: proc() -> [dynamic]OpenRouter_Model_Info {
-    models := make([dynamic]OpenRouter_Model_Info)
+// Busca modelos no OpenRouter (API Pública)
+fetch_openrouter_free_models :: proc() -> [dynamic]Provider_Model_Info {
+    models := make([dynamic]Provider_Model_Info)
 
     desc := os.Process_Desc {
         command = []string{"curl", "-s", "https://openrouter.ai/api/v1/models"},
@@ -57,13 +58,11 @@ fetch_openrouter_free_models :: proc() -> [dynamic]OpenRouter_Model_Info {
 
     state, stdout, stderr, err := os.process_exec(desc, context.allocator)
     if err != nil || state.exit_code != 0 {
-        fmt.println("[OpenRouter] Falha ao buscar modelos.")
         return models
     }
     defer delete(stdout)
     defer delete(stderr)
 
-    // Parse minimalista do JSON retornado pelo OpenRouter
     JSON_Data :: struct {
         data: []struct {
             id:      string,
@@ -78,11 +77,51 @@ fetch_openrouter_free_models :: proc() -> [dynamic]OpenRouter_Model_Info {
     if json.unmarshal(stdout, &resp) == nil {
         for m in resp.data {
             if m.pricing.prompt == "0" {
-                append(&models, OpenRouter_Model_Info{
+                append(&models, Provider_Model_Info{
                     id   = strings.clone(m.id),
                     name = strings.clone(m.name),
                 })
             }
+        }
+    }
+
+    return models
+}
+
+// Busca modelos no Groq (Exige API Key)
+fetch_groq_models :: proc(api_key: string) -> [dynamic]Provider_Model_Info {
+    models := make([dynamic]Provider_Model_Info)
+
+    auth_header := strings.concatenate({"Authorization: Bearer ", api_key})
+    defer delete(auth_header)
+
+    desc := os.Process_Desc {
+        command = []string{
+            "curl", "-s", "https://api.groq.com/openai/v1/models",
+            "-H", auth_header,
+        },
+    }
+
+    state, stdout, stderr, err := os.process_exec(desc, context.allocator)
+    if err != nil || state.exit_code != 0 {
+        return models
+    }
+    defer delete(stdout)
+    defer delete(stderr)
+
+    JSON_Data :: struct {
+        data: []struct {
+            id: string,
+        },
+    }
+
+    resp: JSON_Data
+    if json.unmarshal(stdout, &resp) == nil {
+        for m in resp.data {
+            append(&models, Provider_Model_Info{
+                id   = strings.clone(m.id),
+                name = strings.clone(m.id), // Groq não tem campo 'name' separado
+            })
         }
     }
 
