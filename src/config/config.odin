@@ -3,6 +3,8 @@ package config
 import "core:os"
 import "core:strings"
 import "core:fmt"
+import "core:strconv"
+import "../adapters/providers"
 
 _env_map: map[string]string
 _workspace_path: string
@@ -76,22 +78,37 @@ interactive_setup :: proc() {
         return
     }
 
-    // Coleta de chaves (mantém atual se deixar vazio)
-    fmt.println("\n[Provedor Customizado - Ex: Groq, LM Studio, Mistral]")
-    fmt.printf("API_BASE [%s]: ", compat_base_ok ? "MANTENDO" : "OPCIONAL")
-    new_compat_base := read_line_stdin()
-    if len(new_compat_base) == 0 && compat_base_ok do new_compat_base = compat_base
+    fmt.println("\n[Seleção de Provedor Principal]")
+    fmt.println("0. Personalizado (Digitar URL manual)")
+    for p, i in providers.known_providers {
+        fmt.printf("%d. %s\n", i + 1, p.display)
+    }
+    
+    fmt.print("Escolha uma opção (Enter para manter atual): ")
+    choice_str := read_line_stdin()
+    
+    new_compat_base := compat_base
+    if len(choice_str) > 0 {
+        choice, ok := strconv.parse_int(choice_str)
+        if ok && choice > 0 && choice <= len(providers.known_providers) {
+            new_compat_base = providers.known_providers[choice - 1].url
+            fmt.printf("Selecionado: %s\n", providers.known_providers[choice - 1].display)
+        } else if ok && choice == 0 {
+            fmt.print("Digite a API_BASE manual: ")
+            new_compat_base = read_line_stdin()
+        }
+    }
 
-    fmt.printf("API_KEY  [%s]: ", compat_key_ok ? "MANTENDO" : "OPCIONAL")
+    fmt.printf("Digite a API_KEY para este provedor [%s]: ", compat_key_ok ? "MANTENDO" : "OBRIGATÓRIO")
     new_compat_key := read_line_stdin()
     if len(new_compat_key) == 0 && compat_key_ok do new_compat_key = compat_key
 
-    fmt.println("\n[Outros Provedores]")
-    fmt.printf("OPENROUTER_API_KEY [%s]: ", or_ok ? "MANTENDO" : "OPCIONAL")
+    fmt.println("\n[Configurações Adicionais]")
+    fmt.printf("OPENROUTER_API_KEY (Opcional) [%s]: ", or_ok ? "MANTENDO" : "VAZIO")
     new_or := read_line_stdin()
     if len(new_or) == 0 && or_ok do new_or = or_val
 
-    fmt.printf("ZAI_API_KEY        [%s]: ", zai_ok ? "MANTENDO" : "OPCIONAL")
+    fmt.printf("ZAI_API_KEY        (Opcional) [%s]: ", zai_ok ? "MANTENDO" : "VAZIO")
     new_zai := read_line_stdin()
     if len(new_zai) == 0 && zai_ok do new_zai = zai_val
     
