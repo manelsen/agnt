@@ -58,7 +58,7 @@ main :: proc() {
 
     // Obtém modelo padrão
     model, model_ok := config.get_env("DEFAULT_MODEL")
-    if !model_ok do model = "glm-4.7"
+    if !model_ok do model = "openrouter/free"
 
     // Seleção de Provider (OpenRouter tem prioridade se a chave existir)
     provider: agnt_ports.Provider

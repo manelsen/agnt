@@ -98,7 +98,7 @@ openrouter_complete :: proc(self: rawptr, session: ^agnt_types.Session) -> (agnt
     return reply, true
 }
 
-make_openrouter_provider :: proc(api_key: string, model: string = "openai/gpt-3.5-turbo") -> agnt_ports.Provider {
+make_openrouter_provider :: proc(api_key: string, model: string = "openrouter/free") -> agnt_ports.Provider {
     data := new(OpenRouter_Provider)
     data.api_key = api_key
     data.api_base = "https://openrouter.ai/api/v1/chat/completions"

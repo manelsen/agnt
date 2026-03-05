@@ -52,7 +52,7 @@ interactive_setup :: proc() {
     or_val, or_ok := get_env("OPENROUTER_API_KEY")
     tg_val, tg_ok := get_env("TELEGRAM_TOKEN")
     model_val, model_ok := get_env("DEFAULT_MODEL")
-    if !model_ok do model_val = "glm-4.7"
+    if !model_ok do model_val = "openrouter/free"
 
     fmt.println("\nStatus atual:")
     fmt.printf("- Z.ai API Key:     %s\n", zai_ok ? "[OK] (Provedor Ativo)" : "[Vazio]")
