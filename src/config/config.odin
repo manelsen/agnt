@@ -139,7 +139,7 @@ interactive_setup :: proc() {
             fmt.println("Modelos gratuitos encontrados:")
             fmt.println("0. Manter padrão (openrouter/free)")
             for m, i in free_models {
-                fmt.printf("%d. %s (%s)\n", i + 1, m.name, m.id)
+                fmt.printf("%d. %s\n", i + 1, m.name)
             }
             fmt.print("Escolha um modelo: ")
             m_choice_str := read_line_stdin()
