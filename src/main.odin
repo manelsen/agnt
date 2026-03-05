@@ -23,22 +23,6 @@ main :: proc() {
         os.exit(0)
     }
 
-    api_key, ok := config.get_env("ZAI_API_KEY")
-    if !ok {
-        fmt.println("[Aviso] ZAI_API_KEY não configurada em ~/.agnt/config/.env")
-        fmt.print("Deseja configurar agora? (s/N): ")
-        buf: [16]byte
-        n, _ := os.read(os.stdin, buf[:])
-        res := strings.trim_space(string(buf[:n]))
-        if strings.to_lower(res) == "s" {
-            config.interactive_setup()
-            api_key, ok = config.get_env("ZAI_API_KEY")
-        } else {
-            fmt.println("[Erro] Não é possível prosseguir sem API_KEY.")
-            os.exit(1)
-        }
-    }
-
     session := agnt_types.Session {
         id = "default-cli-session",
         messages = make([dynamic]agnt_types.Message),
