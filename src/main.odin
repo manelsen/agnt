@@ -30,11 +30,11 @@ main :: proc() {
         }
     }
 
-    session := agnt_types.Session {
-        id = "default-cli-session",
-        messages = make([dynamic]agnt_types.Message),
-        metadata = make(map[string]string),
-    }
+    // Aloca Session no Heap
+    session := new(agnt_types.Session)
+    session.id = "default-cli-session"
+    session.messages = make([dynamic]agnt_types.Message)
+    session.metadata = make(map[string]string)
 
     // Seleção de canal (CLI por padrão, Telegram se token for provido)
     channel: agnt_ports.Channel
@@ -47,8 +47,7 @@ main :: proc() {
         channel = channels.make_cli_channel("Agnt> ")
     }
 
-    // Seleção de Provider (Unificado: Tudo agora é OpenAI Compatible)
-    provider: agnt_ports.Provider
+    // Seleção de Provider
     compat_base, compat_base_ok := config.get_env("OPENAI_COMPATIBLE_API_BASE")
     compat_key, compat_key_ok := config.get_env("OPENAI_COMPATIBLE_API_KEY")
 
@@ -57,7 +56,6 @@ main :: proc() {
         os.exit(1)
     }
 
-    // Obtém modelo do .env ou usa o padrão correto
     model, model_ok := config.get_env("DEFAULT_MODEL")
     if !model_ok {
         if strings.contains(compat_base, "openrouter.ai") do model = "openrouter/free"
@@ -68,49 +66,38 @@ main :: proc() {
     if !compat_key_ok do compat_key = ""
     
     fmt.printf("[Init] Usando Provedor em %s (Modelo: %s).\n", compat_base, model)
-    provider = providers.make_compatible_provider(compat_base, compat_key, model)
+    provider := providers.make_compatible_provider(compat_base, compat_key, model)
 
-    // Inicialização da Memória (MD + SQLite)
+    // Inicialização da Memória (Heap)
     workspace := config.get_workspace_path()
     memory := agnt_core.memory_init(workspace)
-    defer agnt_core.memory_deinit(&memory)
     
     persistent_mem, db_ok := agnt_core.memory_db_init(workspace)
-    if db_ok {
-        defer agnt_core.memory_db_close(persistent_mem)
-    }
 
-    // Bootstrap inicial a partir de .md
-    is_first_run := agnt_core.bootstrap_memory(&memory)
+    // Bootstrap
+    is_first_run := agnt_core.bootstrap_memory(memory)
 
-    // Ferramentas (Tools)
+    // Tools
     workspace_tools := tools.make_workspace_tools(workspace)
-    defer delete(workspace_tools)
-    
     web_tools := tools.make_web_tools(workspace)
-    defer delete(web_tools)
-
     mem_tools := tools.make_memory_tools(persistent_mem)
-    defer delete(mem_tools)
 
-    // Junta todas as ferramentas
     all_tools := make([dynamic]agnt_ports.Tool)
-    defer delete(all_tools)
     for t in workspace_tools do append(&all_tools, t)
     for t in web_tools       do append(&all_tools, t)
     for t in mem_tools       do append(&all_tools, t)
 
-    agnt := agnt_core.Agent {
-        session           = &session,
-        channel           = channel,
-        provider          = provider,
-        memory            = &memory,
-        persistent_memory = persistent_mem,
-        tools             = all_tools,
-        is_first_run      = is_first_run,
-    }
+    // Aloca Agent no Heap
+    agnt := new(agnt_core.Agent)
+    agnt.session = session
+    agnt.channel = channel
+    agnt.provider = provider
+    agnt.memory = memory
+    agnt.persistent_memory = persistent_mem
+    agnt.tools = all_tools
+    agnt.is_first_run = is_first_run
 
     fmt.println("[Init] Agente pronto. Digite algo para começar.")
 
-    agnt_core.agent_loop(&agnt)
+    agnt_core.agent_loop(agnt)
 }

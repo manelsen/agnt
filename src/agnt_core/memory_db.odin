@@ -184,9 +184,14 @@ memory_db_recall :: proc(db: ^Memory_DB, query: string) -> [dynamic]Memory_Entry
         content_ptr := sqlite3_column_text(stmt, 1)
 
         entry: Memory_Entry
-        entry.key = key_ptr != nil ? strings.clone(string(key_ptr)) : ""
-        entry.content = content_ptr != nil ? strings.clone(string(content_ptr)) : ""
-        // entry.category = ... (enum mapping)
+        if key_ptr != nil {
+            entry.key = strings.clone(string(key_ptr))
+        }
+        if content_ptr != nil {
+            entry.content = strings.clone(string(content_ptr))
+        }
+        entry.category = .Conversation // Padrão para recuperados do banco
+        entry.timestamp = time.now()
         append(&results, entry)
     }
 

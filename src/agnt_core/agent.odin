@@ -38,6 +38,7 @@ agent_loop :: proc(a: ^Agent) {
                 role = .Assistant,
                 content = "Comando recebido. Modo Bootstrap reativado! Como posso ajudar na configuração da minha identidade?",
                 timestamp = time.now(),
+                tool_calls = make([dynamic]agnt_types.Tool_Call),
             })
             continue
         }
@@ -126,7 +127,11 @@ agent_loop :: proc(a: ^Agent) {
             // 4. Limpa mensagens temporárias deste turno
             for _ in 0..<temp_msgs_count {
                 m := pop(&a.session.messages)
-                delete(m.tool_calls) // Limpar apenas o array dinâmico, não o conteúdo string que pode ser literal ou compartilhado
+                // Se for uma mensagem que nós criamos aqui e clonamos o conteúdo, limpamos
+                if m.role == .System && strings.has_prefix(m.content, "Contexto relevante") {
+                    delete(m.content)
+                }
+                delete(m.tool_calls) 
             }
             if !success {
                 fmt.println("[Core Error] Falha na resposta do LLM.")

@@ -24,11 +24,11 @@ Memory :: struct {
     workspace_path: string,
 }
 
-memory_init :: proc(workspace: string) -> Memory {
-    return Memory {
-        entries = make([dynamic]Memory_Entry),
-        workspace_path = strings.clone(workspace),
-    }
+memory_init :: proc(workspace: string) -> ^Memory {
+    m := new(Memory)
+    m.entries = make([dynamic]Memory_Entry)
+    m.workspace_path = strings.clone(workspace)
+    return m
 }
 
 memory_store :: proc(m: ^Memory, key: string, content: string, category: Memory_Category) {
@@ -81,9 +81,12 @@ memory_load_file :: proc(m: ^Memory, filename: string, category: Memory_Category
 }
 
 memory_deinit :: proc(m: ^Memory) {
+    if m == nil do return
     for entry in m.entries {
         delete(entry.key)
         delete(entry.content)
     }
     delete(m.entries)
+    delete(m.workspace_path)
+    free(m)
 }
