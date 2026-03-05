@@ -2,6 +2,7 @@ package main
 
 import "core:fmt"
 import "core:os"
+import "core:strings"
 import "agnt_types"
 import "agnt_core" 
 import "agnt_ports"
@@ -12,13 +13,30 @@ import "adapters/providers"
 main :: proc() {
     fmt.println("--- 🔨 Agnt v0.1 (Odin) ---")
 
-    // Inicializa carregamento do .env
+    // Inicializa carregamento do .env global
     config.init()
+
+    // Lógica de argumentos CLI
+    args := os.args
+    if len(args) > 1 && args[1] == "--setup" {
+        config.interactive_setup()
+        os.exit(0)
+    }
 
     api_key, ok := config.get_env("ZAI_API_KEY")
     if !ok {
-        fmt.println("[Erro] Variável de ambiente ZAI_API_KEY não encontrada.")
-        os.exit(1)
+        fmt.println("[Aviso] ZAI_API_KEY não configurada em ~/.agnt/config/.env")
+        fmt.print("Deseja configurar agora? (s/N): ")
+        buf: [16]byte
+        n, _ := os.read(os.stdin, buf[:])
+        res := strings.trim_space(string(buf[:n]))
+        if strings.to_lower(res) == "s" {
+            config.interactive_setup()
+            api_key, ok = config.get_env("ZAI_API_KEY")
+        } else {
+            fmt.println("[Erro] Não é possível prosseguir sem API_KEY.")
+            os.exit(1)
+        }
     }
 
     session := agnt_types.Session {
@@ -41,7 +59,8 @@ main :: proc() {
     z_ai_provider := providers.make_z_ai_provider(api_key, "glm-4.7")
 
     // Inicialização da Memória
-    memory := agnt_core.memory_init()
+    workspace := config.get_workspace_path()
+    memory := agnt_core.memory_init(workspace)
     defer agnt_core.memory_deinit(&memory)
     
     // Bootstrap inicial a partir de .md
