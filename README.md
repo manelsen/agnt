@@ -47,11 +47,11 @@ Agnt keeps your system clean by isolating its brain in:
 
 ## 🗺 Roadmap
 
+- [ ] **Multi-Agent Protocol**: Allow Agnt to delegate tasks to other sub-agents and coordinate complex workflows.
+- [ ] **Shell & Python Tools**: Autonomous shell command execution and a sandboxed Python interpreter for data processing.
 - [ ] **Semantic Vector Memory**: Integration with `sqlite-vec` for RAG.
 - [ ] **Voice Interface**: Audio-to-text and text-to-speech adapters.
-- [ ] **Expanded Tools**: Google Calendar integration, Shell execution, and Python Interpreter.
 - [ ] **Graph Visualization**: Export mental maps to Obsidian/Logseq.
-- [ ] **Multi-Agent Protocol**: Allow Agnt to delegate tasks to other sub-agents.
 
 ## ⚖ License
 MIT

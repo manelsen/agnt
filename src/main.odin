@@ -89,11 +89,15 @@ if !model_ok {
     workspace_tools := tools.make_workspace_tools(workspace)
     web_tools := tools.make_web_tools(workspace)
     mem_tools := tools.make_memory_tools(persistent_mem)
+    exec_tools := tools.make_execution_tools()
+    delegate_tools := tools.make_delegation_tools(compat_base, compat_key, model, workspace)
 
     all_tools := make([dynamic]agnt_ports.Tool)
     for t in workspace_tools do append(&all_tools, t)
     for t in web_tools       do append(&all_tools, t)
     for t in mem_tools       do append(&all_tools, t)
+    for t in exec_tools      do append(&all_tools, t)
+    for t in delegate_tools  do append(&all_tools, t)
 
     // Aloca Agent no Heap
     agnt := new(agnt_core.Agent)
