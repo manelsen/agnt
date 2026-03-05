@@ -48,6 +48,8 @@ interactive_setup :: proc() {
     fmt.println("Configurações em:", _config_path)
 
     // Status atual
+    compat_base, compat_base_ok := get_env("OPENAI_COMPATIBLE_API_BASE")
+    compat_key, compat_key_ok := get_env("OPENAI_COMPATIBLE_API_KEY")
     zai_val, zai_ok := get_env("ZAI_API_KEY")
     or_val, or_ok := get_env("OPENROUTER_API_KEY")
     tg_val, tg_ok := get_env("TELEGRAM_TOKEN")
@@ -55,13 +57,16 @@ interactive_setup :: proc() {
     
     // Sugestão inteligente de modelo
     if !model_ok {
-        if or_ok do model_val = "openrouter/free"
+        if compat_base_ok do model_val = "custom-model"
+        else if or_ok do model_val = "openrouter/free"
         else do model_val = "glm-4.7"
     }
 
     fmt.println("\nStatus atual:")
-    fmt.printf("- Z.ai API Key:     %s\n", zai_ok ? "[OK] (Provedor Ativo)" : "[Vazio]")
+    fmt.printf("- Custom API Base:  %s\n", compat_base_ok ? compat_base : "[Vazio]")
+    fmt.printf("- Custom API Key:   %s\n", compat_key_ok ? "[OK] (Configurado)" : "[Vazio]")
     fmt.printf("- OpenRouter Key:   %s\n", or_ok ? "[OK] (Provedor Ativo)" : "[Vazio]")
+    fmt.printf("- Z.ai API Key:     %s\n", zai_ok ? "[OK] (Provedor Ativo)" : "[Vazio]")
     fmt.printf("- Telegram Token:   %s\n", tg_ok ? "[OK] (Canal Ativo)" : "[Vazio]")
     fmt.printf("- Modelo Padrão:    %s\n", model_val)
 
@@ -72,19 +77,30 @@ interactive_setup :: proc() {
     }
 
     // Coleta de chaves (mantém atual se deixar vazio)
-    fmt.printf("Digite sua ZAI_API_KEY [%s]: ", zai_ok ? "MANTENDO" : "OPCIONAL")
-    new_zai := read_line_stdin()
-    if len(new_zai) == 0 && zai_ok do new_zai = zai_val
+    fmt.println("\n[Provedor Customizado - Ex: Groq, LM Studio, Mistral]")
+    fmt.printf("API_BASE [%s]: ", compat_base_ok ? "MANTENDO" : "OPCIONAL")
+    new_compat_base := read_line_stdin()
+    if len(new_compat_base) == 0 && compat_base_ok do new_compat_base = compat_base
 
-    fmt.printf("Digite sua OPENROUTER_API_KEY [%s]: ", or_ok ? "MANTENDO" : "OPCIONAL")
+    fmt.printf("API_KEY  [%s]: ", compat_key_ok ? "MANTENDO" : "OPCIONAL")
+    new_compat_key := read_line_stdin()
+    if len(new_compat_key) == 0 && compat_key_ok do new_compat_key = compat_key
+
+    fmt.println("\n[Outros Provedores]")
+    fmt.printf("OPENROUTER_API_KEY [%s]: ", or_ok ? "MANTENDO" : "OPCIONAL")
     new_or := read_line_stdin()
     if len(new_or) == 0 && or_ok do new_or = or_val
+
+    fmt.printf("ZAI_API_KEY        [%s]: ", zai_ok ? "MANTENDO" : "OPCIONAL")
+    new_zai := read_line_stdin()
+    if len(new_zai) == 0 && zai_ok do new_zai = zai_val
     
-    fmt.printf("Digite seu TELEGRAM_TOKEN [%s]: ", tg_ok ? "MANTENDO" : "OPCIONAL")
+    fmt.println("\n[Geral]")
+    fmt.printf("TELEGRAM_TOKEN [%s]: ", tg_ok ? "MANTENDO" : "OPCIONAL")
     new_tg := read_line_stdin()
     if len(new_tg) == 0 && tg_ok do new_tg = tg_val
 
-    fmt.printf("Qual modelo deseja usar? (Enter = %s): ", model_val)
+    fmt.printf("Modelo Padrão (Enter = %s): ", model_val)
     new_model := read_line_stdin()
     if len(new_model) == 0 do new_model = model_val
 
@@ -92,8 +108,10 @@ interactive_setup :: proc() {
     sb := strings.builder_make(context.allocator)
     defer strings.builder_destroy(&sb)
 
-    if len(new_zai) > 0 do fmt.sbprintf(&sb, "ZAI_API_KEY=\"%s\"\n", new_zai)
+    if len(new_compat_base) > 0 do fmt.sbprintf(&sb, "OPENAI_COMPATIBLE_API_BASE=\"%s\"\n", new_compat_base)
+    if len(new_compat_key) > 0  do fmt.sbprintf(&sb, "OPENAI_COMPATIBLE_API_KEY=\"%s\"\n", new_compat_key)
     if len(new_or) > 0  do fmt.sbprintf(&sb, "OPENROUTER_API_KEY=\"%s\"\n", new_or)
+    if len(new_zai) > 0 do fmt.sbprintf(&sb, "ZAI_API_KEY=\"%s\"\n", new_zai)
     
     fmt.sbprintf(&sb, "DEFAULT_MODEL=\"%s\"\n", new_model)
     if len(new_tg) > 0 {
