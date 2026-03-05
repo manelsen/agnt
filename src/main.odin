@@ -75,13 +75,22 @@ main :: proc() {
     // Ferramentas (Tools)
     workspace_tools := tools.make_workspace_tools(workspace)
     defer delete(workspace_tools)
+    
+    web_tools := tools.make_web_tools()
+    defer delete(web_tools)
+
+    // Junta todas as ferramentas
+    all_tools := make([dynamic]agnt_ports.Tool)
+    defer delete(all_tools)
+    for t in workspace_tools do append(&all_tools, t)
+    for t in web_tools do append(&all_tools, t)
 
     agnt := agnt_core.Agent {
         session  = &session,
         channel  = channel,
         provider = provider,
         memory   = &memory,
-        tools    = workspace_tools,
+        tools    = all_tools,
         is_first_run = is_first_run,
     }
 
