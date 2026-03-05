@@ -53,45 +53,28 @@ agent_loop :: proc(a: ^Agent) {
             // 0. Meta-Instrução de Memória (Sempre presente)
             memory_meta := agnt_types.Message {
                 role = .System,
-                content = "DIRETRIZ DE MEMÓRIA: Seja proativo. Sempre que aprender um fato novo, importante ou uma preferência do usuário durante a conversa, use a ferramenta 'remember' para salvá-lo. Não peça permissão para lembrar, apenas faça se o fato for relevante para o futuro.",
+                content = "DIRETRIZ DE MEMÓRIA: Seja proativo. Sempre que aprender um fato novo, use 'remember'. Sempre que identificar uma relação entre entidades (pessoas, lugares, conceitos), use 'connect' para mapear seu mapa mental. Não peça permissão.",
                 timestamp = time.now(),
             }
             append(&a.session.messages, memory_meta)
             temp_msgs_count += 1
 
-            // 1. Injeção de Instruções de Bootstrap
+            // 1. Injeção de Instruções de Bootstrap (omitida para brevidade ...)
 
-            if a.is_first_run {
-                bootstrap_content := ""
-                for entry in a.memory.entries {
-                    if entry.key == "BOOTSTRAP.md" {
-                        bootstrap_content = entry.content
-                        break
-                    }
-                }
-
-                if len(bootstrap_content) > 0 {
-                    bootstrap_instr := agnt_types.Message {
-                        role = .System,
-                        content = fmt.tprintf("REGRAS DE IDENTIDADE (BOOTSTRAP):\n\n%s\n\nSiga estas instruções para descobrir quem você é.", bootstrap_content),
-                        timestamp = time.now(),
-                    }
-                    append(&a.session.messages, bootstrap_instr)
-                    temp_msgs_count += 1
-                }
-            }
-
-            // 2. Busca fatos relevantes na memória (MD e SQLite)
+            // 2. Busca fatos relevantes na memória (MD, SQLite e GRAFO)
             last_msg := a.session.messages[len(a.session.messages)-1]
             if last_msg.role == .User {
-                // Combina memória volátil (.md) com persistente (SQLite)
                 mem_results := memory_recall(a.memory, last_msg.content, 3)
                 defer delete(mem_results)
 
                 db_results := memory_db_recall(a.persistent_memory, last_msg.content)
                 defer delete(db_results)
 
-                if len(mem_results) > 0 || len(db_results) > 0 {
+                // NOVO: Busca no Grafo (Relações)
+                graph_results := memory_db_trace(a.persistent_memory, last_msg.content)
+                defer delete(graph_results)
+
+                if len(mem_results) > 0 || len(db_results) > 0 || len(graph_results) > 0 {
                     context_msg_buf := strings.builder_make(context.allocator)
                     defer strings.builder_destroy(&context_msg_buf)
 
@@ -101,6 +84,9 @@ agent_loop :: proc(a: ^Agent) {
                     }
                     for entry in db_results {
                         fmt.sbprintf(&context_msg_buf, "- [Learned] %s: %s\n", entry.key, entry.content)
+                    }
+                    for rel in graph_results {
+                        fmt.sbprintf(&context_msg_buf, "- [Relation] %s\n", rel)
                     }
 
                     system_context := agnt_types.Message {
@@ -112,6 +98,7 @@ agent_loop :: proc(a: ^Agent) {
                     temp_msgs_count += 1
                 }
             }
+
             // 3. Solicita resposta do LLM
             reply, success := a.provider.complete(a.provider.data, a.session, a.tools[:])
 

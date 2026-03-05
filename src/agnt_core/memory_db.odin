@@ -30,6 +30,13 @@ memory_db_init :: proc(workspace_path: string) -> (^Memory_DB, bool) {
         content TEXT,
         category TEXT,
         timestamp INTEGER
+    );
+    CREATE TABLE IF NOT EXISTS relations (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        subject TEXT,
+        predicate TEXT,
+        object TEXT,
+        timestamp INTEGER
     );`
     
     sql_cstr := strings.clone_to_cstring(sql, context.allocator)
@@ -61,6 +68,56 @@ memory_db_store :: proc(db: ^Memory_DB, key, content, category: string) -> bool 
     sqlite3_bind_text(stmt, 4, strings.clone_to_cstring(fmt.tprintf("%d", time.now()._nsec)), -1, nil)
 
     return sqlite3_step(stmt) == DONE
+}
+
+// --- Graph (Relações) ---
+
+memory_db_connect :: proc(db: ^Memory_DB, subject, predicate, object: string) -> bool {
+    sql := "INSERT INTO relations (subject, predicate, object, timestamp) VALUES (?, ?, ?, ?);"
+    stmt: sqlite3_stmt_ptr
+    
+    if sqlite3_prepare_v2(db.handle, strings.clone_to_cstring(sql), -1, &stmt, nil) != OK {
+        return false
+    }
+    defer sqlite3_finalize(stmt)
+
+    sqlite3_bind_text(stmt, 1, strings.clone_to_cstring(subject), -1, nil)
+    sqlite3_bind_text(stmt, 2, strings.clone_to_cstring(predicate), -1, nil)
+    sqlite3_bind_text(stmt, 3, strings.clone_to_cstring(object), -1, nil)
+    sqlite3_bind_text(stmt, 4, strings.clone_to_cstring(fmt.tprintf("%d", time.now()._nsec)), -1, nil)
+
+    return sqlite3_step(stmt) == DONE
+}
+
+// Busca relações ligadas a uma entidade
+memory_db_trace :: proc(db: ^Memory_DB, entity: string) -> [dynamic]string {
+    results := make([dynamic]string)
+    
+    // Busca onde a entidade é sujeito OU objeto
+    sql := "SELECT subject, predicate, object FROM relations WHERE subject LIKE ? OR object LIKE ? ORDER BY timestamp DESC LIMIT 10;"
+    stmt: sqlite3_stmt_ptr
+    
+    if sqlite3_prepare_v2(db.handle, strings.clone_to_cstring(sql), -1, &stmt, nil) != OK {
+        return results
+    }
+    defer sqlite3_finalize(stmt)
+
+    pattern := fmt.tprintf("%%%s%%", entity)
+    pattern_cstr := strings.clone_to_cstring(pattern)
+    
+    sqlite3_bind_text(stmt, 1, pattern_cstr, -1, nil)
+    sqlite3_bind_text(stmt, 2, pattern_cstr, -1, nil)
+
+    for sqlite3_step(stmt) == ROW {
+        s := string(sqlite3_column_text(stmt, 0))
+        p := string(sqlite3_column_text(stmt, 1))
+        o := string(sqlite3_column_text(stmt, 2))
+        
+        relation := fmt.tprintf("(%s) --[%s]--> (%s)", s, p, o)
+        append(&results, strings.clone(relation))
+    }
+
+    return results
 }
 
 memory_db_recall :: proc(db: ^Memory_DB, query: string) -> [dynamic]Memory_Entry {
