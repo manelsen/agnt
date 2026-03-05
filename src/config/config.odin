@@ -52,6 +52,8 @@ interactive_setup :: proc() {
     // Status atual
     compat_base, compat_base_ok := get_env("OPENAI_COMPATIBLE_API_BASE")
     compat_key, compat_key_ok := get_env("OPENAI_COMPATIBLE_API_KEY")
+    zai_key, zai_ok := get_env("ZAI_API_KEY")
+    or_key, or_ok := get_env("OPENROUTER_API_KEY")
     tg_val, tg_ok := get_env("TELEGRAM_TOKEN")
     model_val, model_ok := get_env("DEFAULT_MODEL")
     
@@ -64,7 +66,7 @@ interactive_setup :: proc() {
 
     fmt.println("\nStatus atual:")
     fmt.printf("- API Base:      %s\n", compat_base_ok ? compat_base : "[Vazio]")
-    fmt.printf("- API Key:       %s\n", compat_key_ok ? "[OK]" : "[Vazio]")
+    fmt.printf("- API Key:       %s\n", compat_key_ok ? "[OK]" : (zai_ok || or_ok ? "[Encontrada chave específica]" : "[Vazio]"))
     fmt.printf("- Telegram Token: %s\n", tg_ok ? "[OK] (Canal Ativo)" : "[Vazio]")
     fmt.printf("- Modelo Padrão:  %s\n", model_val)
 
@@ -84,10 +86,12 @@ interactive_setup :: proc() {
     choice_str := read_line_stdin()
     
     new_compat_base := compat_base
+    selected_provider_name := ""
     if len(choice_str) > 0 {
         choice, ok := strconv.parse_int(choice_str)
         if ok && choice > 0 && choice <= len(providers.known_providers) {
             new_compat_base = providers.known_providers[choice - 1].url
+            selected_provider_name = providers.known_providers[choice - 1].name
             fmt.printf("Selecionado: %s\n", providers.known_providers[choice - 1].display)
         } else if ok && choice == 0 {
             fmt.print("Digite a API_BASE manual (ex: https://api.openai.com/v1): ")
@@ -95,9 +99,21 @@ interactive_setup :: proc() {
         }
     }
 
-    fmt.printf("Digite a API_KEY para este provedor [%s]: ", compat_key_ok ? "MANTENDO" : "OBRIGATÓRIO")
+    // Lógica inteligente para sugerir a melhor chave disponível
+    suggested_key := compat_key
+    has_suggestion := compat_key_ok
+
+    if selected_provider_name == "openrouter" && or_ok {
+        suggested_key = or_key
+        has_suggestion = true
+    } else if selected_provider_name == "zai" && zai_ok {
+        suggested_key = zai_key
+        has_suggestion = true
+    }
+
+    fmt.printf("Digite a API_KEY para este provedor [%s]: ", has_suggestion ? "Enter para MANTER ATUAL" : "OBRIGATÓRIO")
     new_compat_key := read_line_stdin()
-    if len(new_compat_key) == 0 && compat_key_ok do new_compat_key = compat_key
+    if len(new_compat_key) == 0 && has_suggestion do new_compat_key = suggested_key
 
     fmt.println("\n[Geral]")
     fmt.printf("TELEGRAM_TOKEN (Opcional) [%s]: ", tg_ok ? "MANTENDO" : "VAZIO")
@@ -108,7 +124,7 @@ interactive_setup :: proc() {
     new_model := read_line_stdin()
     if len(new_model) == 0 do new_model = model_val
 
-    // Monta o conteúdo do .env
+    // Monta o conteúdo do .env (Unificado)
     sb := strings.builder_make(context.allocator)
     defer strings.builder_destroy(&sb)
 
@@ -116,6 +132,10 @@ interactive_setup :: proc() {
     if len(new_compat_key) > 0  do fmt.sbprintf(&sb, "OPENAI_COMPATIBLE_API_KEY=\"%s\"\n", new_compat_key)
     if len(new_tg) > 0          do fmt.sbprintf(&sb, "TELEGRAM_TOKEN=\"%s\"\n", new_tg)
     fmt.sbprintf(&sb, "DEFAULT_MODEL=\"%s\"\n", new_model)
+    
+    // Preserva as chaves antigas apenas se o usuário as tiver, mas o Agnt usará a OPENAI_COMPATIBLE_*
+    if zai_ok do fmt.sbprintf(&sb, "ZAI_API_KEY=\"%s\"\n", zai_key)
+    if or_ok  do fmt.sbprintf(&sb, "OPENROUTER_API_KEY=\"%s\"\n", or_key)
 
     // Salva o arquivo
     env_path := strings.concatenate({_config_path, "/.env"}, context.allocator)
