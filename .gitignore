@@ -1,0 +1,31 @@
+# Odin Build Artifacts
+agnt
+agnt.bin
+*.exe
+*.pdb
+*.obj
+*.o
+
+# Project specifics
+agnt_req.json
+openrouter_req.json
+compat_req.json
+tg_msg.json
+test_path.odin
+
+# Local configuration (CRITICAL)
+.env
+~/.agnt/
+/home/micelio/.agnt/
+
+# Workspace & DB (Should be local only)
+*.db
+*.db-journal
+*.db-wal
+downloads/
+
+# IDEs
+.vscode/
+.idea/
+*.swp
+*~
