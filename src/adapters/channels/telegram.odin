@@ -66,7 +66,8 @@ telegram_send :: proc(self: rawptr, msg: agnt_types.Message) -> bool {
     defer delete(escaped_text)
 
     // Monta o JSON manualmente para garantir UTF-8 e evitar escape de unicode indesejado
-    payload := fmt.aprintf(`{{"chat_id": %d, "text": "%s"}}`, s.chat_id, escaped_text)
+    // Adicionado parse_mode: Markdown para suportar formatação
+    payload := fmt.aprintf(`{{"chat_id": %d, "text": "%s", "parse_mode": "Markdown"}}`, s.chat_id, escaped_text)
     defer delete(payload)
     
     fmt.printf("[Debug Telegram] Payload (UTF-8): %s\n", payload)
@@ -131,7 +132,10 @@ telegram_poll :: proc(self: rawptr) -> (agnt_types.Message, bool) {
     desc := os.Process_Desc {
         command = []string {
             "curl", "-s", "-X", "GET", 
-            fmt.tprintf("%s?offset=%d&timeout=10", url, s.offset),
+            // timeout=30 no Telegram diz para ele segurar a conexão se não houver msg
+            // --max-time 35 no curl garante que o curl espere um pouco mais que o servidor
+            fmt.tprintf("%s?offset=%d&timeout=30", url, s.offset),
+            "--max-time", "35",
         },
     }
 
