@@ -56,20 +56,21 @@ main :: proc() {
         channel = channels.make_cli_channel("Agnt> ")
     }
 
-    // Obtém modelo padrão
-    model, model_ok := config.get_env("DEFAULT_MODEL")
-    if !model_ok do model = "openrouter/free"
-
     // Seleção de Provider (OpenRouter tem prioridade se a chave existir)
     provider: agnt_ports.Provider
     or_key, or_ok := config.get_env("OPENROUTER_API_KEY")
     zai_key, zai_ok := config.get_env("ZAI_API_KEY")
 
+    // Obtém modelo do .env ou usa o padrão correto por provedor
+    model, model_ok := config.get_env("DEFAULT_MODEL")
+
     if or_ok {
-        fmt.println("[Init] Usando OpenRouter Provider.")
+        if !model_ok do model = "openrouter/free"
+        fmt.printf("[Init] Usando OpenRouter Provider (Modelo: %s).\n", model)
         provider = providers.make_openrouter_provider(or_key, model)
     } else if zai_ok {
-        fmt.println("[Init] Usando Z-AI Provider.")
+        if !model_ok do model = "glm-4.7"
+        fmt.printf("[Init] Usando Z-AI Provider (Modelo: %s).\n", model)
         provider = providers.make_z_ai_provider(zai_key, model)
     } else {
         fmt.println("[Erro] Nenhum provider configurado (ZAI_API_KEY ou OPENROUTER_API_KEY).")
