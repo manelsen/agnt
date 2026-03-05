@@ -47,13 +47,24 @@ compatible_complete :: proc(self: rawptr, session: ^agnt_types.Session) -> (agnt
 
     fmt.printf("[Compat Provider] Solicitando completamento em %s (%s)...\n", s.api_base, s.model)
 
+    // Monta o comando curl com headers base
+    cmd := make([dynamic]string, context.allocator)
+    defer delete(cmd)
+    
+    append(&cmd, "curl", "-s", "-X", "POST", s.api_base)
+    append(&cmd, "-H", "Content-Type: application/json")
+    append(&cmd, "-H", auth_header)
+    
+    // Injeta headers específicos se for OpenRouter
+    if strings.contains(s.api_base, "openrouter.ai") {
+        append(&cmd, "-H", "HTTP-Referer: https://github.com/micelio/agnt")
+        append(&cmd, "-H", "X-Title: Agnt (Odin)")
+    }
+    
+    append(&cmd, "-d", "@compat_req.json")
+
     desc := os.Process_Desc {
-        command = []string {
-            "curl", "-s", "-X", "POST", s.api_base,
-            "-H", "Content-Type: application/json",
-            "-H", auth_header,
-            "-d", "@compat_req.json",
-        },
+        command = cmd[:],
     }
 
     state, stdout, stderr, err := os.process_exec(desc, context.allocator)
