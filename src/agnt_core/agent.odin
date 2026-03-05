@@ -50,7 +50,17 @@ agent_loop :: proc(a: ^Agent) {
             // Controle de mensagens temporárias para este ciclo
             temp_msgs_count := 0
 
+            // 0. Meta-Instrução de Memória (Sempre presente)
+            memory_meta := agnt_types.Message {
+                role = .System,
+                content = "DIRETRIZ DE MEMÓRIA: Seja proativo. Sempre que aprender um fato novo, importante ou uma preferência do usuário durante a conversa, use a ferramenta 'remember' para salvá-lo. Não peça permissão para lembrar, apenas faça se o fato for relevante para o futuro.",
+                timestamp = time.now(),
+            }
+            append(&a.session.messages, memory_meta)
+            temp_msgs_count += 1
+
             // 1. Injeção de Instruções de Bootstrap
+
             if a.is_first_run {
                 bootstrap_content := ""
                 for entry in a.memory.entries {

@@ -66,7 +66,16 @@ interactive_setup :: proc() {
 
     fmt.println("\nStatus atual:")
     fmt.printf("- API Base:      %s\n", compat_base_ok ? compat_base : "[Vazio]")
-    fmt.printf("- API Key:       %s\n", compat_key_ok ? "[OK]" : (zai_ok || or_ok ? "[Encontrada chave específica]" : "[Vazio]"))
+    
+    masked_key := "[Vazio]"
+    if compat_key_ok {
+        if len(compat_key) > 8 {
+            masked_key = fmt.tprintf("%s****%s", compat_key[:4], compat_key[len(compat_key)-4:])
+        } else {
+            masked_key = "****"
+        }
+    }
+    fmt.printf("- API Key:       %s\n", masked_key)
     fmt.printf("- Telegram Token: %s\n", tg_ok ? "[OK] (Canal Ativo)" : "[Vazio]")
     fmt.printf("- Modelo Padrão:  %s\n", model_val)
 
