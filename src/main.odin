@@ -56,33 +56,28 @@ main :: proc() {
         channel = channels.make_cli_channel("Agnt> ")
     }
 
-    // Seleção de Provider
+    // Seleção de Provider (Unificado: Tudo agora é OpenAI Compatible)
     provider: agnt_ports.Provider
     compat_base, compat_base_ok := config.get_env("OPENAI_COMPATIBLE_API_BASE")
     compat_key, compat_key_ok := config.get_env("OPENAI_COMPATIBLE_API_KEY")
-    or_key, or_ok := config.get_env("OPENROUTER_API_KEY")
-    zai_key, zai_ok := config.get_env("ZAI_API_KEY")
 
-    // Obtém modelo do .env ou usa o padrão correto por provedor
-    model, model_ok := config.get_env("DEFAULT_MODEL")
-
-    if compat_base_ok {
-        if !model_ok do model = "custom-model"
-        if !compat_key_ok do compat_key = "" // Permite APIs locais sem chave (ex: LM Studio)
-        fmt.printf("[Init] Usando Provedor Customizado em %s (Modelo: %s).\n", compat_base, model)
-        provider = providers.make_compatible_provider(compat_base, compat_key, model)
-    } else if or_ok {
-        if !model_ok do model = "openrouter/free"
-        fmt.printf("[Init] Usando OpenRouter Provider (Modelo: %s).\n", model)
-        provider = providers.make_openrouter_provider(or_key, model)
-    } else if zai_ok {
-        if !model_ok do model = "glm-4.7"
-        fmt.printf("[Init] Usando Z-AI Provider (Modelo: %s).\n", model)
-        provider = providers.make_z_ai_provider(zai_key, model)
-    } else {
-        fmt.println("[Erro] Nenhum provider configurado.")
+    if !compat_base_ok {
+        fmt.println("[Erro] Nenhum provedor configurado. Rode ./agnt --setup")
         os.exit(1)
     }
+
+    // Obtém modelo do .env ou usa o padrão correto
+    model, model_ok := config.get_env("DEFAULT_MODEL")
+    if !model_ok {
+        if strings.contains(compat_base, "openrouter.ai") do model = "openrouter/free"
+        else if strings.contains(compat_base, "z.ai") do model = "glm-4.7"
+        else do model = "custom-model"
+    }
+
+    if !compat_key_ok do compat_key = ""
+    
+    fmt.printf("[Init] Usando Provedor em %s (Modelo: %s).\n", compat_base, model)
+    provider = providers.make_compatible_provider(compat_base, compat_key, model)
 
     // Inicialização da Memória
     workspace := config.get_workspace_path()

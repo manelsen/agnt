@@ -52,25 +52,21 @@ interactive_setup :: proc() {
     // Status atual
     compat_base, compat_base_ok := get_env("OPENAI_COMPATIBLE_API_BASE")
     compat_key, compat_key_ok := get_env("OPENAI_COMPATIBLE_API_KEY")
-    zai_val, zai_ok := get_env("ZAI_API_KEY")
-    or_val, or_ok := get_env("OPENROUTER_API_KEY")
     tg_val, tg_ok := get_env("TELEGRAM_TOKEN")
     model_val, model_ok := get_env("DEFAULT_MODEL")
     
     // Sugestão inteligente de modelo
     if !model_ok {
-        if compat_base_ok do model_val = "custom-model"
-        else if or_ok do model_val = "openrouter/free"
-        else do model_val = "glm-4.7"
+        if compat_base_ok && strings.contains(compat_base, "openrouter.ai") do model_val = "openrouter/free"
+        else if compat_base_ok && strings.contains(compat_base, "z.ai") do model_val = "glm-4.7"
+        else do model_val = "custom-model"
     }
 
     fmt.println("\nStatus atual:")
-    fmt.printf("- Custom API Base:  %s\n", compat_base_ok ? compat_base : "[Vazio]")
-    fmt.printf("- Custom API Key:   %s\n", compat_key_ok ? "[OK] (Configurado)" : "[Vazio]")
-    fmt.printf("- OpenRouter Key:   %s\n", or_ok ? "[OK] (Provedor Ativo)" : "[Vazio]")
-    fmt.printf("- Z.ai API Key:     %s\n", zai_ok ? "[OK] (Provedor Ativo)" : "[Vazio]")
-    fmt.printf("- Telegram Token:   %s\n", tg_ok ? "[OK] (Canal Ativo)" : "[Vazio]")
-    fmt.printf("- Modelo Padrão:    %s\n", model_val)
+    fmt.printf("- API Base:      %s\n", compat_base_ok ? compat_base : "[Vazio]")
+    fmt.printf("- API Key:       %s\n", compat_key_ok ? "[OK]" : "[Vazio]")
+    fmt.printf("- Telegram Token: %s\n", tg_ok ? "[OK] (Canal Ativo)" : "[Vazio]")
+    fmt.printf("- Modelo Padrão:  %s\n", model_val)
 
     fmt.print("\nDeseja alterar as configurações? (s/N): ")
     if strings.to_lower(read_line_stdin()) != "s" {
@@ -78,7 +74,7 @@ interactive_setup :: proc() {
         return
     }
 
-    fmt.println("\n[Seleção de Provedor Principal]")
+    fmt.println("\n[Seleção de Provedor]")
     fmt.println("0. Personalizado (Digitar URL manual)")
     for p, i in providers.known_providers {
         fmt.printf("%d. %s\n", i + 1, p.display)
@@ -94,7 +90,7 @@ interactive_setup :: proc() {
             new_compat_base = providers.known_providers[choice - 1].url
             fmt.printf("Selecionado: %s\n", providers.known_providers[choice - 1].display)
         } else if ok && choice == 0 {
-            fmt.print("Digite a API_BASE manual: ")
+            fmt.print("Digite a API_BASE manual (ex: https://api.openai.com/v1): ")
             new_compat_base = read_line_stdin()
         }
     }
@@ -103,17 +99,8 @@ interactive_setup :: proc() {
     new_compat_key := read_line_stdin()
     if len(new_compat_key) == 0 && compat_key_ok do new_compat_key = compat_key
 
-    fmt.println("\n[Configurações Adicionais]")
-    fmt.printf("OPENROUTER_API_KEY (Opcional) [%s]: ", or_ok ? "MANTENDO" : "VAZIO")
-    new_or := read_line_stdin()
-    if len(new_or) == 0 && or_ok do new_or = or_val
-
-    fmt.printf("ZAI_API_KEY        (Opcional) [%s]: ", zai_ok ? "MANTENDO" : "VAZIO")
-    new_zai := read_line_stdin()
-    if len(new_zai) == 0 && zai_ok do new_zai = zai_val
-    
     fmt.println("\n[Geral]")
-    fmt.printf("TELEGRAM_TOKEN [%s]: ", tg_ok ? "MANTENDO" : "OPCIONAL")
+    fmt.printf("TELEGRAM_TOKEN (Opcional) [%s]: ", tg_ok ? "MANTENDO" : "VAZIO")
     new_tg := read_line_stdin()
     if len(new_tg) == 0 && tg_ok do new_tg = tg_val
 
@@ -127,13 +114,8 @@ interactive_setup :: proc() {
 
     if len(new_compat_base) > 0 do fmt.sbprintf(&sb, "OPENAI_COMPATIBLE_API_BASE=\"%s\"\n", new_compat_base)
     if len(new_compat_key) > 0  do fmt.sbprintf(&sb, "OPENAI_COMPATIBLE_API_KEY=\"%s\"\n", new_compat_key)
-    if len(new_or) > 0  do fmt.sbprintf(&sb, "OPENROUTER_API_KEY=\"%s\"\n", new_or)
-    if len(new_zai) > 0 do fmt.sbprintf(&sb, "ZAI_API_KEY=\"%s\"\n", new_zai)
-    
+    if len(new_tg) > 0          do fmt.sbprintf(&sb, "TELEGRAM_TOKEN=\"%s\"\n", new_tg)
     fmt.sbprintf(&sb, "DEFAULT_MODEL=\"%s\"\n", new_model)
-    if len(new_tg) > 0 {
-        fmt.sbprintf(&sb, "TELEGRAM_TOKEN=\"%s\"\n", new_tg)
-    }
 
     // Salva o arquivo
     env_path := strings.concatenate({_config_path, "/.env"}, context.allocator)
