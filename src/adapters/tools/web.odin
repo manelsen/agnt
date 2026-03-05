@@ -5,9 +5,17 @@ import "core:os"
 import "core:fmt"
 import "core:strings"
 import "core:encoding/json"
+import "core:path/filepath"
+import "core:time"
 
-// --- Web Fetch (Lê uma página via curl) ---
+Web_Tool_Data :: struct {
+    workspace_path: string,
+}
+
+// --- Web Fetch (Lê uma página e salva no workspace) ---
 web_fetch_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_Result {
+    data := cast(^Web_Tool_Data)self
+    
     Args :: struct { url: string }
     args: Args
     if json.unmarshal(transmute([]byte)args_json, &args) != nil {
@@ -27,19 +35,48 @@ web_fetch_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_Resul
     defer delete(stdout)
     defer delete(stderr)
 
-    content := string(stdout)
-    // Limite de 10k caracteres para não estourar o contexto da IA
-    limit := 10000
-    if len(content) > limit {
-        content = content[:limit]
+    // Gera um nome de arquivo baseado no timestamp
+    ts := time.now()._nsec
+    filename := fmt.tprintf("web_fetch_%d.txt", ts)
+    
+    // Garante que o subdiretório downloads existe
+    downloads_dir, _ := filepath.join({data.workspace_path, "downloads"}, context.allocator)
+    defer delete(downloads_dir)
+    os.make_directory(downloads_dir)
+
+    full_path, _ := filepath.join({downloads_dir, filename}, context.allocator)
+    defer delete(full_path)
+
+    // Salva o conteúdo COMPLETO
+    if write_err := os.write_entire_file(full_path, stdout); write_err != 0 {
+        fmt.println("[Tool Error] Falha ao salvar cache da web:", write_err)
     }
 
-    return {true, content, ""}
+    content := string(stdout)
+    limit := 5000
+    is_truncated := len(content) > limit
+    
+    preview := content
+    if is_truncated {
+        preview = content[:limit]
+    }
+
+    res_msg := strings.builder_make(context.allocator)
+    defer strings.builder_destroy(&res_msg)
+
+    fmt.sbprintf(&res_msg, "Conteúdo completo salvo em: downloads/%s\n\n", filename)
+    if is_truncated {
+        fmt.sbprintf(&res_msg, "--- PREVIEW (Primeiros %d caracteres) ---\n%s\n--- FIM DO PREVIEW ---", limit, preview)
+    } else {
+        fmt.sbprintf(&res_msg, "--- CONTEÚDO ---\n%s", preview)
+    }
+
+    return {true, strings.to_string(res_msg), ""}
 }
 
-// --- Web Search (Busca via DuckDuckGo HTML ou similar via curl) ---
-// Por simplicidade, vamos usar um endpoint de busca que retorna texto
+// --- Web Search ---
 web_search_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_Result {
+    // (Lógica permanece similar, mas agora usa data.workspace_path se necessário)
     Args :: struct { query: string }
     args: Args
     if json.unmarshal(transmute([]byte)args_json, &args) != nil {
@@ -47,8 +84,6 @@ web_search_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_Resu
     }
 
     fmt.printf("[Tool] Searching: %s\n", args.query)
-
-    // Usando DuckDuckGo Lite (HTML simples) para extrair resultados
     search_url := fmt.tprintf("https://duckduckgo.com/html/?q=%s", strings.replace_all(args.query, " ", "+"))
     
     desc := os.Process_Desc {
@@ -62,31 +97,32 @@ web_search_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_Resu
     defer delete(stdout)
     defer delete(stderr)
 
-    // Retorna o HTML bruto por enquanto (a IA consegue extrair informações dele)
-    // No futuro, podemos processar para extrair apenas os links/resumos
     content := string(stdout)
-    limit := 15000
-    if len(content) > limit {
-        content = content[:limit]
-    }
+    limit := 10000
+    if len(content) > limit do content = content[:limit]
 
     return {true, content, ""}
 }
 
-make_web_tools :: proc() -> [dynamic]agnt_ports.Tool {
+make_web_tools :: proc(workspace_path: string) -> [dynamic]agnt_ports.Tool {
     tools := make([dynamic]agnt_ports.Tool)
+    
+    data := new(Web_Tool_Data)
+    data.workspace_path = strings.clone(workspace_path)
 
     append(&tools, agnt_ports.Tool{
+        data = data,
         name = "web_fetch",
-        description = "Lê o conteúdo textual de uma URL pública (site, artigo, documentação).",
-        parameters_json = `{"type": "object", "properties": {"url": {"type": "string", "description": "URL completa do site"}}, "required": ["url"]}`,
+        description = "Lê uma URL e salva o conteúdo completo no workspace. Retorna um preview para você.",
+        parameters_json = `{"type": "object", "properties": {"url": {"type": "string", "description": "URL completa"}}, "required": ["url"]}`,
         execute = web_fetch_exec,
     })
 
     append(&tools, agnt_ports.Tool{
+        data = data,
         name = "web_search",
-        description = "Realiza uma busca na internet para encontrar informações atualizadas ou sites específicos.",
-        parameters_json = `{"type": "object", "properties": {"query": {"type": "string", "description": "Termos da busca"}}, "required": ["query"]}`,
+        description = "Busca na internet via DuckDuckGo.",
+        parameters_json = `{"type": "object", "properties": {"query": {"type": "string", "description": "Termos de busca"}}, "required": ["query"]}`,
         execute = web_search_exec,
     })
 

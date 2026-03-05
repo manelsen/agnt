@@ -76,7 +76,7 @@ main :: proc() {
     workspace_tools := tools.make_workspace_tools(workspace)
     defer delete(workspace_tools)
     
-    web_tools := tools.make_web_tools()
+    web_tools := tools.make_web_tools(workspace)
     defer delete(web_tools)
 
     // Junta todas as ferramentas
