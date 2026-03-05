@@ -28,7 +28,10 @@ agent_loop :: proc(a: ^Agent) {
 
         fmt.printf("[Core] Nova msg: %s\n", msg.content)
 
-        // --- Injeção de Instruções de Bootstrap ---
+        // Controle de mensagens temporárias para este ciclo
+        temp_msgs_count := 0
+
+        // 1. Injeção de Instruções de Bootstrap
         if a.is_first_run {
             bootstrap_content := ""
             for entry in a.memory.entries {
@@ -41,51 +44,52 @@ agent_loop :: proc(a: ^Agent) {
             if len(bootstrap_content) > 0 {
                 bootstrap_instr := agnt_types.Message {
                     role = .System,
-                    content = fmt.tprintf("INSTRUÇÕES DE PRIMEIRO ACESSO (BOOTSTRAP):\n\n%s\n\nSiga estas instruções rigorosamente para configurar sua identidade.", bootstrap_content),
+                    content = fmt.tprintf("REGRAS DE IDENTIDADE (BOOTSTRAP):\n\n%s\n\nSiga estas instruções para descobrir quem você é.", bootstrap_content),
                     timestamp = time.now(),
                 }
+                // Prepend ou Append? Se for a primeira mensagem, Prepend é melhor.
+                // Por simplicidade e histórico, vamos de append no início do ciclo.
                 append(&a.session.messages, bootstrap_instr)
-                defer pop(&a.session.messages)
+                temp_msgs_count += 1
             }
         }
 
-        // --- Memória e Contexto Normal ---
-
-        // 1. Busca fatos relevantes na memória Core e Daily
+        // 2. Busca fatos relevantes na memória e injeta contexto
         results := memory_recall(a.memory, msg.content, 3)
         defer delete(results)
 
         if len(results) > 0 {
-            fmt.printf("[Core] Encontrados %d fatos relevantes na memória.\n", len(results))
+            context_msg_buf := strings.builder_make(context.allocator)
+            defer strings.builder_destroy(&context_msg_buf)
 
-            // Adiciona contexto à sessão (isso poderia ser refinado)
-            context_msg := strings.builder_make(context.allocator)
-            defer strings.builder_destroy(&context_msg)
-
-            strings.write_string(&context_msg, "Contexto relevante da memória:\n")
+            strings.write_string(&context_msg_buf, "Contexto relevante da memória:\n")
             for entry in results {
-                fmt.sbprintf(&context_msg, "- %s: %s\n", entry.key, entry.content)
+                fmt.sbprintf(&context_msg_buf, "- %s: %s\n", entry.key, entry.content)
             }
 
-            // Injeta uma mensagem de sistema temporária para o LLM
             system_context := agnt_types.Message {
                 role = .System,
-                content = strings.to_string(context_msg),
+                content = strings.to_string(context_msg_buf),
                 timestamp = time.now(),
             }
             append(&a.session.messages, system_context)
-            defer {
-                // Remove a mensagem de contexto para não poluir o histórico persistente
-                // (opcional, dependendo de como queremos manter a memória de curto prazo)
-                pop(&a.session.messages)
-            }
+            temp_msgs_count += 1
         }
 
+        // 3. Adiciona a mensagem do usuário
         append(&a.session.messages, msg)
 
-
-        // Chamada direta do ponteiro de função no provider
+        // 4. Solicita resposta do LLM
         reply, success := a.provider.complete(a.provider.data, a.session)
+
+        // 5. Remove as mensagens temporárias (Bootstrap e Contexto) ANTES de processar a resposta
+        // Fazemos isso para que o histórico persistente contenha apenas conversa real
+        for i := 0; i < temp_msgs_count; i += 1 {
+            // Remove as mensagens que inserimos nos passos 1 e 2
+            // Elas estão nas posições 0 até temp_msgs_count-1
+            ordered_remove(&a.session.messages, 0)
+        }
+
         if success {
             fmt.printf("[Core] Resposta gerada: %s\n", reply.content)
             append(&a.session.messages, reply)
@@ -95,3 +99,4 @@ agent_loop :: proc(a: ^Agent) {
         }
     }
 }
+
