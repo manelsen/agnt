@@ -3,8 +3,10 @@ package tools
 import "../../agnt_ports"
 import "core:os"
 import "core:fmt"
+import "core:time"
 import "core:strings"
 import "core:encoding/json"
+import "core:path/filepath"
 
 // --- Run Shell Command ---
 run_shell_command_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_Result {
@@ -35,7 +37,7 @@ run_shell_command_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.To
         fmt.sbprintf(&output, "\n[Exit Code: %d]", state.exit_code)
     }
 
-    return {true, strings.to_string(output), ""}
+    return {true, strings.clone(strings.to_string(output)), ""}
 }
 
 // --- Run Python Script ---
@@ -46,9 +48,13 @@ run_python_script_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.To
         return {false, "", "Argumentos inválidos. Esperado: {\"script\": \"...\"}"}
     }
 
-    // Cria arquivo temporário
-    tmp_file := "temp_agnt_script.py"
-    if err := os.write_entire_file(tmp_file, transmute([]byte)args.script); err != 0 {
+    // Cria arquivo temporário no diretório de temporários do sistema
+    tmp_dir, _ := os.temp_directory(context.allocator)
+    defer delete(tmp_dir)
+    tmp_name := fmt.tprintf("agnt_%d.py", time.now()._nsec)
+    tmp_file, _ := filepath.join({tmp_dir, tmp_name}, context.allocator)
+    defer delete(tmp_file)
+    if err := os.write_entire_file(tmp_file, transmute([]byte)args.script); err != nil {
         return {false, "", "Falha ao criar arquivo python temporário."}
     }
     defer os.remove(tmp_file)
@@ -74,7 +80,7 @@ run_python_script_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.To
         fmt.sbprintf(&output, "\n[Python Exit Code: %d]", state.exit_code)
     }
 
-    return {true, strings.to_string(output), ""}
+    return {true, strings.clone(strings.to_string(output)), ""}
 }
 
 make_execution_tools :: proc() -> [dynamic]agnt_ports.Tool {

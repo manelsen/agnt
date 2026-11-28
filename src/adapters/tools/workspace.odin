@@ -16,13 +16,13 @@ list_files_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_Resu
     data := cast(^Workspace_Tool_Data)self
     
     handle, err := os.open(data.workspace_path)
-    if err != 0 {
-        return {false, "", fmt.tprintf("Erro ao abrir workspace: %d", err)}
+    if err != nil {
+        return {false, "", fmt.tprintf("Erro ao abrir workspace: %v", err)}
     }
     defer os.close(handle)
 
     infos, read_err := os.read_dir(handle, -1, context.allocator)
-    if read_err != 0 {
+    if read_err != nil {
         return {false, "", "Erro ao ler diretório"}
     }
     defer {
@@ -39,7 +39,7 @@ list_files_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_Resu
         fmt.sbprintf(&sb, "- %s (%d bytes)\n", info.name, info.size)
     }
 
-    return {true, strings.to_string(sb), ""}
+    return {true, strings.clone(strings.to_string(sb)), ""}
 }
 
 // --- Read File ---
@@ -57,12 +57,12 @@ read_file_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_Resul
     defer delete(full_path)
 
     content, ok := os.read_entire_file(full_path, context.allocator)
-    if ok != 0 {
+    if ok != nil {
         return {false, "", "Arquivo não encontrado ou erro de leitura"}
     }
     defer delete(content)
 
-    return {true, string(content), ""}
+    return {true, strings.clone(string(content)), ""}
 }
 
 // --- Write File ---
@@ -78,11 +78,11 @@ write_file_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_Resu
     full_path, _ := filepath.join({data.workspace_path, args.path}, context.allocator)
     defer delete(full_path)
 
-    if err := os.write_entire_file(full_path, transmute([]byte)args.content); err != 0 {
-        return {false, "", fmt.tprintf("Erro ao escrever arquivo: %d", err)}
+    if err := os.write_entire_file(full_path, transmute([]byte)args.content); err != nil {
+        return {false, "", fmt.tprintf("Erro ao escrever arquivo: %v", err)}
     }
 
-    return {true, fmt.tprintf("Arquivo '%s' escrito com sucesso.", args.path), ""}
+    return {true, strings.clone(fmt.tprintf("Arquivo '%s' escrito com sucesso.", args.path)), ""}
 }
 
 make_workspace_tools :: proc(workspace_path: string) -> [dynamic]agnt_ports.Tool {

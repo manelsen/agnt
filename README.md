@@ -17,9 +17,9 @@
 ## 🛠 Setup
 
 ### Prerequisites
-- **Odin Compiler**
-- **libsqlite3-dev** (`sudo apt install libsqlite3-dev`)
-- **curl**
+- **Odin Compiler** (dev-2026-11 ou mais recente)
+- **libsqlite3** (`sudo apt install libsqlite3-dev`)
+- **curl** (usado para falar com o provedor, Telegram e web)
 
 ### Installation
 ```bash
@@ -27,11 +27,33 @@ git clone https://github.com/manelsen/agnt
 cd agnt
 # Build normal
 odin build src -out:agnt
-# Build otimizado (apenas ~450KB)
+# Build otimizado
 odin build src -out:agnt -o:speed
 strip agnt
 ./agnt --setup
 ```
+
+> **Nota:** o Odin usa `clang` no passo de link. Se você só tem `gcc` instalado,
+> rode o build com `ODIN_CLANG_PATH=gcc odin build src -out:agnt`.
+
+### Uso
+
+```bash
+./agnt              # inicia o agente (CLI; Telegram se TELEGRAM_TOKEN estiver no .env)
+./agnt --setup      # configuração interativa
+./agnt --help       # ajuda e lista de comandos
+./agnt --version    # versão
+```
+
+Comandos durante a sessão: `/help`, `/memory`, `/bootstrap`, `/exit`.
+
+O agente também aceita entrada por pipe, o que facilita scripts e testes:
+
+```bash
+printf 'liste meus arquivos\n/exit\n' | ./agnt
+```
+
+Defina `AGNT_DEBUG=1` para ver os logs internos de diagnóstico do loop do agente.
 
 ## 🖥️ Service Management
 Agnt can run as a background service on Linux:
@@ -43,7 +65,17 @@ Agnt can run as a background service on Linux:
 ## 📂 Workspace Structure
 Agnt keeps your system clean by isolating its brain in:
 - **Config**: `~/.agnt/config/.env`
-- **Memory**: `~/.agnt/workspace/`
+- **Memory**: `~/.agnt/workspace/` (`memory.db`, downloads, offset do Telegram)
+
+### Configuração (`.env`)
+
+| Variável | Descrição |
+| --- | --- |
+| `OPENAI_COMPATIBLE_API_BASE` | URL de chat completions (ex: `https://api.openai.com/v1/chat/completions`) |
+| `OPENAI_COMPATIBLE_API_KEY` | Chave da API |
+| `DEFAULT_MODEL` | ID do modelo |
+| `TELEGRAM_TOKEN` | Token do bot (ativa o canal Telegram) |
+| `TELEGRAM_API_BASE` | Opcional: Bot API próprio (padrão `https://api.telegram.org/bot`) |
 
 ## 🗺 Roadmap
 

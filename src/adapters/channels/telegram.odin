@@ -8,12 +8,30 @@ import "core:encoding/json"
 import "core:strings"
 import "core:time"
 import "core:strconv"
+import "core:path/filepath"
 
 Telegram_Channel :: struct {
     token:     string,
     offset:    int,
     chat_id:   i64,
     api_base:  string,
+    state_path: string, // offset persistido entre execuções
+}
+
+// Persiste o offset já processado, evitando reprocessar mensagens antigas no boot.
+telegram_save_offset :: proc(s: ^Telegram_Channel) {
+    if len(s.state_path) == 0 do return
+    _ = os.write_entire_file(s.state_path, transmute([]byte)fmt.tprintf("%d", s.offset))
+}
+
+telegram_load_offset :: proc(s: ^Telegram_Channel) {
+    if len(s.state_path) == 0 do return
+    data, err := os.read_entire_file(s.state_path, context.allocator)
+    if err != nil do return
+    defer delete(data)
+    if v, ok := strconv.parse_int(strings.trim_space(string(data))); ok {
+        s.offset = v
+    }
 }
 
 Update_Response :: struct {
@@ -45,40 +63,46 @@ json_escape_utf8 :: proc(s: string, allocator := context.allocator) -> string {
         case '\n': strings.write_string(&b, "\\n")
         case '\r': strings.write_string(&b, "\\r")
         case '\t': strings.write_string(&b, "\\t")
-        case:      strings.write_rune(&b, r)
+        case:
+            // JSON exige que todos os caracteres de controle (< 0x20) sejam escapados
+            if r < 0x20 || r == 0x7F {
+                fmt.sbprintf(&b, "\\u%04x", u32(r))
+            } else {
+                strings.write_rune(&b, r)
+            }
         }
     }
     return strings.to_string(b)
 }
 
-telegram_send :: proc(self: rawptr, msg: agnt_types.Message) -> bool {
-    s := cast(^Telegram_Channel)self
-    if s.chat_id == 0 {
-        fmt.println("[Telegram Error] No chat_id established yet.")
-        return false
-    }
-
-    url := strings.concatenate({s.api_base, s.token, "/sendMessage"})
-    defer delete(url)
-
-    // Escapa o conteúdo mantendo UTF-8
-    escaped_text := json_escape_utf8(msg.content)
+// Envia um pedaço de texto (já sem risco de estourar o limite do Telegram).
+telegram_post :: proc(s: ^Telegram_Channel, url: string, text: string) -> bool {
+    escaped_text := json_escape_utf8(text)
     defer delete(escaped_text)
 
-    // Monta o JSON manualmente para garantir UTF-8 e evitar escape de unicode indesejado
-    // Adicionado parse_mode: Markdown para suportar formatação
-    payload := fmt.aprintf(`{{"chat_id": %d, "text": "%s", "parse_mode": "Markdown"}}`, s.chat_id, escaped_text)
+    // Sem parse_mode: Markdown do Telegram quebra com texto comum
+    // (ex: "_" ou "*" soltos) e a mensagem inteira é rejeitada.
+    payload := fmt.aprintf(`{{"chat_id": %d, "text": "%s"}}`, s.chat_id, escaped_text)
     defer delete(payload)
-    
-    fmt.printf("[Debug Telegram] Payload (UTF-8): %s\n", payload)
 
-    fmt.printf("[Telegram] Enviando resposta para chat %d...\n", s.chat_id)
+    // O payload vai por arquivo: passar como argumento estoura o limite do sistema
+    // (E2BIG) em mensagens longas e corrompe o texto.
+    tmp_dir, _ := os.temp_directory(context.allocator)
+    defer delete(tmp_dir)
+    tmp_name := fmt.tprintf("agnt_tg_%d.json", time.now()._nsec)
+    tmp_file, _ := filepath.join({tmp_dir, tmp_name}, context.allocator)
+    defer delete(tmp_file)
+    if write_err := os.write_entire_file(tmp_file, transmute([]byte)payload); write_err != nil {
+        fmt.println("[Telegram Error] Falha ao gravar payload temporário:", write_err)
+        return false
+    }
+    defer os.remove(tmp_file)
 
     desc := os.Process_Desc {
         command = []string {
             "curl", "-s", "-X", "POST", url,
             "-H", "Content-Type: application/json",
-            "--data-binary", payload,
+            "-d", fmt.tprintf("@%s", tmp_file),
         },
     }
 
@@ -98,7 +122,6 @@ telegram_send :: proc(self: rawptr, msg: agnt_types.Message) -> bool {
         return false
     }
 
-    // Log "bonito" da resposta
     SendMessage_Response :: struct {
         ok:          bool,
         description: string,
@@ -111,14 +134,49 @@ telegram_send :: proc(self: rawptr, msg: agnt_types.Message) -> bool {
     resp_data: SendMessage_Response
     if json.unmarshal(stdout, &resp_data) == nil {
         if resp_data.ok {
-            fmt.printf("[Telegram API] Mensagem #%d enviada com sucesso: %s\n", 
-                       resp_data.result.message_id, resp_data.result.text)
-        } else {
-            fmt.printf("[Telegram API Error] %s\n", resp_data.description)
+            fmt.printf("[Telegram API] Mensagem #%d enviada com sucesso.\n", resp_data.result.message_id)
+            return true
         }
+        fmt.printf("[Telegram API Error] %s\n", resp_data.description)
+        return false
+    }
+    return false
+}
+
+telegram_send :: proc(self: rawptr, msg: agnt_types.Message) -> bool {
+    s := cast(^Telegram_Channel)self
+    if s.chat_id == 0 {
+        fmt.println("[Telegram Error] No chat_id established yet.")
+        return false
     }
 
-    return true
+    url := strings.concatenate({s.api_base, s.token, "/sendMessage"})
+    defer delete(url)
+
+    fmt.printf("[Telegram] Enviando resposta para chat %d...\n", s.chat_id)
+
+    // O Telegram rejeita mensagens acima de 4096 caracteres: divide em pedaços,
+    // preferindo quebrar em fim de linha.
+    limit := 3800
+    content := msg.content
+    ok := true
+    first := true
+    for len(content) > limit {
+        cut := limit
+        for i := limit; i > limit / 2; i -= 1 {
+            if content[i - 1] == '\n' {
+                cut = i
+                break
+            }
+        }
+        if !telegram_post(s, url, content[:cut]) do ok = false
+        content = content[cut:]
+        first = false
+    }
+    if len(content) > 0 || first {
+        if !telegram_post(s, url, content) do ok = false
+    }
+    return ok
 }
 
 telegram_poll :: proc(self: rawptr) -> (agnt_types.Message, bool) {
@@ -168,7 +226,7 @@ telegram_poll :: proc(self: rawptr) -> (agnt_types.Message, bool) {
     }
 
     if !resp_data.ok {
-        fmt.println("[Telegram Error] API returned ok=false")
+        fmt.printf("[Telegram Error] API returned ok=false (resposta: %s)\n", string(stdout)[:min(len(stdout),300)])
         return {}, false
     }
 
@@ -179,6 +237,7 @@ telegram_poll :: proc(self: rawptr) -> (agnt_types.Message, bool) {
     // Process the first available update
     update := resp_data.result[0]
     s.offset = update.update_id + 1
+    telegram_save_offset(s)
     s.chat_id = update.message.chat.id
 
     if len(update.message.text) == 0 {
@@ -197,13 +256,19 @@ telegram_poll :: proc(self: rawptr) -> (agnt_types.Message, bool) {
     return msg, true
 }
 
-make_telegram_channel :: proc(token: string) -> agnt_ports.Channel {
+make_telegram_channel :: proc(token: string, api_base_override: string = "") -> agnt_ports.Channel {
     data := new(Telegram_Channel)
     data.token = token
-    data.api_base = "https://api.telegram.org/bot"
+    // Permite apontar para um servidor Bot API próprio (ou mock em testes).
+    data.api_base = len(api_base_override) > 0 ? api_base_override : "https://api.telegram.org/bot"
     data.offset = 0
     data.chat_id = 0
-    
+    if home, home_ok := os.lookup_env("HOME", context.allocator); home_ok {
+        p, _ := filepath.join({home, ".agnt/workspace/telegram_offset"}, context.allocator)
+        data.state_path = p
+        telegram_load_offset(data)
+    }
+
     return agnt_ports.Channel {
         data = data,
         send = telegram_send,

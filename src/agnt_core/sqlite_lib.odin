@@ -23,6 +23,7 @@ foreign sqlite3 {
     sqlite3_column_text   :: proc(stmt: sqlite3_stmt_ptr, iCol: c.int) -> cstring ---
     sqlite3_column_int64  :: proc(stmt: sqlite3_stmt_ptr, iCol: c.int) -> c.int64_t ---
     sqlite3_bind_text     :: proc(stmt: sqlite3_stmt_ptr, iCol: c.int, zData: cstring, nData: c.int, xDel: rawptr) -> c.int ---
+    sqlite3_bind_int64    :: proc(stmt: sqlite3_stmt_ptr, iCol: c.int, value: c.int64_t) -> c.int ---
     sqlite3_finalize      :: proc(stmt: sqlite3_stmt_ptr) -> c.int ---
     sqlite3_errmsg        :: proc(db: sqlite3_ptr) -> cstring ---
 }

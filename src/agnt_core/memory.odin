@@ -70,7 +70,7 @@ memory_load_file :: proc(m: ^Memory, filename: string, category: Memory_Category
     defer delete(path)
 
     data, ok := os.read_entire_file(path, context.allocator)
-    if ok != 0 {
+    if ok != nil {
         return false
     }
     defer delete(data)

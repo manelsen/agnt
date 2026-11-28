@@ -48,7 +48,7 @@ web_fetch_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_Resul
     defer delete(full_path)
 
     // Salva o conteúdo COMPLETO
-    if write_err := os.write_entire_file(full_path, stdout); write_err != 0 {
+    if write_err := os.write_entire_file(full_path, stdout); write_err != nil {
         fmt.println("[Tool Error] Falha ao salvar cache da web:", write_err)
     }
 
@@ -71,7 +71,7 @@ web_fetch_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_Resul
         fmt.sbprintf(&res_msg, "--- CONTEÚDO ---\n%s", preview)
     }
 
-    return {true, strings.to_string(res_msg), ""}
+    return {true, strings.clone(strings.to_string(res_msg)), ""}
 }
 
 // --- Web Search ---
@@ -101,7 +101,7 @@ web_search_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_Resu
     limit := 10000
     if len(content) > limit do content = content[:limit]
 
-    return {true, content, ""}
+    return {true, strings.clone(content), ""}
 }
 
 make_web_tools :: proc(workspace_path: string) -> [dynamic]agnt_ports.Tool {

@@ -55,7 +55,53 @@ memory_db_init :: proc(workspace_path: string) -> (^Memory_DB, bool) {
     return db, true
 }
 
+// Procura o id da primeira linha de `table` onde `column` = `value`.
+memory_find_id :: proc(db: ^Memory_DB, table, column, value: string, out_id: ^i64) -> bool {
+    sql := fmt.tprintf("SELECT id FROM %s WHERE %s = ? LIMIT 1;", table, column)
+    sql_cstr := strings.clone_to_cstring(sql, context.allocator)
+    defer delete(sql_cstr)
+
+    stmt: sqlite3_stmt_ptr
+    if sqlite3_prepare_v2(db.handle, sql_cstr, -1, &stmt, nil) != OK do return false
+    defer sqlite3_finalize(stmt)
+
+    value_cstr := strings.clone_to_cstring(value)
+    defer delete(value_cstr)
+    sqlite3_bind_text(stmt, 1, value_cstr, -1, nil)
+
+    if sqlite3_step(stmt) != ROW do return false
+    out_id^ = sqlite3_column_int64(stmt, 0)
+    return true
+}
+
 memory_db_store :: proc(db: ^Memory_DB, key, content, category: string) -> bool {
+    // Idempotente: mesma chave atualiza o fato em vez de duplicar.
+    existing_id: i64
+    if memory_find_id(db, "memory", "key", key, &existing_id) {
+        sql := "UPDATE memory SET content = ?, category = ?, timestamp = ? WHERE id = ?;"
+        stmt: sqlite3_stmt_ptr
+        sql_cstr := strings.clone_to_cstring(sql, context.allocator)
+        defer delete(sql_cstr)
+        if sqlite3_prepare_v2(db.handle, sql_cstr, -1, &stmt, nil) != OK do return false
+        defer sqlite3_finalize(stmt)
+
+        content_cstr := strings.clone_to_cstring(content)
+        defer delete(content_cstr)
+        sqlite3_bind_text(stmt, 1, content_cstr, -1, nil)
+
+        category_cstr := strings.clone_to_cstring(category)
+        defer delete(category_cstr)
+        sqlite3_bind_text(stmt, 2, category_cstr, -1, nil)
+
+        ts_str := fmt.tprintf("%d", time.now()._nsec)
+        ts_cstr := strings.clone_to_cstring(ts_str)
+        defer delete(ts_cstr)
+        sqlite3_bind_text(stmt, 3, ts_cstr, -1, nil)
+        sqlite3_bind_int64(stmt, 4, existing_id)
+
+        return sqlite3_step(stmt) == DONE
+    }
+
     sql := "INSERT INTO memory (key, content, category, timestamp) VALUES (?, ?, ?, ?);"
     stmt: sqlite3_stmt_ptr
     
@@ -90,6 +136,26 @@ memory_db_store :: proc(db: ^Memory_DB, key, content, category: string) -> bool 
 // --- Graph (Relações) ---
 
 memory_db_connect :: proc(db: ^Memory_DB, subject, predicate, object: string) -> bool {
+    // Relação idêntica já existente não é duplicada.
+    stmt_dup: sqlite3_stmt_ptr
+    sql_dup := "SELECT 1 FROM relations WHERE subject = ? AND predicate = ? AND object = ? LIMIT 1;"
+    dup_cstr := strings.clone_to_cstring(sql_dup, context.allocator)
+    defer delete(dup_cstr)
+    if sqlite3_prepare_v2(db.handle, dup_cstr, -1, &stmt_dup, nil) == OK {
+        s_cstr := strings.clone_to_cstring(subject)
+        defer delete(s_cstr)
+        p_cstr := strings.clone_to_cstring(predicate)
+        defer delete(p_cstr)
+        o_cstr := strings.clone_to_cstring(object)
+        defer delete(o_cstr)
+        sqlite3_bind_text(stmt_dup, 1, s_cstr, -1, nil)
+        sqlite3_bind_text(stmt_dup, 2, p_cstr, -1, nil)
+        sqlite3_bind_text(stmt_dup, 3, o_cstr, -1, nil)
+        already_exists := sqlite3_step(stmt_dup) == ROW
+        sqlite3_finalize(stmt_dup)
+        if already_exists do return true
+    }
+
     sql := "INSERT INTO relations (subject, predicate, object, timestamp) VALUES (?, ?, ?, ?);"
     stmt: sqlite3_stmt_ptr
     
@@ -204,4 +270,58 @@ memory_db_close :: proc(db: ^Memory_DB) {
         delete(db.path)
         free(db)
     }
+}
+
+// Lista fatos e relações para o comando /memory do canal CLI.
+memory_db_dump :: proc(db: ^Memory_DB, allocator := context.allocator) -> string {
+    if db == nil do return "Memória persistente indisponível."
+
+    sb := strings.builder_make(allocator)
+    defer strings.builder_destroy(&sb)
+
+    // Fatos
+    strings.write_string(&sb, "Fatos aprendidos:\n")
+    stmt: sqlite3_stmt_ptr
+    sql_facts := "SELECT key, content, category FROM memory ORDER BY id DESC LIMIT 50;"
+    sql_cstr := strings.clone_to_cstring(sql_facts, context.allocator)
+    defer delete(sql_cstr)
+    count := 0
+    if sqlite3_prepare_v2(db.handle, sql_cstr, -1, &stmt, nil) == OK {
+        for sqlite3_step(stmt) == ROW {
+            key_ptr := sqlite3_column_text(stmt, 0)
+            content_ptr := sqlite3_column_text(stmt, 1)
+            cat_ptr := sqlite3_column_text(stmt, 2)
+            key := key_ptr != nil ? string(key_ptr) : "(sem chave)"
+            content := content_ptr != nil ? string(content_ptr) : ""
+            cat := cat_ptr != nil ? string(cat_ptr) : ""
+            fmt.sbprintf(&sb, "  - [%s] %s: %s\n", cat, key, content)
+            count += 1
+        }
+        sqlite3_finalize(stmt)
+    }
+    if count == 0 do strings.write_string(&sb, "  (nenhum fato registrado)\n")
+
+    // Relações
+    strings.write_string(&sb, "\nRelações (grafo):\n")
+    stmt2: sqlite3_stmt_ptr
+    sql_rel := "SELECT subject, predicate, object FROM relations ORDER BY id DESC LIMIT 50;"
+    sql2_cstr := strings.clone_to_cstring(sql_rel, context.allocator)
+    defer delete(sql2_cstr)
+    rcount := 0
+    if sqlite3_prepare_v2(db.handle, sql2_cstr, -1, &stmt2, nil) == OK {
+        for sqlite3_step(stmt2) == ROW {
+            s_ptr := sqlite3_column_text(stmt2, 0)
+            p_ptr := sqlite3_column_text(stmt2, 1)
+            o_ptr := sqlite3_column_text(stmt2, 2)
+            fmt.sbprintf(&sb, "  - (%s) --[%s]--> (%s)\n",
+                s_ptr != nil ? string(s_ptr) : "?",
+                p_ptr != nil ? string(p_ptr) : "?",
+                o_ptr != nil ? string(o_ptr) : "?")
+            rcount += 1
+        }
+        sqlite3_finalize(stmt2)
+    }
+    if rcount == 0 do strings.write_string(&sb, "  (nenhuma relação registrada)\n")
+
+    return strings.clone(strings.to_string(sb))
 }

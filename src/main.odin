@@ -21,6 +21,29 @@ main :: proc() {
     args := os.args
     if len(args) > 1 {
         switch args[1] {
+        case "--version", "-v":
+            fmt.println("agnt 0.1")
+            os.exit(0)
+        case "--help", "-h":
+            fmt.println(`Uso: agnt [comando]
+
+Comandos:
+  (nenhum)        Inicia o agente (canal CLI, ou Telegram se TELEGRAM_TOKEN estiver configurado)
+  --setup         Configuração interativa (provedor, chave, modelo, Telegram)
+  service <cmd>   Gerencia o serviço systemd do usuário
+                  (install | uninstall | start | stop | restart | status)
+  --version, -v   Mostra a versão
+  --help, -h      Mostra esta ajuda
+
+Durante a sessão:
+  /help           Lista os comandos disponíveis
+  /memory         Mostra os fatos e relações guardados no SQLite
+  /bootstrap      Reativa o modo de configuração de identidade
+  /exit           Encerra o agente
+
+Configuração: ~/.agnt/config/.env
+Workspace:    ~/.agnt/workspace`)
+            os.exit(0)
         case "--setup":
             config.interactive_setup()
             os.exit(0)
@@ -41,7 +64,8 @@ main :: proc() {
     telegram_token, tg_ok := config.get_env("TELEGRAM_TOKEN")
     if tg_ok {
         fmt.println("[Init] Usando Telegram Channel.")
-        channel = channels.make_telegram_channel(telegram_token)
+        tg_api_base, tg_base_ok := config.get_env("TELEGRAM_API_BASE")
+        channel = channels.make_telegram_channel(telegram_token, tg_base_ok ? tg_api_base : "")
     } else {
         fmt.println("[Init] Usando CLI Channel.")
         channel = channels.make_cli_channel("Agnt> ")

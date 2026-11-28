@@ -17,6 +17,11 @@ handle_service_command :: proc(args: []string) {
     service_dir, _ := filepath.join({home, ".config/systemd/user"}, context.allocator)
     service_path, _ := filepath.join({service_dir, "agnt.service"}, context.allocator)
 
+    if len(os.args) > 0 && os.args[0] == "agnt" {
+        fmt.println("[Aviso] O binário foi chamado pelo nome; no serviço isso depende do PATH.\n" +
+                    "        Para evitar surpresas, rode 'agnt service install' usando o caminho completo do binário.")
+    }
+
     switch cmd {
     case "install":
         // Pega o caminho absoluto do executável atual
@@ -37,8 +42,11 @@ WorkingDirectory=%s
 WantedBy=default.target
 `, exe_path, home)
 
-        os.make_directory(service_dir)
-        if os.write_entire_file(service_path, transmute([]byte)service_content) == 0 {
+        if dir_err := os.make_directory_all(service_dir); dir_err != nil && dir_err != .Exist {
+            fmt.printf("❌ Falha ao criar %s: %v\n", service_dir, dir_err)
+            return
+        }
+        if os.write_entire_file(service_path, transmute([]byte)service_content) == nil {
             run_systemctl("daemon-reload")
             run_systemctl("enable", "agnt.service")
             fmt.println("✅ Serviço instalado e habilitado com sucesso!")
@@ -62,7 +70,7 @@ WantedBy=default.target
     }
 }
 
-run_systemctl :: proc(args: ..string) {
+run_systemctl :: proc(args: ..string) -> (ok: bool) {
     full_args := make([dynamic]string, context.allocator)
     defer delete(full_args)
     
@@ -80,4 +88,13 @@ run_systemctl :: proc(args: ..string) {
     if err == nil && len(stderr) > 0 {
         fmt.print(string(stderr))
     }
+    if err != nil {
+        fmt.printf("[Erro] Falha ao executar systemctl: %v\n", err)
+        return false
+    }
+    if state.exit_code != 0 {
+        fmt.printf("[Aviso] systemctl retornou código %d. Em ambientes sem systemd (containers) isso é esperado.\n", state.exit_code)
+        return false
+    }
+    return true
 }

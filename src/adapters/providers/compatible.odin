@@ -7,6 +7,7 @@ import "core:time"
 import "core:os"
 import "core:encoding/json"
 import "core:strings"
+import "core:path/filepath"
 
 Compatible_Provider :: struct {
     api_key:  string,
@@ -99,7 +100,9 @@ compatible_complete :: proc(self: rawptr, session: ^agnt_types.Session, tools: [
             strings.write_string(&buf, `{"type":"function","function":{"name":"`)
             strings.write_string(&buf, t.name)
             strings.write_string(&buf, `","description":"`)
-            strings.write_string(&buf, t.description)
+            desc_esc := json_escape_utf8(t.description)
+            strings.write_string(&buf, desc_esc)
+            delete(desc_esc)
             strings.write_string(&buf, `","parameters":`)
             strings.write_string(&buf, t.parameters_json) // parâmetros já são JSON
             strings.write_string(&buf, `}}`)
@@ -111,11 +114,17 @@ compatible_complete :: proc(self: rawptr, session: ^agnt_types.Session, tools: [
     
     final_payload := strings.to_string(buf)
     
-    if write_err := os.write_entire_file("compat_req.json", transmute([]byte)final_payload); write_err != 0 {
-        fmt.println("[Compat Error] Falha ao escrever compat_req.json:", write_err)
+    // Payload vai por arquivo temporário. `curl` só sabe ler de arquivo via `@`.
+    tmp_dir, _ := os.temp_directory(context.allocator)
+    defer delete(tmp_dir)
+    tmp_name := fmt.tprintf("agnt_req_%d.json", time.now()._nsec)
+    tmp_file, _ := filepath.join({tmp_dir, tmp_name}, context.allocator)
+    defer delete(tmp_file)
+    if write_err := os.write_entire_file(tmp_file, transmute([]byte)final_payload); write_err != nil {
+        fmt.println("[Compat Error] Falha ao escrever o payload temporário:", write_err)
         return {}, false
     }
-    defer os.remove("compat_req.json")
+    defer os.remove(tmp_file)
 
     // --- EXECUÇÃO CURL ---
     auth_header := strings.concatenate({"Authorization: Bearer ", s.api_key})
@@ -123,11 +132,12 @@ compatible_complete :: proc(self: rawptr, session: ^agnt_types.Session, tools: [
 
     fmt.printf("[Compat Provider] Solicitando completamento em %s (%s)...\n", s.api_base, s.model)
 
+    curl_data := fmt.tprintf("@%s", tmp_file)
     cmd := []string {
         "curl", "-s", "-X", "POST", s.api_base,
         "-H", "Content-Type: application/json",
         "-H", auth_header,
-        "-d", "@compat_req.json",
+        "-d", curl_data,
     }
 
     desc := os.Process_Desc {
@@ -147,7 +157,10 @@ compatible_complete :: proc(self: rawptr, session: ^agnt_types.Session, tools: [
         return {}, false
     }
 
+    // `json.unmarshal` não libera nada: strings e slices precisam ser
+    // destruídos explicitamente, inclusive no caminho de sucesso.
     resp_data: Completion_Response
+    defer free_completion_response(&resp_data)
     unmarshal_err := json.unmarshal(stdout, &resp_data)
     if unmarshal_err != nil {
         fmt.println("[Compat Error] Falha ao parsear JSON:", unmarshal_err)
@@ -183,6 +196,28 @@ compatible_complete :: proc(self: rawptr, session: ^agnt_types.Session, tools: [
     return reply, true
 }
 
+// Libera a memória que `json.unmarshal` alocou em `Completion_Response`.
+free_completion_response :: proc(r: ^Completion_Response) {
+    free_str :: proc(s: string) {
+        if len(s) > 0 do delete(s)
+    }
+
+    for i in 0 ..< len(r.choices) {
+        msg := &r.choices[i].message
+        free_str(msg.role)
+        free_str(msg.content)
+        for t in 0 ..< len(msg.tool_calls) {
+            tc := &msg.tool_calls[t]
+            free_str(tc.id)
+            free_str(tc.type)
+            free_str(tc.function.name)
+            free_str(tc.function.arguments)
+        }
+        if len(msg.tool_calls) > 0 do delete(msg.tool_calls)
+    }
+    if len(r.choices) > 0 do delete(r.choices)
+}
+
 // Auxiliar para escapar strings JSON mantendo UTF-8
 json_escape_utf8 :: proc(s: string, allocator := context.allocator) -> string {
     b := strings.builder_make(allocator)
@@ -195,7 +230,13 @@ json_escape_utf8 :: proc(s: string, allocator := context.allocator) -> string {
         case '\n': strings.write_string(&b, "\\n")
         case '\r': strings.write_string(&b, "\\r")
         case '\t': strings.write_string(&b, "\\t")
-        case:      strings.write_rune(&b, r)
+        case:
+            // JSON exige que todos os caracteres de controle (< 0x20) sejam escapados
+            if r < 0x20 || r == 0x7F {
+                fmt.sbprintf(&b, "\\u%04x", u32(r))
+            } else {
+                strings.write_rune(&b, r)
+            }
         }
     }
     return strings.to_string(b)
