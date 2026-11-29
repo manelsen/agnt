@@ -23,7 +23,9 @@ import "core:strings"
 
 Server_Config :: struct {
     name:          string,
-    command:       []string,
+    command:       []string, // transporte stdio
+    url:           string,   // transporte Streamable HTTP
+    bearer:        string,   // token opcional para o transporte HTTP
     enabled_tools: []string,
 }
 
@@ -34,6 +36,8 @@ Server_Config_Set :: struct {
 server_config_destroy :: proc(set: ^Server_Config_Set) {
     for &s in set.servers {
         delete(s.name)
+        if len(s.url) > 0 do delete(s.url)
+        if len(s.bearer) > 0 do delete(s.bearer)
         for cmd in s.command do delete(cmd)
         delete(s.command)
         for tool in s.enabled_tools do delete(tool)
@@ -94,15 +98,27 @@ load_config :: proc(path: string) -> (set: Server_Config_Set, ok: bool) {
         }
 
         command := read_string_array(server_obj["command"])
-        if len(command) == 0 {
-            fmt.printf("[MCP] servidor '%s' ignorado: 'command' vazio\n", name)
+        url := read_string(server_obj["url"])
+
+        // Exatamente um dos dois transportes precisa estar declarado.
+        if len(command) == 0 && len(url) == 0 {
+            fmt.printf("[MCP] servidor '%s' ignorado: declare 'command' (stdio) ou 'url' (HTTP)\n", name)
             delete_string_array(command)
+            delete(url)
+            continue
+        }
+        if len(command) > 0 && len(url) > 0 {
+            fmt.printf("[MCP] servidor '%s' ignorado: use 'command' OU 'url', não os dois\n", name)
+            delete_string_array(command)
+            delete(url)
             continue
         }
 
         cfg := Server_Config {
             name          = strings.clone(name),
             command       = command,
+            url           = url,
+            bearer        = read_string(server_obj["bearer"]),
             enabled_tools = read_string_array(server_obj["enabled_tools"]),
         }
         append(&servers, cfg)
@@ -117,6 +133,12 @@ load_config :: proc(path: string) -> (set: Server_Config_Set, ok: bool) {
 
     set.servers = servers[:]
     return set, true
+}
+
+// Copia uma string de um `Value` (vazio se não for string).
+read_string :: proc(value: json.Value) -> string {
+    if s, is_str := value.(json.String); is_str do return strings.clone(s)
+    return ""
 }
 
 // Copia o conteúdo de um `json.Array` de strings. Devolve vazio se o valor

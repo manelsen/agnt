@@ -25,8 +25,16 @@ start_mcp_servers :: proc() -> ([dynamic]^mcp.Server, mcp.Server_Config_Set) {
     if !ok do return servers, {}
 
     for cfg in configs.servers {
-        fmt.printf("[MCP] Conectando em '%s' (%s)...\n", cfg.name, cfg.command[0])
-        server, started := mcp.server_start(cfg.name, cfg.command)
+        server: ^mcp.Server
+        started: bool
+
+        if len(cfg.url) > 0 {
+            fmt.printf("[MCP] Conectando em '%s' (HTTP %s)...\n", cfg.name, cfg.url)
+            server, started = mcp.server_start_http(cfg.name, cfg.url, cfg.bearer)
+        } else {
+            fmt.printf("[MCP] Conectando em '%s' (%s)...\n", cfg.name, cfg.command[0])
+            server, started = mcp.server_start(cfg.name, cfg.command)
+        }
         if !started {
             fmt.printf("[MCP] Falha ao conectar em '%s'; seguindo sem ele.\n", cfg.name)
             continue

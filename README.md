@@ -61,8 +61,10 @@ Defina `AGNT_DEBUG=1` para ver os logs internos de diagnóstico do loop do agent
 
 ## 🔌 MCP (Model Context Protocol)
 
-O Agnt é um **cliente MCP** via stdio: qualquer servidor que fale o protocolo
-pode expor ferramentas ao agente, sem código novo.
+O Agnt é um **cliente MCP** e fala os dois transportes do protocolo:
+**stdio** (processo filho) e **Streamable HTTP** (POST em um endpoint único).
+Qualquer servidor que fale o protocolo pode expor ferramentas ao agente, sem
+código novo.
 
 Configure em `~/.agnt/config/mcp.json` (veja `mcp.example.json`):
 
@@ -73,8 +75,34 @@ Configure em `~/.agnt/config/mcp.json` (veja `mcp.example.json`):
       "command": ["npx", "-y", "@modelcontextprotocol/server-filesystem", "/tmp"]
     },
     "google-workspace": {
-      "command": ["npx", "-y", "@n24q02m/workspace"],
+      "command": ["uvx", "google-workspace-mcp"],
       "enabled_tools": ["calendar_listEvents", "drive_search"]
+    },
+    "figma": {
+      "url": "http://127.0.0.1:3845/mcp"
+    }
+  }
+}
+```
+
+Cada servidor declara **exatamente um** dos dois campos, e o transporte é
+deduzido daí:
+
+- `command` — argv completo do processo, JSON-RPC por linha em stdin/stdout.
+- `url` — endpoint Streamable HTTP. A resposta pode vir como `application/json`
+  ou como `text/event-stream`; o cliente escolhe pelo `Content-Type`, guarda o
+  `Mcp-Session-Id` devolvido no `initialize` e o reenvia em toda requisição, e
+  encerra a sessão com `DELETE` ao sair.
+- `bearer` — opcional, envia `Authorization: Bearer <token>` no transporte HTTP.
+
+```json
+{
+  "servers": {
+    "figma-desktop": { "url": "http://127.0.0.1:3845/mcp" },
+    "remoto": {
+      "url": "https://servidor.exemplo/mcp",
+      "bearer": "seu-token",
+      "enabled_tools": ["buscar"]
     }
   }
 }
@@ -88,16 +116,23 @@ As ferramentas aparecem para o modelo com o prefixo `mcp__<servidor>__<tool>`
   120 tools, e todos os schemas vão no payload de cada requisição.
 - **Falha não bloqueia:** servidor que não sobe é ignorado com aviso no stderr;
   servidor que morre no meio do caminho devolve erro de ferramenta ao modelo.
-- **stdio apenas.** Servidores remotos (Streamable HTTP + OAuth, como o Figma
-  remoto e o Atlassian oficial) ainda não são suportados; para esses casos use
-  a variante self-hosted/stdio, quando existir.
+- **OAuth ainda não é suportado.** Servidores Streamable HTTP que exigem
+  autorização interativa (Figma remoto, Atlassian oficial) devolvem `401`/`403`
+  e o cliente reporta o erro sem derrubar o agente; use `bearer` para tokens
+  estáticos. O **Figma desktop**, em `http://127.0.0.1:3845/mcp`, não exige auth
+  e funciona direto.
+- **HTTP sem dependência extra:** as chamadas usam `curl` (mesmo caminho do
+  provedor), com `--max-time 60` por requisição.
 
-| Ecossistema | Opção stdio |
-| --- | --- |
-| Google Workspace (Agenda/Drive/Docs) | `@n24q02m/workspace`, `google_workspace_mcp` |
-| Jira / Confluence | `mcp-atlassian` (`uvx mcp-atlassian`) |
-| Trello | `@delorenj/mcp-server-trello` |
-| Sistema de arquivos | `@modelcontextprotocol/server-filesystem` |
+| Ecossistema | Transporte | Opção |
+| --- | --- | --- |
+| Figma (desktop) | HTTP | `http://127.0.0.1:3845/mcp` (sem auth) |
+| Figma (remoto) | HTTP + OAuth | `https://mcp.figma.com/mcp` (exige client do catálogo Figma) |
+| Google Workspace (Agenda/Drive/Docs) | stdio | `google-workspace-mcp` (`taylorwilsdon/google_workspace_mcp`) |
+| Jira / Confluence | stdio | `mcp-atlassian` (`uvx mcp-atlassian`) |
+| Trello | stdio | `@delorenj/mcp-server-trello` |
+| Sistema de arquivos | stdio | `@modelcontextprotocol/server-filesystem` |
+| Atlassian oficial | HTTP + OAuth | `https://mcp.atlassian.com/v2/mcp` |
 
 ## 🧪 Tests
 
@@ -106,7 +141,10 @@ odin test tests
 ```
 
 The suite covers HTML extraction, DuckDuckGo result parsing, the SSE streaming
-parser, the SQLite memory layer and Web search URL handling — no network needed.
+parser, the SQLite memory layer, Web search URL handling and the MCP client
+(JSON-RPC, config, prefixing, stdio and Streamable HTTP transports) — no network
+needed: the MCP tests spawn local fake servers (`tests/fake_stdio_mcp.py`,
+`tests/fake_http_mcp.py`).
 The Odin test runner also reports memory leaks per test (see `tests/README.md`).
 
 ## 🖥️ Service Management

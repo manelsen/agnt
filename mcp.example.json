@@ -5,7 +5,7 @@
     },
 
     "google-workspace": {
-      "command": ["npx", "-y", "@n24q02m/workspace"],
+      "command": ["uvx", "google-workspace-mcp"],
       "enabled_tools": [
         "calendar_listEvents",
         "calendar_getEvent",
@@ -17,6 +17,16 @@
     "jira": {
       "command": ["uvx", "mcp-atlassian"],
       "enabled_tools": ["jira_search", "jira_get_issue", "jira_create_issue"]
+    },
+
+    "figma-desktop": {
+      "url": "http://127.0.0.1:3845/mcp"
+    },
+
+    "servidor-remoto": {
+      "url": "https://exemplo.com/mcp",
+      "bearer": "substitua-pelo-seu-token",
+      "enabled_tools": ["buscar", "ler"]
     },
 
     "trello": {

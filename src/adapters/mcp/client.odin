@@ -23,14 +23,29 @@ Remote_Tool :: struct {
     schema_json: string,
 }
 
-// Servidor MCP conectado por stdio.
+// Transporte usado para falar com o servidor.
+Transport :: enum {
+    Stdio,           // processo filho, JSON-RPC por linha em stdin/stdout
+    Streamable_HTTP, // POST em um único endpoint (JSON ou SSE na resposta)
+}
+
+// Servidor MCP conectado (stdio ou Streamable HTTP).
 Server :: struct {
     name:      string,
-    process:   os.Process,
-    stdin:     ^os.File, // escreve requisições
-    stdout:    ^os.File, // lê respostas
+    transport: Transport,
+
+    // --- stdio ---
+    process: os.Process,
+    stdin:   ^os.File, // escreve requisições
+    stdout:  ^os.File, // lê respostas
+    buffer:  [dynamic]byte, // resto de linha incompleta
+
+    // --- Streamable HTTP ---
+    url:        string,
+    session_id: string, // `Mcp-Session-Id` devolvido no initialize
+    bearer:     string, // token opcional (`Authorization: Bearer ...`)
+
     next_id:   i64,
-    buffer:    [dynamic]byte, // resto de linha incompleta
     tools:     [dynamic]Remote_Tool,
     last_error: string,
     alive:     bool,
@@ -38,7 +53,8 @@ Server :: struct {
 
 // --- ciclo de vida ---
 
-// Sobe o processo e faz o handshake. `command` é o argv completo.
+// Sobe o processo (transporte stdio) e faz o handshake.
+// `command` é o argv completo.
 server_start :: proc(name: string, command: []string) -> (s: ^Server, ok: bool) {
     if len(command) == 0 do return nil, false
 
@@ -73,6 +89,7 @@ server_start :: proc(name: string, command: []string) -> (s: ^Server, ok: bool) 
 
     s = new(Server)
     s.name = strings.clone(name)
+    s.transport = .Stdio
     s.process = proc_handle
     s.stdin = in_w
     s.stdout = out_r
@@ -91,6 +108,11 @@ server_start :: proc(name: string, command: []string) -> (s: ^Server, ok: bool) 
 server_stop :: proc(s: ^Server) {
     if s == nil do return
     s.alive = false
+
+    if s.transport == .Streamable_HTTP {
+        http_end_session(s)
+        return
+    }
 
     // Fechar o stdin sinaliza EOF: servidores bem comportados saem sozinhos.
     if s.stdin != nil {
@@ -113,6 +135,9 @@ server_destroy :: proc(s: ^Server) {
     server_stop(s)
     delete(s.name)
     delete(s.buffer)
+    if len(s.url) > 0 do delete(s.url)
+    if len(s.session_id) > 0 do delete(s.session_id)
+    if len(s.bearer) > 0 do delete(s.bearer)
     for t in s.tools {
         delete(t.name)
         delete(t.description)
@@ -227,6 +252,13 @@ server_request :: proc(s: ^Server, method: string, params: Maybe(json.Value)) ->
     }
     defer delete(line)
 
+    // Streamable HTTP: cada mensagem é um POST, a resposta vem no mesmo ciclo.
+    if s.transport == .Streamable_HTTP {
+        msg, handled := http_rpc(s, line)
+        if !handled do return nil, false
+        return finish_response(s, &msg)
+    }
+
     if !server_write(s, line) do return nil, false
 
     for {
@@ -257,18 +289,30 @@ server_request :: proc(s: ^Server, method: string, params: Maybe(json.Value)) ->
             continue
         }
 
-        if err_value, has_error := msg.error.?; has_error {
-            server_set_error(s, fmt.tprintf("erro do servidor: %s (código %d)", err_value.message, err_value.code))
-            rpc_message_destroy(&msg)
-            return nil, false
-        }
-
-        result, _ = msg.result.?
-        // `msg` deixa de ser dono do resultado a partir daqui.
-        msg.result = nil
-        rpc_message_destroy(&msg)
-        return result, true
+        return finish_response(s, &msg)
     }
+}
+
+// Converte uma mensagem de resposta em `result`, registrando erros do servidor.
+finish_response :: proc(s: ^Server, msg: ^RPC_Message) -> (result: json.Value, ok: bool) {
+    if err_value, has_error := msg.error.?; has_error {
+        server_set_error(s, fmt.tprintf("erro do servidor: %s (código %d)", err_value.message, err_value.code))
+        rpc_message_destroy(msg)
+        return nil, false
+    }
+
+    result, _ = msg.result.?
+    // `msg` deixa de ser dono do resultado a partir daqui.
+    msg.result = nil
+    rpc_message_destroy(msg)
+    return result, true
+}
+
+// Envia uma notificação (sem `id`), por qualquer transporte.
+server_send_notification :: proc(s: ^Server, line: string) -> bool {
+    if s == nil || !s.alive do return false
+    if s.transport == .Streamable_HTTP do return http_notify(s, line)
+    return server_write(s, line)
 }
 
 // Handshake: `initialize` + `notifications/initialized`.
@@ -295,7 +339,7 @@ server_initialize :: proc(s: ^Server) -> bool {
     note, encoded := rpc_encode_notification("notifications/initialized", nil)
     if !encoded do return false
     defer delete(note)
-    return server_write(s, note)
+    return server_send_notification(s, note)
 }
 
 // `tools/list`, seguindo paginação por `nextCursor`.
