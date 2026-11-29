@@ -100,6 +100,12 @@ if !model_ok {
     fmt.printf("[Init] Usando Provedor em %s (Modelo: %s).\n", compat_base, model)
     provider := providers.make_compatible_provider(compat_base, compat_key, model)
 
+    // No terminal, mostra o texto conforme chega. O canal Telegram não usa
+    // esse caminho (ele trabalha com mensagens completas).
+    if !tg_ok {
+        providers.enable_cli_streaming(&provider)
+    }
+
     // Inicialização da Memória (Heap)
     workspace := config.get_workspace_path()
     memory := agnt_core.memory_init(workspace)

@@ -223,16 +223,22 @@ extract_search_results :: proc(html: string, allocator := context.allocator) -> 
             fmt.sbprintf(&sb, "%d. %s\n", count, title)
 
             if href := attribute_value(rest, "href"); len(href) > 0 {
-                fmt.sbprintf(&sb, "   URL: %s\n", clean_search_url(href))
+                url := clean_search_url(href, allocator)
+                if len(url) > 0 do fmt.sbprintf(&sb, "   URL: %s\n", url)
+                delete(url)
             }
 
             if s_idx := strings.index(rest, "result__snippet"); s_idx >= 0 {
-                if snippet, snippet_ok := anchor_text(rest[s_idx:]); snippet_ok && len(snippet) > 0 {
+                snippet, snippet_ok := anchor_text(rest[s_idx:])
+                if snippet_ok && len(snippet) > 0 {
                     fmt.sbprintf(&sb, "   %s\n", snippet)
                 }
+                delete(snippet)
             }
             strings.write_byte(&sb, '\n')
         }
+        // `anchor_text` aloca o texto convertido; sem isso vazava por resultado.
+        delete(title)
 
         // Avança para depois do </a> deste resultado.
         if close := strings.index(rest, "</a>"); close >= 0 {
@@ -292,9 +298,16 @@ attribute_value :: proc(s: string, name: string) -> string {
 }
 
 // O DuckDuckGo embrulha URLs num redirecionador; mostra o destino real.
-clean_search_url :: proc(url: string) -> string {
+// Sempre devolve memória nova: quem chama é dono e deve liberar.
+clean_search_url :: proc(url: string, allocator := context.allocator) -> string {
     marker := "uddg="
     idx := strings.index(url, marker)
-    if idx < 0 do return url
-    return url_decode(strings.split(url[idx + len(marker):], "&")[0])
+    if idx < 0 do return strings.clone(url, allocator)
+
+    // Sem `strings.split`: a fatia seria alocada e nunca liberada.
+    encoded := url[idx + len(marker):]
+    if amp := strings.index_byte(encoded, '&'); amp >= 0 {
+        encoded = encoded[:amp]
+    }
+    return url_decode(encoded, allocator)
 }

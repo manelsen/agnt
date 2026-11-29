@@ -6,50 +6,51 @@ import "core:strconv"
 
 // --- Utilidades de HTML (usadas pelas tools de web) ---
 
-// Converte uma entidade HTML ("&amp;", "&#39;", "&nbsp;"...) para o texto real.
-decode_entity :: proc(entity: string) -> (out: string, ok: bool) {
+// Escreve em `sb` o texto correspondente a uma entidade HTML ("amp", "#39",
+// "nbsp"...). Retorna false quando a entidade não é reconhecida.
+//
+// Escrever direto no builder de destino evita alocar: a versão anterior
+// devolvia strings próprias para as entidades numéricas e o chamador nunca
+// tinha como saber que precisava liberá-las.
+decode_entity :: proc(sb: ^strings.Builder, entity: string) -> bool {
     switch entity {
-    case "amp":   return "&", true
-    case "lt":    return "<", true
-    case "gt":    return ">", true
-    case "quot":  return "\"", true
-    case "apos":  return "'", true
-    case "nbsp":  return " ", true
-    case "ndash": return "-", true
-    case "mdash": return "-", true
-    case "hellip":return "...", true
-    case "laquo": return "<<", true
-    case "raquo": return ">>", true
-    case "copy":  return "(c)", true
-    case "reg":   return "(r)", true
-    case "trade": return "(tm)", true
-    case "euro":  return "EUR", true
+    case "amp":    strings.write_byte(sb, '&');  return true
+    case "lt":     strings.write_byte(sb, '<');  return true
+    case "gt":     strings.write_byte(sb, '>');  return true
+    case "quot":   strings.write_byte(sb, '"');  return true
+    case "apos":   strings.write_byte(sb, '\''); return true
+    case "nbsp":   strings.write_byte(sb, ' ');  return true
+    case "ndash":  strings.write_byte(sb, '-');  return true
+    case "mdash":  strings.write_byte(sb, '-');  return true
+    case "hellip": strings.write_string(sb, "..."); return true
+    case "copy":   strings.write_string(sb, "(c)"); return true
+    case "reg":    strings.write_string(sb, "(r)"); return true
+    case "trade":  strings.write_string(sb, "(tm)"); return true
+    case "euro":   strings.write_string(sb, "EUR"); return true
     }
 
     if len(entity) > 1 && entity[0] == '#' {
         number := entity[1:]
-        if len(number) == 0 do return "", false
+        if len(number) == 0 do return false
+
         base := 10
         if number[0] == 'x' || number[0] == 'X' {
             number = number[1:]
             base = 16
         }
+
         value: int
+        valid: bool
         switch base {
-        case 16: value, ok = strconv.parse_int(number, 16)
-        case 10: value, ok = strconv.parse_int(number)
+        case 16: value, valid = strconv.parse_int(number, 16)
+        case 10: value, valid = strconv.parse_int(number)
         }
-        if ok && value > 0 && value <= 0x10FFFF {
-            // Buffer do chamador: `tprintf` usa o alocador temporário e seria
-            // invalidado antes de o texto ser copiado para o resultado.
-            sb := strings.builder_make(context.allocator)
-            strings.write_rune(&sb, rune(value))
-            out = strings.clone(strings.to_string(sb))
-            strings.builder_destroy(&sb)
-            return out, true
+        if valid && value > 0 && value <= 0x10FFFF {
+            strings.write_rune(sb, rune(value))
+            return true
         }
     }
-    return "", false
+    return false
 }
 
 // Remove tags, comentários, scripts e estilos, devolvendo texto legível.
@@ -138,8 +139,7 @@ html_to_text :: proc(html: string, allocator := context.allocator) -> string {
             }
             if end > 0 {
                 entity := html[i + 1 : end]
-                if decoded, ok := decode_entity(entity); ok {
-                    strings.write_string(&sb, decoded)
+                if decode_entity(&sb, entity) {
                     i = end + 1
                     continue
                 }

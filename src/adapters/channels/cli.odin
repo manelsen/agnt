@@ -15,6 +15,11 @@ CLI_Channel :: struct {
 }
 
 cli_send :: proc(self: rawptr, msg: agnt_types.Message) -> bool {
+    // Se o texto já foi impresso durante o streaming, não repete.
+    if agnt_util.take_stream_displayed() {
+        fmt.println()
+        return true
+    }
     fmt.printf("\n[Assistant]: %s\n\n", msg.content)
     return true
 }

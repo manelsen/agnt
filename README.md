@@ -53,7 +53,21 @@ O agente também aceita entrada por pipe, o que facilita scripts e testes:
 printf 'liste meus arquivos\n/exit\n' | ./agnt
 ```
 
+No terminal, a resposta é impressa **enquanto o modelo escreve** (streaming SSE via
+`curl -N`). Provedores que ignoram `stream: true` continuam funcionando: o corpo
+JSON completo é tratado como fallback.
+
 Defina `AGNT_DEBUG=1` para ver os logs internos de diagnóstico do loop do agente.
+
+## 🧪 Tests
+
+```bash
+odin test tests
+```
+
+The suite covers HTML extraction, DuckDuckGo result parsing, the SSE streaming
+parser, the SQLite memory layer and Web search URL handling — no network needed.
+The Odin test runner also reports memory leaks per test (see `tests/README.md`).
 
 ## 🖥️ Service Management
 Agnt can run as a background service on Linux:

@@ -9,12 +9,25 @@ import "core:encoding/json"
 import "core:strings"
 import "core:path/filepath"
 import "core:strconv"
+import "../../agnt_util"
+
+// Recebe cada pedaço de texto da resposta conforme chega do provedor.
+On_Content_Chunk :: #type proc(user_data: rawptr, chunk: string)
+
+// Chamado uma vez quando o streaming termina.
+On_Stream_End :: #type proc(user_data: rawptr)
 
 Compatible_Provider :: struct {
     api_key:    string,
     api_base:   string,
     model:      string,
     last_error: string,
+
+    // Opcional: quando definido, a requisição pede `stream: true` e cada
+    // pedaço é entregue aqui (o texto também é acumulado no retorno).
+    on_content_chunk: On_Content_Chunk,
+    on_stream_end:    On_Stream_End,
+    chunk_user_data:  rawptr,
 }
 
 // Guarda a última mensagem de erro para o chamador exibir algo útil.
@@ -26,6 +39,36 @@ compatible_set_error :: proc(s: ^Compatible_Provider, msg: string) {
 compatible_last_error :: proc(self: rawptr) -> string {
     s := cast(^Compatible_Provider)self
     return s.last_error
+}
+
+// Liga o streaming de texto no terminal para este provedor.
+enable_cli_streaming :: proc(p: ^agnt_ports.Provider) {
+    if p == nil do return
+    s := cast(^Compatible_Provider)p.data
+    s.on_content_chunk = cli_stream_chunk
+    s.on_stream_end = cli_stream_end
+    s.chunk_user_data = nil
+}
+
+// Fecha a linha depois do streaming e avisa o canal de que o texto já saiu.
+cli_stream_end :: proc(user_data: rawptr) {
+    fmt.println()
+    _ = os.flush(os.stdout)
+    agnt_util.stream_displayed = true
+}
+
+// Escreve o pedaço recebido direto no terminal (sem quebra de linha).
+cli_stream_chunk :: proc(user_data: rawptr, chunk: string) {
+    fmt.print(chunk)
+    _ = os.flush(os.stdout)
+}
+
+// Dica de "estou trabalhando" impressa antes de cada requisição, para o
+// usuário não achar que o CLI travou enquanto o modelo responde.
+compatible_status_hint :: proc(self: rawptr) {
+    s := cast(^Compatible_Provider)self
+    fmt.printf("[%s] pensando... (%s)\n", s.model, s.api_base)
+    _ = os.flush(os.stdout)
 }
 
 compatible_complete :: proc(self: rawptr, session: ^agnt_types.Session, tools: []agnt_ports.Tool, extra_system: []agnt_types.Message) -> (agnt_types.Message, bool) {
@@ -100,7 +143,13 @@ compatible_complete :: proc(self: rawptr, session: ^agnt_types.Session, tools: [
             strings.write_string(&buf, `"`)
         }
 
-        strings.write_string(&buf, "}")
+        // Streaming só quando alguém vai consumir os pedaços: caso contrário o
+    // provedor devolveria SSE e o parse do JSON final quebraria.
+    if s.on_content_chunk != nil {
+        strings.write_string(&buf, `,"stream":true`)
+    }
+
+    strings.write_string(&buf, "}")
     }
     strings.write_string(&buf, "]")
 
@@ -121,6 +170,12 @@ compatible_complete :: proc(self: rawptr, session: ^agnt_types.Session, tools: [
             strings.write_string(&buf, `}}`)
         }
         strings.write_string(&buf, "]")
+    }
+
+    // Streaming só quando alguém vai consumir os pedaços: caso contrário o
+    // provedor devolveria SSE e o parse do JSON final quebraria.
+    if s.on_content_chunk != nil {
+        strings.write_string(&buf, `,"stream":true`)
     }
 
     strings.write_string(&buf, "}")
@@ -163,6 +218,11 @@ compatible_complete :: proc(self: rawptr, session: ^agnt_types.Session, tools: [
         command = cmd,
     }
 
+    // --- STREAMING ---
+    if s.on_content_chunk != nil {
+        return compatible_complete_streaming(s, desc, auth_header)
+    }
+
     state, stdout, stderr, err := os.process_exec(desc, context.allocator)
     if err != nil {
         compatible_set_error(s, fmt.tprintf("falha ao executar curl: %v (o curl está instalado?)", err))
@@ -198,22 +258,36 @@ compatible_complete :: proc(self: rawptr, session: ^agnt_types.Session, tools: [
     }
 
     if http_status >= 400 {
-        detail := strings.trim_space(body)
-        if len(detail) > 400 do detail = detail[:400]
-        hint := ""
-        switch http_status {
-        case 401, 403: hint = " — verifique a API key (rode ./agnt --setup)"
-        case 404:      hint = " — verifique a URL base e o nome do modelo"
-        case 429:      hint = " — limite de requisições atingido, tente de novo em instantes"
-        case 400:      hint = " — requisição rejeitada pelo provedor"
-        }
-        if detail == "" do detail = "(corpo vazio)"
-        compatible_set_error(s, fmt.tprintf("HTTP %d%s: %s", http_status, hint, detail))
-        fmt.printf("[Compat Error] HTTP %d%s\n", http_status, hint)
-        fmt.printf("[Compat Error] Resposta do provedor: %s\n", detail)
+        classify_http_error(s, http_status, body)
         return {}, false
     }
 
+    reply, parse_ok := parse_completion_body(s, body)
+    if !parse_ok do return {}, false
+    return reply, true
+}
+
+
+// Traduz um status HTTP de erro em mensagem acionável (usado nos dois caminhos).
+classify_http_error :: proc(s: ^Compatible_Provider, http_status: int, body: string) {
+    detail := strings.trim_space(body)
+    if len(detail) > 400 do detail = detail[:400]
+    hint := ""
+    switch http_status {
+    case 401, 403: hint = " — verifique a API key (rode ./agnt --setup)"
+    case 404:      hint = " — verifique a URL base e o nome do modelo"
+    case 429:      hint = " — limite de requisições atingido, tente de novo em instantes"
+    case 400:      hint = " — requisição rejeitada pelo provedor"
+    }
+    if detail == "" do detail = "(corpo vazio)"
+    compatible_set_error(s, fmt.tprintf("HTTP %d%s: %s", http_status, hint, detail))
+    fmt.printf("[Compat Error] HTTP %d%s\n", http_status, hint)
+    fmt.printf("[Compat Error] Resposta do provedor: %s\n", detail)
+}
+
+// Converte o corpo de uma resposta completa (`choices[0].message`) em Message.
+// Compartilhado entre o caminho normal e o fallback do streaming.
+parse_completion_body :: proc(s: ^Compatible_Provider, body: string) -> (agnt_types.Message, bool) {
     // `json.unmarshal` não libera nada: strings e slices precisam ser
     // destruídos explicitamente, inclusive no caminho de sucesso.
     resp_data: Completion_Response
@@ -307,6 +381,127 @@ json_escape_utf8 :: proc(s: string, allocator := context.allocator) -> string {
     return strings.to_string(b)
 }
 
+
+// Executa o curl em modo streaming e entrega cada pedaço de texto ao hook.
+//
+// O corpo vem como Server-Sent Events (`data: {...}` por linha). Ao final,
+// devolve uma mensagem .Assistant com o texto acumulado — o chamador trata o
+// resultado exatamente como no modo sem streaming.
+compatible_complete_streaming :: proc(s: ^Compatible_Provider, desc: os.Process_Desc, auth_header: string) -> (agnt_types.Message, bool) {
+    desc := desc
+    // `-N` desliga o buffer do curl; sem isso os eventos chegam todos no fim.
+    desc.command = desc.command
+    cmd := make([dynamic]string, context.allocator)
+    defer delete(cmd)
+    for arg in desc.command {
+        // `-N` desliga o buffer do curl. O `-w "\n%{http_code}"` continua:
+        // é por ele que erros HTTP (401, 429...) são distinguidos aqui também.
+        append(&cmd, arg == "-s" ? "-sN" : arg)
+    }
+    desc.command = cmd[:]
+
+    stdout_r, stdout_w, pipe_err := os.pipe()
+    if pipe_err != nil {
+        compatible_set_error(s, fmt.tprintf("falha ao criar pipe: %v", pipe_err))
+        return {}, false
+    }
+    defer os.close(stdout_r)
+
+    desc.stdout = stdout_w
+    proc_handle, err := os.process_start(desc)
+    os.close(stdout_w) // o filho já tem a sua cópia
+    if err != nil {
+        compatible_set_error(s, fmt.tprintf("falha ao executar curl: %v (o curl está instalado?)", err))
+        fmt.println("[Compat Error] Falha ao executar curl:", err)
+        return {}, false
+    }
+
+    reply := agnt_types.Message {
+        role = .Assistant,
+        timestamp = time.now(),
+        tool_calls = make([dynamic]agnt_types.Tool_Call),
+    }
+
+    collected := strings.builder_make(context.allocator)
+    // Guarda o corpo bruto: se o provedor ignorar `stream:true` e responder um
+    // JSON comum, é dele que a resposta será extraída.
+    raw_body := strings.builder_make(context.allocator)
+    defer strings.builder_destroy(&raw_body)
+
+    acc: agnt_util.SSE_Accumulator
+    defer agnt_util.sse_destroy(&acc)
+
+    emitted := false
+    buf: [4096]byte
+    for {
+        n, read_err := os.read(stdout_r, buf[:])
+        if n > 0 {
+            strings.write_bytes(&raw_body, buf[:n])
+            text, _ := agnt_util.sse_feed(&acc, buf[:n])
+            if len(text) > 0 {
+                strings.write_string(&collected, text)
+                if s.on_content_chunk != nil {
+                    s.on_content_chunk(s.chunk_user_data, text)
+                    emitted = true
+                }
+                delete(text)
+            }
+        }
+        if read_err != nil || n == 0 do break
+    }
+
+    state, wait_err := os.process_wait(proc_handle)
+    if wait_err != nil {
+        compatible_set_error(s, fmt.tprintf("falha ao aguardar curl: %v", wait_err))
+    } else if state.exit_code != 0 {
+        hint := ""
+        switch state.exit_code {
+        case 6:  hint = " (não foi possível resolver o host)"
+        case 7:  hint = " (conexão recusada — o servidor está no ar?)"
+        case 28: hint = " (timeout aguardando resposta)"
+        case 35: hint = " (falha de TLS)"
+        }
+        compatible_set_error(s, fmt.tprintf("falha de rede ao chamar %s (curl %d)%s", s.api_base, state.exit_code, hint))
+        fmt.printf("[Compat Error] Falha de rede (curl %d)%s.\n", state.exit_code, hint)
+        strings.builder_destroy(&collected)
+        return {}, false
+    }
+
+    // Separa o status HTTP que o `-w` anexou ao final do corpo.
+    raw := strings.to_string(raw_body)
+    http_status := 0
+    if nl := strings.last_index_byte(raw, '\n'); nl >= 0 {
+        if v, ok := strconv.parse_int(strings.trim_space(raw[nl + 1:])); ok {
+            http_status = v
+            raw = raw[:nl]
+        }
+    }
+
+    if http_status >= 400 {
+        classify_http_error(s, http_status, raw)
+        strings.builder_destroy(&collected)
+        return {}, false
+    }
+
+    reply.content = strings.clone(strings.to_string(collected))
+    strings.builder_destroy(&collected)
+    // Só anuncia o fim do streaming se algo foi de fato impresso: sem isso o
+    // canal acharia que o texto já apareceu e não mostraria a resposta.
+    if emitted && s.on_stream_end != nil do s.on_stream_end(s.chunk_user_data)
+
+    if len(reply.content) == 0 && len(reply.tool_calls) == 0 {
+        // Provedor pode ter respondido JSON completo mesmo com `stream:true`.
+        if fallback, fallback_ok := parse_completion_body(s, raw); fallback_ok {
+            return fallback, true
+        }
+        if len(s.last_error) == 0 {
+            compatible_set_error(s, "o provedor encerrou o streaming sem conteúdo (a API suporta stream?)")
+        }
+        return {}, false
+    }
+    return reply, true
+}
+
 make_compatible_provider :: proc(api_base: string, api_key: string, model: string) -> agnt_ports.Provider {
     data := new(Compatible_Provider)
     data.api_key = api_key
@@ -317,5 +512,6 @@ make_compatible_provider :: proc(api_base: string, api_key: string, model: strin
         data = data,
         complete = compatible_complete,
         last_error = compatible_last_error,
+        status_hint = compatible_status_hint,
     }
 }

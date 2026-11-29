@@ -223,6 +223,7 @@ agent_loop :: proc(a: ^Agent) {
 
             // 3. Solicita resposta do LLM
             dbg("[Debug Agent] Chamando complete do provider...")
+            if a.provider.status_hint != nil do a.provider.status_hint(a.provider.data)
             reply, success := a.provider.complete(a.provider.data, a.session, a.tools[:], extra_system[:])
             dbg(fmt.tprintf("[Debug Agent] Complete retornado. Success: %v", success))
             free_extra_system(&extra_system)

@@ -30,5 +30,6 @@ downloads/
 *.swp
 *~
 
-# Sanitizer builds (temporários)
+# Builds de teste/sanitizer (temporários)
 agnt_asan
+agnt_tests
