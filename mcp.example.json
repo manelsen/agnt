@@ -1,0 +1,27 @@
+{
+  "servers": {
+    "filesystem": {
+      "command": ["npx", "-y", "@modelcontextprotocol/server-filesystem", "/tmp"]
+    },
+
+    "google-workspace": {
+      "command": ["npx", "-y", "@n24q02m/workspace"],
+      "enabled_tools": [
+        "calendar_listEvents",
+        "calendar_getEvent",
+        "drive_search",
+        "drive_getFile"
+      ]
+    },
+
+    "jira": {
+      "command": ["uvx", "mcp-atlassian"],
+      "enabled_tools": ["jira_search", "jira_get_issue", "jira_create_issue"]
+    },
+
+    "trello": {
+      "command": ["npx", "-y", "@delorenj/mcp-server-trello"],
+      "enabled_tools": ["get_boards", "get_lists", "get_cards"]
+    }
+  }
+}

@@ -1,0 +1,149 @@
+package mcp
+
+import "core:encoding/json"
+import "core:fmt"
+import "core:os"
+import "core:path/filepath"
+import "core:strings"
+
+// Formato do arquivo `~/.agnt/config/mcp.json`:
+//
+// {
+//   "servers": {
+//     "workspace": {
+//       "command": ["npx", "-y", "@modelcontextprotocol/server-filesystem", "/tmp"],
+//       "enabled_tools": ["read_file", "list_directory"]
+//     }
+//   }
+// }
+//
+// `enabled_tools` é opcional; quando presente, só essas ferramentas ficam
+// visíveis para o modelo. Isso importa de verdade: um servidor do Google
+// Workspace expõe 120 tools, e mandar todos os schemas estoura o contexto.
+
+Server_Config :: struct {
+    name:          string,
+    command:       []string,
+    enabled_tools: []string,
+}
+
+Server_Config_Set :: struct {
+    servers: []Server_Config,
+}
+
+server_config_destroy :: proc(set: ^Server_Config_Set) {
+    for &s in set.servers {
+        delete(s.name)
+        for cmd in s.command do delete(cmd)
+        delete(s.command)
+        for tool in s.enabled_tools do delete(tool)
+        delete(s.enabled_tools)
+    }
+    delete(set.servers)
+}
+
+// Caminho padrão do arquivo de configuração.
+default_config_path :: proc(allocator := context.allocator) -> string {
+    home, _ := os.user_home_dir(allocator)
+    defer delete(home)
+    path, _ := filepath.join({home, ".agnt", "config", "mcp.json"}, allocator)
+    return path
+}
+
+// Lê e valida o arquivo. Arquivo ausente não é erro: devolve conjunto vazio.
+//
+// O arquivo é percorrido à mão (`json.parse` + inspeção do `Value`) em vez de
+// `json.unmarshal` em `map[string]...`: assim cada string tem dono explícito e
+// nada vaza, mesmo com configuração malformada.
+load_config :: proc(path: string) -> (set: Server_Config_Set, ok: bool) {
+    data, read_err := os.read_entire_file(path, context.allocator)
+    if read_err != nil {
+        // Ausência é o caso normal (nenhum servidor configurado).
+        return {}, true
+    }
+    defer delete(data)
+
+    root, parse_err := json.parse(data)
+    if parse_err != nil {
+        fmt.printf("[MCP] mcp.json inválido: %v\n", parse_err)
+        return {}, false
+    }
+    defer value_destroy(root)
+
+    root_obj, is_obj := root.(json.Object)
+    if !is_obj {
+        fmt.println("[MCP] mcp.json inválido: raiz não é um objeto")
+        return {}, false
+    }
+
+    servers_value, has_servers := root_obj["servers"]
+    if !has_servers do return {}, true // arquivo vazio de servidores
+
+    servers_obj, servers_ok := servers_value.(json.Object)
+    if !servers_ok {
+        fmt.println("[MCP] mcp.json inválido: 'servers' não é um objeto")
+        return {}, false
+    }
+
+    servers := make([dynamic]Server_Config)
+    for name, server_value in servers_obj {
+        server_obj, srv_ok := server_value.(json.Object)
+        if !srv_ok {
+            fmt.printf("[MCP] servidor '%s' ignorado: entrada não é objeto\n", name)
+            continue
+        }
+
+        command := read_string_array(server_obj["command"])
+        if len(command) == 0 {
+            fmt.printf("[MCP] servidor '%s' ignorado: 'command' vazio\n", name)
+            delete_string_array(command)
+            continue
+        }
+
+        cfg := Server_Config {
+            name          = strings.clone(name),
+            command       = command,
+            enabled_tools = read_string_array(server_obj["enabled_tools"]),
+        }
+        append(&servers, cfg)
+    }
+
+    // Ordena por nome para a inicialização ser previsível.
+    for i in 1 ..< len(servers) {
+        for j := i; j > 0 && servers[j].name < servers[j - 1].name; j -= 1 {
+            servers[j], servers[j - 1] = servers[j - 1], servers[j]
+        }
+    }
+
+    set.servers = servers[:]
+    return set, true
+}
+
+// Copia o conteúdo de um `json.Array` de strings. Devolve vazio se o valor
+// não for array.
+read_string_array :: proc(value: json.Value) -> []string {
+    arr, is_arr := value.(json.Array)
+    if !is_arr do return nil
+
+    out := make([dynamic]string)
+    for item in arr {
+        if s, is_str := item.(json.String); is_str {
+            append(&out, strings.clone(s))
+        }
+    }
+    return out[:]
+}
+
+delete_string_array :: proc(items: []string) {
+    for item in items do delete(item)
+    delete(items)
+}
+
+// A ferramenta está liberada pela allowlist? Lista vazia = todas.
+tool_enabled :: proc(cfg: ^Server_Config, tool_name: string) -> bool {
+    if cfg == nil || len(cfg.enabled_tools) == 0 do return true
+    for enabled in cfg.enabled_tools {
+        if enabled == tool_name do return true
+    }
+    return false
+}

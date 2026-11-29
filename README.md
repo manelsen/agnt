@@ -59,6 +59,46 @@ JSON completo é tratado como fallback.
 
 Defina `AGNT_DEBUG=1` para ver os logs internos de diagnóstico do loop do agente.
 
+## 🔌 MCP (Model Context Protocol)
+
+O Agnt é um **cliente MCP** via stdio: qualquer servidor que fale o protocolo
+pode expor ferramentas ao agente, sem código novo.
+
+Configure em `~/.agnt/config/mcp.json` (veja `mcp.example.json`):
+
+```json
+{
+  "servers": {
+    "filesystem": {
+      "command": ["npx", "-y", "@modelcontextprotocol/server-filesystem", "/tmp"]
+    },
+    "google-workspace": {
+      "command": ["npx", "-y", "@n24q02m/workspace"],
+      "enabled_tools": ["calendar_listEvents", "drive_search"]
+    }
+  }
+}
+```
+
+As ferramentas aparecem para o modelo com o prefixo `mcp__<servidor>__<tool>`
+(ex.: `mcp__filesystem__read_file`), evitando colisões entre servidores.
+
+- **`enabled_tools`** é opcional e funciona como allowlist. Use sempre que o
+  servidor expuser muitas ferramentas: um servidor do Google Workspace chega a
+  120 tools, e todos os schemas vão no payload de cada requisição.
+- **Falha não bloqueia:** servidor que não sobe é ignorado com aviso no stderr;
+  servidor que morre no meio do caminho devolve erro de ferramenta ao modelo.
+- **stdio apenas.** Servidores remotos (Streamable HTTP + OAuth, como o Figma
+  remoto e o Atlassian oficial) ainda não são suportados; para esses casos use
+  a variante self-hosted/stdio, quando existir.
+
+| Ecossistema | Opção stdio |
+| --- | --- |
+| Google Workspace (Agenda/Drive/Docs) | `@n24q02m/workspace`, `google_workspace_mcp` |
+| Jira / Confluence | `mcp-atlassian` (`uvx mcp-atlassian`) |
+| Trello | `@delorenj/mcp-server-trello` |
+| Sistema de arquivos | `@modelcontextprotocol/server-filesystem` |
+
 ## 🧪 Tests
 
 ```bash

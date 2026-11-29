@@ -10,6 +10,12 @@ odin test tests
 O runner de testes do Odin também rastreia vazamento de memória por teste; um
 `+++ leak` na saída indica alocação sem `delete`.
 
+> **Vazamentos conhecidos da stdlib:** os testes de `json`/MCP ainda mostram
+> alguns `+++ leak` de 2–17 B vindos de `core:encoding/json`
+> (`unmarshal_map_key`, `unmarshal_json_value`). São internos da biblioteca,
+> não do Agnt: onde o resultado importa (config e resultados de tool) o código
+> usa `json.parse` + destruição manual e não vaza nada.
+
 ## Cobertura
 
 | Arquivo | O que cobre |
@@ -17,4 +23,6 @@ O runner de testes do Odin também rastreia vazamento de memória por teste; um
 | `html_test.odin` | entidades HTML (nomeadas/numéricas), remoção de tags/scripts/estilos, HTML malformado, colapso de espaços, url encode/decode e regressão de NUL no resultado |
 | `web_test.odin` | extração de resultados do DuckDuckGo (título, URL decodificada, snippet, entidade), HTML truncado, `clean_search_url`, derivação da URL de `/models` |
 | `sse_test.odin` | parser de streaming: eventos completos, eventos picados byte a byte, `[DONE]`, junk/`content:null` |
+| `mcp_test.odin` | JSON-RPC 2.0 (encode/decode/erro), `tools/call` (`extract_call_text`, `isError`), config `mcp.json` com allowlist, e prefixo `mcp__servidor__tool` |
+| `mcp_integration_test.odin` | servidor MCP real por stdio (`/tmp/fake_mcp.py`): handshake, `tools/list`, `tools/call`, `isError`, argumentos inválidos e comando inexistente |
 | `memory_test.odin` | SQLite real em diretório temporário: store/update idempotente, recall por palavras, ausência de falso positivo, grafo (`connect`/`trace`), dump e `query_terms` |
