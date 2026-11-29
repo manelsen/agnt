@@ -184,6 +184,10 @@ compatible_complete :: proc(self: rawptr, session: ^agnt_types.Session, tools: [
     strings.write_string(&buf, "}")
     
     final_payload := strings.to_string(buf)
+    when #config(DEBUG_PAYLOAD, false) {
+        fmt.printf("[DBG payload] %d bytes, %d mensagens, %d no histórico\n",
+            len(final_payload), len(session.messages) + len(extra_system), len(session.messages))
+    }
     
     // Payload vai por arquivo temporário. `curl` só sabe ler de arquivo via `@`.
     tmp_dir, _ := os.temp_directory(context.allocator)
@@ -437,6 +441,21 @@ compatible_streaming_with_retry :: proc(s: ^Compatible_Provider, desc: os.Proces
     return {}, false
 }
 
+// Libera tudo que uma `Message` construída pelo provider possui. Sem isto, o
+// caminho de descarte (streaming sem conteúdo) vazava o conteúdo e as tool
+// calls a cada turno.
+message_destroy :: proc(msg: ^agnt_types.Message) {
+    if len(msg.content) > 0 do delete(msg.content)
+    for tc in msg.tool_calls {
+        if len(tc.id) > 0 do delete(tc.id)
+        if len(tc.type) > 0 do delete(tc.type)
+        if len(tc.function.name) > 0 do delete(tc.function.name)
+        if len(tc.function.arguments) > 0 do delete(tc.function.arguments)
+    }
+    delete(msg.tool_calls)
+    msg^ = {}
+}
+
 compatible_streaming_once :: proc(s: ^Compatible_Provider, desc_in: os.Process_Desc, auth_header: string) -> (msg_out: agnt_types.Message, ok: bool, retryable: bool, emitted_any: bool) {
     desc := desc_in
     // `-N` desliga o buffer do curl; sem isso os eventos chegam todos no fim.
@@ -541,8 +560,11 @@ compatible_streaming_once :: proc(s: ^Compatible_Provider, desc_in: os.Process_D
     if len(reply.content) == 0 && len(reply.tool_calls) == 0 {
         // Provedor pode ter respondido JSON completo mesmo com `stream:true`.
         if fallback, fallback_ok := parse_completion_body(s, raw); fallback_ok {
+            message_destroy(&reply) // o fallback substitui este reply vazio
             return fallback, true, false, emitted
         }
+        // Descarte: liberar o que já foi alocado antes de devolver erro.
+        message_destroy(&reply)
         if len(s.last_error) == 0 {
             compatible_set_error(s, "o provedor encerrou o streaming sem conteúdo (a API suporta stream?)")
         }
