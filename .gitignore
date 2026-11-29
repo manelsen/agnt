@@ -29,3 +29,6 @@ downloads/
 .idea/
 *.swp
 *~
+
+# Sanitizer builds (temporários)
+agnt_asan

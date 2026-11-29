@@ -50,12 +50,16 @@ memory_recall :: proc(m: ^Memory, query: string, limit: int = 5) -> [dynamic]Mem
 
     for entry in m.entries {
         key_lower := strings.to_lower(entry.key)
-        defer delete(key_lower)
-        
         content_lower := strings.to_lower(entry.content)
-        defer delete(content_lower)
 
-        if strings.contains(key_lower, query_lower) || strings.contains(content_lower, query_lower) {
+        matched := strings.contains(key_lower, query_lower) || strings.contains(content_lower, query_lower)
+
+        // Liberação imediata: `defer` dentro de `for` só roda no retorno, o que
+        // segura todas as alocações do laço e pode liberar memória ainda em uso.
+        delete(key_lower)
+        delete(content_lower)
+
+        if matched {
             append(&results, entry)
         }
         

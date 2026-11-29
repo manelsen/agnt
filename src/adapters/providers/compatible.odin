@@ -8,11 +8,24 @@ import "core:os"
 import "core:encoding/json"
 import "core:strings"
 import "core:path/filepath"
+import "core:strconv"
 
 Compatible_Provider :: struct {
-    api_key:  string,
-    api_base: string,
-    model:    string,
+    api_key:    string,
+    api_base:   string,
+    model:      string,
+    last_error: string,
+}
+
+// Guarda a última mensagem de erro para o chamador exibir algo útil.
+compatible_set_error :: proc(s: ^Compatible_Provider, msg: string) {
+    if len(s.last_error) > 0 do delete(s.last_error)
+    s.last_error = strings.clone(msg)
+}
+
+compatible_last_error :: proc(self: rawptr) -> string {
+    s := cast(^Compatible_Provider)self
+    return s.last_error
 }
 
 compatible_complete :: proc(self: rawptr, session: ^agnt_types.Session, tools: []agnt_ports.Tool, extra_system: []agnt_types.Message) -> (agnt_types.Message, bool) {
@@ -121,6 +134,7 @@ compatible_complete :: proc(self: rawptr, session: ^agnt_types.Session, tools: [
     tmp_file, _ := filepath.join({tmp_dir, tmp_name}, context.allocator)
     defer delete(tmp_file)
     if write_err := os.write_entire_file(tmp_file, transmute([]byte)final_payload); write_err != nil {
+        compatible_set_error(s, fmt.tprintf("falha ao gravar payload temporário: %v", write_err))
         fmt.println("[Compat Error] Falha ao escrever o payload temporário:", write_err)
         return {}, false
     }
@@ -138,6 +152,11 @@ compatible_complete :: proc(self: rawptr, session: ^agnt_types.Session, tools: [
         "-H", "Content-Type: application/json",
         "-H", auth_header,
         "-d", curl_data,
+        // Timeout evita travar para sempre se o provedor não responder.
+        "--max-time", "180",
+        // Acrescenta o status HTTP ao final, para distinguir erro de API
+        // (401, 404, 429...) de falha de rede.
+        "-w", "\n%{http_code}",
     }
 
     desc := os.Process_Desc {
@@ -146,6 +165,7 @@ compatible_complete :: proc(self: rawptr, session: ^agnt_types.Session, tools: [
 
     state, stdout, stderr, err := os.process_exec(desc, context.allocator)
     if err != nil {
+        compatible_set_error(s, fmt.tprintf("falha ao executar curl: %v (o curl está instalado?)", err))
         fmt.println("[Compat Error] Falha ao executar curl:", err)
         return {}, false
     }
@@ -153,7 +173,44 @@ compatible_complete :: proc(self: rawptr, session: ^agnt_types.Session, tools: [
     defer delete(stderr)
 
     if state.exit_code != 0 {
-        fmt.println("[Compat Error] Curl falhou com código:", state.exit_code)
+        // curl: 6 = DNS, 7 = conexão recusada, 28 = timeout, 35 = TLS
+        hint := ""
+        switch state.exit_code {
+        case 6:  hint = " (não foi possível resolver o host)"
+        case 7:  hint = " (conexão recusada — o servidor está no ar?)"
+        case 28: hint = " (timeout aguardando resposta)"
+        case 35: hint = " (falha de TLS)"
+        }
+        compatible_set_error(s, fmt.tprintf("falha de rede ao chamar %s (curl %d)%s", s.api_base, state.exit_code, hint))
+        fmt.printf("[Compat Error] Falha de rede (curl %d)%s.\n", state.exit_code, hint)
+        if len(stderr) > 0 do fmt.printf("[Compat Error] %s\n", strings.trim_space(string(stderr)))
+        return {}, false
+    }
+
+    // Separa o corpo da resposta do status HTTP que o curl anexou.
+    body := string(stdout)
+    http_status := 0
+    if nl := strings.last_index_byte(body, '\n'); nl >= 0 {
+        if v, ok := strconv.parse_int(strings.trim_space(body[nl + 1:])); ok {
+            http_status = v
+            body = body[:nl]
+        }
+    }
+
+    if http_status >= 400 {
+        detail := strings.trim_space(body)
+        if len(detail) > 400 do detail = detail[:400]
+        hint := ""
+        switch http_status {
+        case 401, 403: hint = " — verifique a API key (rode ./agnt --setup)"
+        case 404:      hint = " — verifique a URL base e o nome do modelo"
+        case 429:      hint = " — limite de requisições atingido, tente de novo em instantes"
+        case 400:      hint = " — requisição rejeitada pelo provedor"
+        }
+        if detail == "" do detail = "(corpo vazio)"
+        compatible_set_error(s, fmt.tprintf("HTTP %d%s: %s", http_status, hint, detail))
+        fmt.printf("[Compat Error] HTTP %d%s\n", http_status, hint)
+        fmt.printf("[Compat Error] Resposta do provedor: %s\n", detail)
         return {}, false
     }
 
@@ -161,20 +218,28 @@ compatible_complete :: proc(self: rawptr, session: ^agnt_types.Session, tools: [
     // destruídos explicitamente, inclusive no caminho de sucesso.
     resp_data: Completion_Response
     defer free_completion_response(&resp_data)
-    unmarshal_err := json.unmarshal(stdout, &resp_data)
+    unmarshal_err := json.unmarshal(transmute([]byte)body, &resp_data)
     if unmarshal_err != nil {
-        fmt.println("[Compat Error] Falha ao parsear JSON:", unmarshal_err)
-        fmt.printf("[Debug Raw Resp] %s\n", string(stdout))
+        preview := body
+        if len(preview) > 400 do preview = preview[:400]
+        compatible_set_error(s, fmt.tprintf("resposta não é JSON válido (%v): %s", unmarshal_err, preview))
+        fmt.printf("[Compat Error] Falha ao parsear JSON: %v\n", unmarshal_err)
+        fmt.printf("[Compat Error] Resposta bruta: %s\n", preview)
         return {}, false
     }
 
     if len(resp_data.choices) == 0 {
+        preview := body
+        if len(preview) > 400 do preview = preview[:400]
+        compatible_set_error(s, fmt.tprintf("resposta sem 'choices': %s", preview))
         fmt.println("[Compat Error] Resposta sem choices.")
-        fmt.printf("[Debug Raw Resp] %s\n", string(stdout))
+        fmt.printf("[Compat Error] Resposta bruta: %s\n", preview)
         return {}, false
     }
 
     resp_msg := resp_data.choices[0].message
+    // `free_completion_response` (defer) libera o buffer do JSON: o conteúdo
+    // precisa ser copiado, não apenas referenciado.
     reply := agnt_types.Message {
         role = .Assistant,
         content = strings.clone(resp_msg.content),
@@ -251,5 +316,6 @@ make_compatible_provider :: proc(api_base: string, api_key: string, model: strin
     return agnt_ports.Provider {
         data = data,
         complete = compatible_complete,
+        last_error = compatible_last_error,
     }
 }
