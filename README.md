@@ -62,7 +62,8 @@ Defina `AGNT_DEBUG=1` para ver os logs internos de diagnóstico do loop do agent
 ## 🔌 MCP (Model Context Protocol)
 
 O Agnt é um **cliente MCP** e fala os dois transportes do protocolo:
-**stdio** (processo filho) e **Streamable HTTP** (POST em um endpoint único).
+**stdio** (processo filho) e **Streamable HTTP** (POST em um endpoint único),
+com **OAuth 2.1** para os servidores que exigem autorização.
 Qualquer servidor que fale o protocolo pode expor ferramentas ao agente, sem
 código novo.
 
@@ -94,6 +95,8 @@ deduzido daí:
   `Mcp-Session-Id` devolvido no `initialize` e o reenvia em toda requisição, e
   encerra a sessão com `DELETE` ao sair.
 - `bearer` — opcional, envia `Authorization: Bearer <token>` no transporte HTTP.
+- `oauth` — opcional (`true`), autoriza via OAuth 2.1 quando o servidor devolve
+  `401`/`403`. Veja [OAuth 2.1](#oauth-21) abaixo.
 
 ```json
 {
@@ -116,23 +119,79 @@ As ferramentas aparecem para o modelo com o prefixo `mcp__<servidor>__<tool>`
   120 tools, e todos os schemas vão no payload de cada requisição.
 - **Falha não bloqueia:** servidor que não sobe é ignorado com aviso no stderr;
   servidor que morre no meio do caminho devolve erro de ferramenta ao modelo.
-- **OAuth ainda não é suportado.** Servidores Streamable HTTP que exigem
-  autorização interativa (Figma remoto, Atlassian oficial) devolvem `401`/`403`
-  e o cliente reporta o erro sem derrubar o agente; use `bearer` para tokens
-  estáticos. O **Figma desktop**, em `http://127.0.0.1:3845/mcp`, não exige auth
-  e funciona direto.
+- **OAuth 2.1 completo** para servidores remotos (Figma remoto, Atlassian
+  oficial, Google). O Figma desktop, em `http://127.0.0.1:3845/mcp`, não exige
+  auth e funciona sem nenhuma configuração extra.
 - **HTTP sem dependência extra:** as chamadas usam `curl` (mesmo caminho do
   provedor), com `--max-time 60` por requisição.
 
 | Ecossistema | Transporte | Opção |
 | --- | --- | --- |
 | Figma (desktop) | HTTP | `http://127.0.0.1:3845/mcp` (sem auth) |
-| Figma (remoto) | HTTP + OAuth | `https://mcp.figma.com/mcp` (exige client do catálogo Figma) |
+| Figma (remoto) | HTTP + OAuth | `https://mcp.figma.com/mcp` (exige `oauth_client_id` do catálogo Figma) |
 | Google Workspace (Agenda/Drive/Docs) | stdio | `google-workspace-mcp` (`taylorwilsdon/google_workspace_mcp`) |
 | Jira / Confluence | stdio | `mcp-atlassian` (`uvx mcp-atlassian`) |
 | Trello | stdio | `@delorenj/mcp-server-trello` |
 | Sistema de arquivos | stdio | `@modelcontextprotocol/server-filesystem` |
-| Atlassian oficial | HTTP + OAuth | `https://mcp.atlassian.com/v2/mcp` |
+| Atlassian oficial | HTTP + OAuth | `https://mcp.atlassian.com/v2/mcp` (`"oauth": true`) |
+
+### OAuth 2.1
+
+Servidores MCP remotos normalmente exigem OAuth. Com `"oauth": true`, o Agnt
+segue a especificação de autorização do MCP de ponta a ponta:
+
+1. **Descoberta.** `401` com `WWW-Authenticate: Bearer resource_metadata="..."`
+   → Resource Metadata (RFC 9728) → Authorization Server Metadata (RFC 8414 /
+   OIDC discovery). Se o servidor não publicar nada, os endpoints
+   convencionais (`/authorize`, `/token`) são derivados do issuer.
+2. **Registro do cliente.** Registro dinâmico (RFC 7591) quando anunciado;
+   caso contrário usa `oauth_client_id`/`oauth_client_secret` do `mcp.json`.
+3. **Autorização.** Authorization Code + **PKCE S256**, `resource` indicador
+   (RFC 8707) e `state` verificado. A URL é aberta no navegador
+   (`xdg-open`/`open`) e o redirect chega em `http://127.0.0.1:33418/callback`.
+4. **Tokens.** Guardados em `~/.agnt/config/oauth.json` com permissão `0600`.
+   Antes de cada requisição o access token é renovado por `refresh_token`
+   quando faltam menos de 60 s; se o refresh falhar, o Agnt pede autorização
+   de novo — uma vez por execução, nunca em laço.
+
+```json
+{
+  "servers": {
+    "figma-remoto": {
+      "url": "https://mcp.figma.com/mcp",
+      "oauth": true
+    },
+    "atlassian": {
+      "url": "https://mcp.atlassian.com/v2/mcp",
+      "oauth": true,
+      "enabled_tools": ["getJiraIssue", "searchJiraIssuesUsingJql"]
+    }
+  }
+}
+```
+
+Servidores que **não** aceitam registro dinâmico (o caso do Figma remoto, que
+só autoriza clientes do catálogo MCP) precisam de um client declarado:
+
+```json
+{
+  "servers": {
+    "figma-remoto": {
+      "url": "https://mcp.figma.com/mcp",
+      "oauth": true,
+      "oauth_client_id": "...",
+      "oauth_client_secret": "..."
+    }
+  }
+}
+```
+
+Variáveis úteis: `AGNT_CONFIG_DIR` (troca `~/.agnt/config`),
+`AGNT_OAUTH_CALLBACK_PORT` (porta do callback, padrão `33418`),
+`AGNT_OAUTH_TIMEOUT` (segundos esperando a autorização, padrão `300`) e
+`AGNT_OAUTH_BROWSER` (comando que recebe a URL, no lugar de `xdg-open`).
+Para revogar o acesso, apague a entrada do servidor em
+`~/.agnt/config/oauth.json`.
 
 ## 🧪 Tests
 
@@ -142,9 +201,10 @@ odin test tests
 
 The suite covers HTML extraction, DuckDuckGo result parsing, the SSE streaming
 parser, the SQLite memory layer, Web search URL handling and the MCP client
-(JSON-RPC, config, prefixing, stdio and Streamable HTTP transports) — no network
-needed: the MCP tests spawn local fake servers (`tests/fake_stdio_mcp.py`,
-`tests/fake_http_mcp.py`).
+(JSON-RPC, config, prefixing, stdio and Streamable HTTP transports, plus the
+full OAuth 2.1 flow) — no network needed: the MCP tests spawn local fake
+servers (`tests/fake_stdio_mcp.py`, `tests/fake_http_mcp.py`,
+`tests/fake_oauth_mcp.py`).
 The Odin test runner also reports memory leaks per test (see `tests/README.md`).
 
 ## 🖥️ Service Management

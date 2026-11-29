@@ -3,8 +3,11 @@ package mcp
 import "core:encoding/json"
 import "core:fmt"
 import "core:os"
+import "core:sync"
+import "core:thread"
 import "core:strings"
 import "core:time"
+import "core:sys/linux"
 import "core:sys/posix"
 
 // Versão do protocolo anunciada pelo cliente. Servidores respondem com a
@@ -29,21 +32,59 @@ Transport :: enum {
     Streamable_HTTP, // POST em um único endpoint (JSON ou SSE na resposta)
 }
 
+// Uma requisição em voo: quem chamou espera neste semáforo a thread leitora
+// depositar a resposta correspondente ao `id`.
+Pending :: struct {
+    done:  sync.Sema,
+    line:  string, // linha JSON-RPC crua (dono: quem espera)
+}
+
 // Servidor MCP conectado (stdio ou Streamable HTTP).
 Server :: struct {
     name:      string,
     transport: Transport,
 
     // --- stdio ---
-    process: os.Process,
-    stdin:   ^os.File, // escreve requisições
-    stdout:  ^os.File, // lê respostas
-    buffer:  [dynamic]byte, // resto de linha incompleta
+    //
+    // O protocolo é serial por linha, mas as chamadas podem vir de várias
+    // threads (tools paralelas). Por isso há UMA thread leitora dona do
+    // stdout: ela distribui cada resposta para quem espera pelo `id`.
+    // Quem não é dono desses campos nunca lê nem escreve `buffer`.
+    process:   os.Process,
+    stdin:     ^os.File, // escreve requisições
+    stdout:    ^os.File, // lê respostas (só a thread leitora)
+    buffer:    [dynamic]byte, // resto de linha incompleta (só a thread leitora)
+    reader:    ^thread.Thread,
+    reader_stop: bool, // pede à thread leitora para encerrar
+    dead:        bool, // servidor morreu/erro de leitura; acorda todos
+    dead_reason: string,
+
+    // Correlação requisição → resposta.
+    pending:      map[i64]^Pending,
+    pending_lock: sync.Mutex,
+
+    // Serializa escritas no stdin (linhas não podem se intercalar).
+    write_lock:   sync.Mutex,
+    // Serializa o campo `last_error` (escrito por todas as threads).
+    error_lock:   sync.Mutex,
+    // Protege `next_id`.
+    id_lock:      sync.Mutex,
+
+    // Handshake e `tools/list` precisam ser exclusivos: um `initialize`
+    // concorrente com outra requisição confunde o servidor.
+    control_lock: sync.Mutex,
 
     // --- Streamable HTTP ---
     url:        string,
     session_id: string, // `Mcp-Session-Id` devolvido no initialize
     bearer:     string, // token opcional (`Authorization: Bearer ...`)
+
+    // --- OAuth 2.1 (quando o servidor exige) ---
+    oauth:               bool, // tenta autorizar em caso de 401/403
+    oauth_client_id:     string, // client pré-registrado (servidores sem DCR)
+    oauth_client_secret: string,
+    authorize_attempted: bool, // evita abrir o navegador em laço
+    oauth_tokens:        OAuth_Tokens,
 
     next_id:   i64,
     tools:     [dynamic]Remote_Tool,
@@ -95,8 +136,15 @@ server_start :: proc(name: string, command: []string) -> (s: ^Server, ok: bool) 
     s.stdout = out_r
     s.buffer = make([dynamic]byte)
     s.tools = make([dynamic]Remote_Tool)
+    s.pending = make(map[i64]^Pending)
     s.alive = true
     s.next_id = 1
+
+    // A thread leitora precisa existir antes de qualquer requisição: é ela que
+    // entrega as respostas (e libera as threads que esperam).
+    s.reader = thread.create(reader_loop)
+    s.reader.data = s
+    thread.start(s.reader)
 
     if !server_initialize(s) {
         server_stop(s)
@@ -108,6 +156,19 @@ server_start :: proc(name: string, command: []string) -> (s: ^Server, ok: bool) 
 server_stop :: proc(s: ^Server) {
     if s == nil do return
     s.alive = false
+
+    // Encerra a thread leitora (só existe no transporte stdio). Fechar o
+    // stdout a acorda se ela estiver dormindo esperando dados.
+    if s.reader != nil {
+        s.reader_stop = true
+        if s.stdout != nil {
+            os.close(s.stdout)
+            s.stdout = nil
+        }
+        thread.join(s.reader)
+        thread.destroy(s.reader)
+        s.reader = nil
+    }
 
     if s.transport == .Streamable_HTTP {
         http_end_session(s)
@@ -124,10 +185,6 @@ server_stop :: proc(s: ^Server) {
         _, _ = os.process_wait(s.process)
         s.process = {}
     }
-    if s.stdout != nil {
-        os.close(s.stdout)
-        s.stdout = nil
-    }
 }
 
 server_destroy :: proc(s: ^Server) {
@@ -136,8 +193,11 @@ server_destroy :: proc(s: ^Server) {
     delete(s.name)
     delete(s.buffer)
     if len(s.url) > 0 do delete(s.url)
+    oauth_tokens_destroy(&s.oauth_tokens)
     if len(s.session_id) > 0 do delete(s.session_id)
     if len(s.bearer) > 0 do delete(s.bearer)
+    if len(s.oauth_client_id) > 0 do delete(s.oauth_client_id)
+    if len(s.oauth_client_secret) > 0 do delete(s.oauth_client_secret)
     for t in s.tools {
         delete(t.name)
         delete(t.description)
@@ -145,23 +205,186 @@ server_destroy :: proc(s: ^Server) {
     }
     delete(s.tools)
     if len(s.last_error) > 0 do delete(s.last_error)
+    if len(s.dead_reason) > 0 do delete(s.dead_reason)
+    for _, pending in s.pending {
+        if len(pending.line) > 0 do delete(pending.line)
+    }
+    delete(s.pending)
     free(s)
 }
 
-server_set_error :: proc(s: ^Server, msg: string) {
+// Registra o motivo da última falha, com exclusão mútua: em tools paralelas
+// várias threads leem e escrevem este campo.
+set_error :: proc(s: ^Server, msg: string) {
+    sync.mutex_lock(&s.error_lock)
     if len(s.last_error) > 0 do delete(s.last_error)
     s.last_error = strings.clone(msg)
+    sync.mutex_unlock(&s.error_lock)
 }
 
-// Escreve uma linha no stdin do servidor.
-server_write :: proc(s: ^Server, line: string) -> bool {
+// Compat com o nome antigo.
+server_set_error :: proc(s: ^Server, msg: string) {
+    set_error(s, msg)
+}
+
+// Último erro do servidor (cópia: quem chama libera). Só leitura.
+server_last_error :: proc(s: ^Server) -> string {
+    if s == nil do return ""
+    sync.mutex_lock(&s.error_lock)
+    defer sync.mutex_unlock(&s.error_lock)
+    return len(s.last_error) > 0 ? strings.clone(s.last_error) : ""
+}
+
+// Quanto tempo o leitor dorme antes de reavaliar `reader_stop`.
+READER_WAIT :: 200 // ms
+
+// Espera o pipe ter dados (ou EOF) sem gastar CPU. `timeout_ms` limita a
+// espera para que `reader_stop` seja observado. Faz polling porque o core:os
+// não expõe leitura com timeout; o custo é zero quando há dados.
+wait_readable :: proc(s: ^Server, timeout_ms: i32) -> (ready: bool, err: os.Error) {
+    if s.stdout == nil do return false, nil
+    fd := linux.Fd(os.fd(s.stdout))
+    fds := []linux.Poll_Fd{ {fd = fd, events = {.IN, .HUP}} }
+    n, errno := linux.poll(fds, timeout_ms)
+    for errno == .EINTR {
+        n, errno = linux.poll(fds, timeout_ms)
+    }
+    if errno != nil do return false, os.General_Error.Invalid_File
+    if n <= 0 do return false, nil // tempo limite: sem dados ainda
+    events := fds[0].revents
+    if events >= {.IN} do return true, nil
+    if events >= {.HUP} do return false, os.General_Error.Broken_Pipe
+    return false, nil
+}
+
+// --- thread leitora (transporte stdio) ---
+//
+// Dona exclusiva de `stdout` e `buffer`. Lê linhas, casa respostas pelo `id`
+// e acorda a thread que espera. Notificações e requisições do servidor são
+// tratadas aqui mesmo.
+
+reader_loop :: proc(t: ^thread.Thread) {
+    s := cast(^Server)t.data
+
+    for {
+        if s.reader_stop do return
+
+        // Já existe uma linha inteira no buffer?
+        line: string
+        had_line := false
+        if idx := slice_index_byte(s.buffer[:], '\n'); idx >= 0 {
+            line = strings.clone(string(s.buffer[:idx]))
+            remaining := len(s.buffer) - idx - 1
+            if remaining > 0 do copy(s.buffer[:], s.buffer[idx + 1:])
+            resize(&s.buffer, remaining)
+            had_line = true
+        }
+
+        if !had_line {
+            // Bloqueia de verdade: `poll` só acorda quando há dados, EOF ou o
+            // tempo limite (para checar `reader_stop`). Nada de polling de 2 ms.
+            ready, wait_err := wait_readable(s, READER_WAIT)
+            if wait_err != nil {
+                // O filho fechou a ponta de escrita: EOF definitivo.
+                mark_dead(s, "o servidor MCP encerrou a conexão")
+                return
+            }
+            if !ready do continue // tempo limite: volta a checar reader_stop
+
+            tmp: [4096]byte
+            n, read_err := os.read(s.stdout, tmp[:])
+            if n > 0 do append(&s.buffer, ..tmp[:n])
+            if read_err != nil || n == 0 {
+                mark_dead(s, "o servidor MCP encerrou a conexão")
+                return
+            }
+            continue
+        }
+
+        if len(strings.trim_space(line)) == 0 {
+            delete(line)
+            continue
+        }
+
+        // A linha crua pertence a quem espera pela resposta (é lá que ela será
+        // decodificada); aqui só inspecionamos `id`/`method`.
+        msg, decoded := rpc_decode(line)
+        if !decoded {
+            delete(line)
+            continue
+        }
+
+        if m, is_request := msg.method.?; is_request {
+            // Requisição do servidor (sampling/roots): recusa sem travar.
+            reply := rpc_encode_error(msg.id, .Method_NotFound, fmt.tprintf("método '%s' não suportado pelo cliente", m))
+            write_raw(s, reply)
+            delete(reply)
+            rpc_message_destroy(&msg)
+            delete(line)
+            continue
+        }
+
+        if id, has_id := msg.id.?; has_id {
+            sync.mutex_lock(&s.pending_lock)
+            pending := s.pending[id] or_else nil
+            if pending != nil do delete_key(&s.pending, id)
+            sync.mutex_unlock(&s.pending_lock)
+
+            rpc_message_destroy(&msg)
+
+            if pending == nil {
+                // Resposta atrasada de uma requisição já abandonada.
+                delete(line)
+                continue
+            }
+
+            pending.line = line // posse transferida
+            sync.sema_post(&pending.done)
+            continue
+        }
+
+        // Notificação do servidor: nada a fazer.
+        rpc_message_destroy(&msg)
+        delete(line)
+    }
+}
+
+// Índice do primeiro `needle` em `data` (-1 se não houver).
+slice_index_byte :: proc(data: []byte, needle: byte) -> int {
+    for b, i in data {
+        if b == needle do return i
+    }
+    return -1
+}
+
+// Marca o servidor como morto e acorda todos os que esperam por resposta.
+mark_dead :: proc(s: ^Server, reason: string) {
+    sync.mutex_lock(&s.error_lock)
+    if len(s.dead_reason) == 0 do s.dead_reason = strings.clone(reason)
+    s.dead = true
+    s.alive = false
+    sync.mutex_unlock(&s.error_lock)
+
+    sync.mutex_lock(&s.pending_lock)
+    for _, pending in s.pending {
+        sync.sema_post(&pending.done)
+    }
+    clear(&s.pending)
+    sync.mutex_unlock(&s.pending_lock)
+}
+
+// Escreve uma linha no stdin com exclusão mútua (linhas não podem intercalar).
+write_raw :: proc(s: ^Server, line: string) -> bool {
     if s == nil || s.stdin == nil do return false
+    sync.mutex_lock(&s.write_lock)
+    defer sync.mutex_unlock(&s.write_lock)
+
     data := transmute([]byte)line
     written := 0
     for written < len(data) {
         n, err := os.write(s.stdin, data[written:])
         if err != nil || n <= 0 {
-            server_set_error(s, fmt.tprintf("falha ao escrever no servidor (%v)", err))
+            set_error(s, fmt.tprintf("falha ao escrever no servidor (%v)", err))
             return false
         }
         written += n
@@ -169,88 +392,26 @@ server_write :: proc(s: ^Server, line: string) -> bool {
     return true
 }
 
-// Lê uma linha completa do stdout, esperando até `timeout`.
+// Envia uma requisição e devolve o `result`.
 //
-// Fim de arquivo (servidor morreu) NÃO é "ainda não há dados": `read` devolve
-// 0 para sempre e o laço giraria eternamente. Por isso um read com 0 bytes
-// encerra a leitura com erro.
-server_read_line :: proc(s: ^Server, timeout: time.Duration) -> (line: string, ok: bool) {
-    deadline := time.now()
-    tmp: [4096]byte
-
-    for {
-        // Já existe uma linha completa no buffer?
-        if idx := index_byte_slice(s.buffer[:], '\n'); idx >= 0 {
-            line = strings.clone(string(s.buffer[:idx]))
-            remaining := len(s.buffer) - idx - 1
-            if remaining > 0 {
-                copy(s.buffer[:], s.buffer[idx+1:])
-            }
-            resize(&s.buffer, remaining)
-            return strings.trim_space(line) != "" ? line : "", true
-        }
-
-        has_data, has_err := os.pipe_has_data(s.stdout)
-        if has_err != nil {
-            // `.Broken_Pipe` = o filho fechou a outra ponta.
-            server_set_error(s, fmt.tprintf("servidor MCP encerrou a conexão (%v)", has_err))
-            s.alive = false
-            return "", false
-        }
-        if !has_data {
-            if time.since(deadline) > timeout {
-                server_set_error(s, "tempo esgotado esperando resposta do servidor MCP")
-                return "", false
-            }
-            time.sleep(2 * time.Millisecond)
-            continue
-        }
-
-        n, read_err := os.read(s.stdout, tmp[:])
-        if read_err != nil {
-            server_set_error(s, fmt.tprintf("falha ao ler do servidor MCP: %v", read_err))
-            s.alive = false
-            return "", false
-        }
-        if n == 0 {
-            // EOF: o processo filho encerrou (ou fechou o stdout).
-            server_set_error(s, "o servidor MCP encerrou a conexão")
-            s.alive = false
-            return "", false
-        }
-        append(&s.buffer, ..tmp[:n])
-    }
-}
-
-index_byte_slice :: proc(data: []byte, needle: byte) -> int {
-    for b, i in data {
-        if b == needle do return i
-    }
-    return -1
-}
-
-// Última mensagem de erro (string própria do servidor).
-server_last_error :: proc(s: ^Server) -> string {
-    if s == nil do return ""
-    return s.last_error
-}
-
-// --- chamadas ---
-
-// Envia uma requisição e devolve o `result`. Respostas são casadas pelo id;
-// notificações e requisições vindas do servidor são descartadas (ou recusadas).
+// Seguro para várias threads no transporte stdio: a requisição é registrada
+// numa tabela de pendentes e a thread leitora entrega a resposta do `id`
+// correspondente. No transporte HTTP cada chamada já é independente.
 server_request :: proc(s: ^Server, method: string, params: Maybe(json.Value)) -> (result: json.Value, ok: bool) {
     if s == nil || !s.alive do return nil, false
 
+    sync.mutex_lock(&s.id_lock)
     id := s.next_id
     s.next_id += 1
+    sync.mutex_unlock(&s.id_lock)
 
     line, encoded := rpc_encode_request(id, method, params)
     if !encoded {
-        server_set_error(s, "falha ao montar a requisição JSON-RPC")
+        set_error(s, "falha ao montar a requisição JSON-RPC")
         return nil, false
     }
     defer delete(line)
+    when #config(DEBUG_RPC, false) { fmt.printf("[DBG rpc] id=%d %s\n", id, line) }
 
     // Streamable HTTP: cada mensagem é um POST, a resposta vem no mesmo ciclo.
     if s.transport == .Streamable_HTTP {
@@ -259,44 +420,64 @@ server_request :: proc(s: ^Server, method: string, params: Maybe(json.Value)) ->
         return finish_response(s, &msg)
     }
 
-    if !server_write(s, line) do return nil, false
+    // stdio: registra o pendente ANTES de escrever; a resposta pode chegar
+    // antes de voltarmos da escrita.
+    pending := new(Pending)
+    defer free(pending)
 
-    for {
-        response_line, read_ok := server_read_line(s, REQUEST_TIMEOUT)
-        if !read_ok do return nil, false
-        defer delete(response_line)
-
-        if len(response_line) == 0 do continue
-
-        msg, decoded := rpc_decode(response_line)
-        if !decoded {
-            // Linha que não é JSON-RPC (log perdido no stdout): ignora.
-            continue
-        }
-
-        // Requisição do servidor para nós: não suportamos sampling/roots.
-        if m, is_request := msg.method.?; is_request {
-            reply := rpc_encode_error(msg.id, .Method_NotFound, fmt.tprintf("método '%s' não suportado pelo cliente", m))
-            server_write(s, reply)
-            delete(reply)
-            rpc_message_destroy(&msg)
-            continue
-        }
-
-        // Resposta de outra requisição (não deve acontecer: somos síncronos).
-        if rid, has_id := msg.id.?; !has_id || rid != id {
-            rpc_message_destroy(&msg)
-            continue
-        }
-
-        return finish_response(s, &msg)
+    sync.mutex_lock(&s.pending_lock)
+    if s.dead {
+        sync.mutex_unlock(&s.pending_lock)
+        return nil, false
     }
+    s.pending[id] = pending
+    sync.mutex_unlock(&s.pending_lock)
+
+    if !write_raw(s, line) {
+        sync.mutex_lock(&s.pending_lock)
+        delete_key(&s.pending, id)
+        sync.mutex_unlock(&s.pending_lock)
+        return nil, false
+    }
+
+    if !sync.sema_wait_with_timeout(&pending.done, REQUEST_TIMEOUT) {
+        sync.mutex_lock(&s.pending_lock)
+        delete_key(&s.pending, id)
+        sync.mutex_unlock(&s.pending_lock)
+        set_error(s, "tempo esgotado esperando resposta do servidor MCP")
+        return nil, false
+    }
+
+    // Servidor morreu: acorda sem linha.
+    if len(pending.line) == 0 {
+        sync.mutex_lock(&s.error_lock)
+        reason := len(s.dead_reason) > 0 ? strings.clone(s.dead_reason) : ""
+        sync.mutex_unlock(&s.error_lock)
+        defer if len(reason) > 0 do delete(reason)
+        if len(reason) > 0 {
+            set_error(s, reason)
+        } else {
+            set_error(s, "servidor MCP encerrou a conexão")
+        }
+        return nil, false
+    }
+
+    response_line := pending.line
+    pending.line = ""
+    defer delete(response_line)
+
+    msg, decoded := rpc_decode(response_line)
+    if !decoded {
+        set_error(s, "resposta inválida do servidor MCP")
+        return nil, false
+    }
+    return finish_response(s, &msg)
 }
 
 // Converte uma mensagem de resposta em `result`, registrando erros do servidor.
 finish_response :: proc(s: ^Server, msg: ^RPC_Message) -> (result: json.Value, ok: bool) {
     if err_value, has_error := msg.error.?; has_error {
-        server_set_error(s, fmt.tprintf("erro do servidor: %s (código %d)", err_value.message, err_value.code))
+        set_error(s, fmt.tprintf("erro do servidor: %s (código %d)", err_value.message, err_value.code))
         rpc_message_destroy(msg)
         return nil, false
     }
@@ -312,7 +493,7 @@ finish_response :: proc(s: ^Server, msg: ^RPC_Message) -> (result: json.Value, o
 server_send_notification :: proc(s: ^Server, line: string) -> bool {
     if s == nil || !s.alive do return false
     if s.transport == .Streamable_HTTP do return http_notify(s, line)
-    return server_write(s, line)
+    return write_raw(s, line)
 }
 
 // Handshake: `initialize` + `notifications/initialized`.
@@ -354,7 +535,7 @@ server_list_tools :: proc(s: ^Server) -> bool {
         obj, is_obj := result.(json.Object)
         if !is_obj {
             value_destroy(result)
-            server_set_error(s, "resposta de tools/list sem objeto")
+            set_error(s, "resposta de tools/list sem objeto")
             return false
         }
 

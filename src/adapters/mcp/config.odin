@@ -26,6 +26,9 @@ Server_Config :: struct {
     command:       []string, // transporte stdio
     url:           string,   // transporte Streamable HTTP
     bearer:        string,   // token opcional para o transporte HTTP
+    oauth:             bool,  // autoriza via OAuth 2.1 quando o servidor exige
+    oauth_client_id:   string, // client pré-registrado (quando não há DCR)
+    oauth_client_secret: string,
     enabled_tools: []string,
 }
 
@@ -38,6 +41,8 @@ server_config_destroy :: proc(set: ^Server_Config_Set) {
         delete(s.name)
         if len(s.url) > 0 do delete(s.url)
         if len(s.bearer) > 0 do delete(s.bearer)
+        if len(s.oauth_client_id) > 0 do delete(s.oauth_client_id)
+        if len(s.oauth_client_secret) > 0 do delete(s.oauth_client_secret)
         for cmd in s.command do delete(cmd)
         delete(s.command)
         for tool in s.enabled_tools do delete(tool)
@@ -119,6 +124,9 @@ load_config :: proc(path: string) -> (set: Server_Config_Set, ok: bool) {
             command       = command,
             url           = url,
             bearer        = read_string(server_obj["bearer"]),
+            oauth         = read_bool(server_obj["oauth"]),
+            oauth_client_id = read_string(server_obj["oauth_client_id"]),
+            oauth_client_secret = read_string(server_obj["oauth_client_secret"]),
             enabled_tools = read_string_array(server_obj["enabled_tools"]),
         }
         append(&servers, cfg)
@@ -133,6 +141,15 @@ load_config :: proc(path: string) -> (set: Server_Config_Set, ok: bool) {
 
     set.servers = servers[:]
     return set, true
+}
+
+// Lê um booleano (falso se o valor não for booleano).
+read_bool :: proc(value: json.Value) -> bool {
+    #partial switch v in value {
+    case json.Boolean:
+        return bool(v)
+    }
+    return false
 }
 
 // Copia uma string de um `Value` (vazio se não for string).

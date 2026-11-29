@@ -250,41 +250,45 @@ agent_loop :: proc(a: ^Agent) {
                 fmt.printf("[Core] IA solicitou %d tool calls.\n", len(reply.tool_calls))
                 append(&a.session.messages, reply)
 
+                // Tools independentes do mesmo turno rodam em paralelo; a
+                // ordem dos resultados é preservada (a API exige).
                 for tc in reply.tool_calls {
                     fmt.printf("[Core] Executando tool: %s(%s)\n", tc.function.name, tc.function.arguments)
+                }
 
-                    tool_found := false
-                    for t in a.tools {
-                        if t.name == tc.function.name {
-                            result := t.execute(t.data, tc.function.arguments)
+                outcomes := run_tool_calls(reply.tool_calls[:], a.tools[:])
+                for i in 0..<len(outcomes) {
+                    outcome := &outcomes[i]
 
-                            // Copia para o heap antes de qualquer outra alocação: um
-                            // `result.output` grande fica num bloco separado e não pode
-                            // ser realocado depois de guardado na sessão.
-                            content := strings.clone(result.success ? result.output : result.error)
-                            tool_msg := agnt_types.Message {
-                                role = .Tool,
-                                content = content,
-                                tool_call_id = strings.clone(tc.id),
-                                timestamp = time.now(),
-                                tool_calls = make([dynamic]agnt_types.Tool_Call),
-                            }
-                            append(&a.session.messages, tool_msg)
-                            tool_found = true
-                            break
-                        }
-                    }
-
-                    if !tool_found {
+                    if !outcome.found {
                         append(&a.session.messages, agnt_types.Message {
                             role = .Tool,
                             content = strings.clone("Erro: Ferramenta não encontrada."),
-                            tool_call_id = tc.id,
+                            tool_call_id = strings.clone(outcome.call.id),
                             timestamp = time.now(),
                             tool_calls = make([dynamic]agnt_types.Tool_Call),
                         })
+                        continue
                     }
+
+                    result := outcome.result
+                    // Copia para o heap antes de qualquer outra alocação: um
+                    // `result.output` grande fica num bloco separado e não pode
+                    // ser realocado depois de guardado na sessão.
+                    content := strings.clone(result.success ? result.output : result.error)
+                    if len(result.output) > 0 do delete(result.output)
+                    if len(result.error) > 0 do delete(result.error)
+
+                    append(&a.session.messages, agnt_types.Message {
+                        role = .Tool,
+                        content = content,
+                        tool_call_id = strings.clone(outcome.call.id),
+                        timestamp = time.now(),
+                        tool_calls = make([dynamic]agnt_types.Tool_Call),
+                    })
                 }
+                delete(outcomes)
+
                 // Continua no loop para enviar os resultados de volta ao LLM
                 continue
             }

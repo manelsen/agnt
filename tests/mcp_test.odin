@@ -260,3 +260,98 @@ test_mcp_http_servidor_inexistente :: proc(t: ^testing.T) {
     _, vazio := mcp.server_start_http("sem-url", "")
     testing.expect(t, !vazio, "url vazia não pode conectar")
 }
+
+// --- OAuth 2.1: peças isoladas ---
+
+@(test)
+test_oauth_parse_resource_metadata :: proc(t: ^testing.T) {
+    // Formato do header emitido por servidores MCP.
+    got := mcp.parse_resource_metadata_url(`Bearer error="invalid_token", resource_metadata="https://x/mcp/.well-known/oauth-protected-resource"`)
+    defer delete(got)
+    testing.expect_value(t, got, "https://x/mcp/.well-known/oauth-protected-resource")
+
+    // Sem aspas, separado por vírgula.
+    plain := mcp.parse_resource_metadata_url("Bearer resource_metadata=https://y/meta, realm=x")
+    defer delete(plain)
+    testing.expect_value(t, plain, "https://y/meta")
+
+    empty := mcp.parse_resource_metadata_url(`Bearer error="invalid_token"`)
+    defer delete(empty)
+    testing.expect_value(t, empty, "")
+}
+
+@(test)
+test_oauth_percent_encoding :: proc(t: ^testing.T) {
+    enc := mcp.percent_encode("http://127.0.0.1:8080/callback?x=1&y=2")
+    defer delete(enc)
+    testing.expect_value(t, enc, "http%3A%2F%2F127.0.0.1%3A8080%2Fcallback%3Fx%3D1%26y%3D2")
+
+    dec := mcp.percent_decode("a%20b%2Fc%3Dd+e")
+    defer delete(dec)
+    testing.expect_value(t, dec, "a b/c=d e")
+
+    // Roundtrip com caracteres unicode.
+    original := "escopo:mcp connect/café"
+    round := mcp.percent_encode(original)
+    defer delete(round)
+    back := mcp.percent_decode(round)
+    defer delete(back)
+    testing.expect_value(t, back, original)
+}
+
+@(test)
+test_oauth_pkce_s256 :: proc(t: ^testing.T) {
+    // Vetor do RFC 7636, apêndice B.
+    verifier := "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+    challenge := mcp.pkce_challenge(verifier)
+    defer delete(challenge)
+    testing.expect_value(t, challenge, "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM")
+}
+
+@(test)
+test_oauth_query_param :: proc(t: ^testing.T) {
+    query := "code=abc%2F123&state=xyz&error="
+    code := mcp.query_param(query, "code")
+    defer delete(code)
+    testing.expect_value(t, code, "abc/123")
+
+    state := mcp.query_param(query, "state")
+    defer delete(state)
+    testing.expect_value(t, state, "xyz")
+
+    missing := mcp.query_param(query, "naoexiste")
+    defer delete(missing)
+    testing.expect_value(t, missing, "")
+
+    // `error` sem valor precisa ser detectado como vazio, não como ausente.
+    err_value := mcp.query_param("error=access_denied", "error")
+    defer delete(err_value)
+    testing.expect_value(t, err_value, "access_denied")
+}
+
+@(test)
+test_oauth_form_urlencode :: proc(t: ^testing.T) {
+    form := mcp.form_urlencode([]([2]string) {
+        {"grant_type", "authorization_code"},
+        {"code", "a b"},
+    })
+    defer delete(form)
+    testing.expect_value(t, form, "grant_type=authorization_code&code=a%20b")
+}
+
+@(test)
+test_oauth_montagem_urls :: proc(t: ^testing.T) {
+    joined := mcp.join_url("https://auth.exemplo/", "/authorize")
+    defer delete(joined)
+    testing.expect_value(t, joined, "https://auth.exemplo/authorize")
+
+    joined2 := mcp.join_url("https://auth.exemplo", "token")
+    defer delete(joined2)
+    testing.expect_value(t, joined2, "https://auth.exemplo/token")
+
+    host := mcp.url_host("https://mcp.figma.com/mcp")
+    testing.expect_value(t, host, "mcp.figma.com")
+
+    host2 := mcp.url_host("http://127.0.0.1:3845/mcp")
+    testing.expect_value(t, host2, "127.0.0.1:3845")
+}

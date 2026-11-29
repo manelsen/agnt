@@ -26,6 +26,21 @@ memory_db_init :: proc(workspace_path: string) -> (^Memory_DB, bool) {
         return nil, false
     }
 
+    // Escrita concorrente (mais de um agente no mesmo workspace) passa a
+    // esperar em vez de falhar na hora com "database is locked".
+    sqlite3_busy_timeout(db.handle, 5000)
+
+    // WAL permite um escritor e vários leitores simultâneos; `synchronous=NORMAL`
+    // mantém durabilidade boa com custo menor de fsync.
+    pragmas := "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;"
+    pragmas_cstr := strings.clone_to_cstring(pragmas, context.allocator)
+    defer delete(pragmas_cstr)
+    pragma_err: cstring
+    if sqlite3_exec(db.handle, pragmas_cstr, nil, nil, &pragma_err) != OK {
+        // Não é fatal: sem WAL o banco continua utilizável.
+        fmt.printf("[Memory] Aviso: não foi possível ativar WAL: %s\n", pragma_err)
+    }
+
     // Cria tabela de memória se não existir
     sql := `CREATE TABLE IF NOT EXISTS memory (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -57,6 +72,7 @@ memory_db_init :: proc(workspace_path: string) -> (^Memory_DB, bool) {
 
 // Procura o id da primeira linha de `table` onde `column` = `value`.
 memory_find_id :: proc(db: ^Memory_DB, table, column, value: string, out_id: ^i64) -> bool {
+    if db == nil || db.handle == nil do return false
     sql := fmt.tprintf("SELECT id FROM %s WHERE %s = ? LIMIT 1;", table, column)
     sql_cstr := strings.clone_to_cstring(sql, context.allocator)
     defer delete(sql_cstr)
@@ -75,6 +91,9 @@ memory_find_id :: proc(db: ^Memory_DB, table, column, value: string, out_id: ^i6
 }
 
 memory_db_store :: proc(db: ^Memory_DB, key, content, category: string) -> bool {
+    // Banco indisponível (disco cheio, permissão, init falhou): o chamador
+    // devolve erro ao modelo em vez de derrubar o processo.
+    if db == nil || db.handle == nil do return false
     // Idempotente: mesma chave atualiza o fato em vez de duplicar.
     existing_id: i64
     if memory_find_id(db, "memory", "key", key, &existing_id) {

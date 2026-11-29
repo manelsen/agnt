@@ -109,6 +109,7 @@ make_memory_tools :: proc(db: ^agnt_core.Memory_DB) -> [dynamic]agnt_ports.Tool 
     append(&tools, agnt_ports.Tool{
         data = data,
         name = "remember",
+                resource = "db",
         description = "Fixa um fato importante na sua memória persistente.",
         parameters_json = `{"type": "object", "properties": {"key": {"type": "string", "description": "Resumo"}, "content": {"type": "string", "description": "Fato"}, "category": {"type": "string", "description": "Categoria"}}, "required": ["key", "content"]}`,
         execute = remember_exec,
@@ -117,6 +118,7 @@ make_memory_tools :: proc(db: ^agnt_core.Memory_DB) -> [dynamic]agnt_ports.Tool 
     append(&tools, agnt_ports.Tool{
         data = data,
         name = "connect",
+                resource = "db",
         description = "Cria uma relação semântica (grafo) entre duas entidades. Ex: (Marjana) --[é uma]--> (Agente).",
         parameters_json = `{"type": "object", "properties": {"subject": {"type": "string", "description": "Sujeito"}, "predicate": {"type": "string", "description": "Relação/Verbo"}, "object": {"type": "string", "description": "Objeto"}}, "required": ["subject", "predicate", "object"]}`,
         execute = connect_exec,

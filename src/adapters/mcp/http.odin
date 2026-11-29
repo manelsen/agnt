@@ -44,12 +44,26 @@ http_header :: proc(r: ^Http_Response, name: string) -> string {
     return r.headers[name] or_else ""
 }
 
-// Executa um POST e devolve status, headers e corpo.
+// Descreve uma requisição HTTP feita via `curl`.
+Http_Request :: struct {
+    method:            string, // "GET", "POST", ...
+    url:               string,
+    body:              string, // ignorado em GET/HEAD; enviado byte a byte
+    content_type:      string, // padrão: application/json
+    accept:            string, // padrão: application/json, text/event-stream
+    bearer:            string,
+    session_id:        string,
+    extra_headers:     []string,
+    follow_redirects:  bool,
+    max_time:          string, // padrão: HTTP_TIMEOUT
+}
+
+// Executa a requisição e devolve status, headers e corpo.
 //
-// `--dump-header` grava os headers em arquivo (o `Mcp-Session-Id` vem daí) e
-// `-w` acrescenta o status ao final do corpo, para distinguir erro HTTP de
-// corpo vazio — o mesmo padrão usado no provedor.
-http_post :: proc(url: string, body: string, bearer: string, session_id: string, extra_headers: []string) -> (resp: Http_Response, ok: bool) {
+// `--dump-header` grava os headers em arquivo (é daí que vêm `Mcp-Session-Id`
+// e `Location`/`WWW-Authenticate`) e `-w` acrescenta o status ao final do
+// corpo, para distinguir erro HTTP de corpo vazio — mesmo padrão do provedor.
+http_request :: proc(req: Http_Request) -> (resp: Http_Response, ok: bool) {
     tmp_dir, dir_err := os.temp_directory(context.allocator)
     if dir_err != nil do return {}, false
     defer delete(tmp_dir)
@@ -63,30 +77,41 @@ http_post :: proc(url: string, body: string, bearer: string, session_id: string,
     headers_path, _ := filepath.join({tmp_dir, headers_name}, context.allocator)
     defer delete(headers_path)
 
-    if err := os.write_entire_file(payload_path, body); err != nil {
-        return {}, false
-    }
-    defer os.remove(payload_path)
+    with_body := req.method != "GET" && req.method != "HEAD"
+    // Atenção: `defer` no Odin pertence ao bloco onde aparece, não à função.
+    // Estes dois precisam viver até o fim de `http_request`.
     defer os.remove(headers_path)
+    defer if with_body { os.remove(payload_path) }
+
+    if with_body {
+        if err := os.write_entire_file(payload_path, req.body); err != nil {
+            return {}, false
+        }
+    }
+
+    timeout := len(req.max_time) > 0 ? req.max_time : HTTP_TIMEOUT
+    accept := len(req.accept) > 0 ? req.accept : "application/json, text/event-stream"
+    content_type := len(req.content_type) > 0 ? req.content_type : "application/json"
 
     cmd := make([dynamic]string, context.allocator)
     defer delete(cmd)
-    append(&cmd, "curl", "-sS", "--max-time", HTTP_TIMEOUT,
-        "-X", "POST", url,
-        "-H", "Content-Type: application/json",
-        // Streamable HTTP exige declarar o que se aceita na resposta.
-        "-H", "Accept: application/json, text/event-stream",
+    append(&cmd, "curl", "-sS", "--max-time", timeout, "-X", req.method, req.url,
+        "-H", fmt.tprintf("Accept: %s", accept),
         "-D", headers_path,
-        "--data-binary", fmt.tprintf("@%s", payload_path),
         "-w", "\n%{http_code}")
 
-    if len(session_id) > 0 {
-        append(&cmd, "-H", fmt.aprintf("Mcp-Session-Id: %s", session_id))
+    if with_body {
+        append(&cmd, "-H", fmt.tprintf("Content-Type: %s", content_type),
+            "--data-binary", fmt.tprintf("@%s", payload_path))
     }
-    if len(bearer) > 0 {
-        append(&cmd, "-H", fmt.aprintf("Authorization: Bearer %s", bearer))
+    if req.follow_redirects do append(&cmd, "-L")
+    if len(req.session_id) > 0 {
+        append(&cmd, "-H", fmt.aprintf("Mcp-Session-Id: %s", req.session_id))
     }
-    for header in extra_headers {
+    if len(req.bearer) > 0 {
+        append(&cmd, "-H", fmt.aprintf("Authorization: Bearer %s", req.bearer))
+    }
+    for header in req.extra_headers {
         append(&cmd, "-H", header)
     }
 
@@ -101,7 +126,7 @@ http_post :: proc(url: string, body: string, bearer: string, session_id: string,
     if state.exit_code != 0 {
         detail := strings.trim_space(string(stderr))
         if len(detail) > 200 do detail = detail[:200]
-        fmt.printf("[MCP] falha de rede em %s (curl %d): %s\n", url, state.exit_code, detail)
+        fmt.printf("[MCP] falha de rede em %s (curl %d): %s\n", req.url, state.exit_code, detail)
         return {}, false
     }
 
@@ -117,6 +142,26 @@ http_post :: proc(url: string, body: string, bearer: string, session_id: string,
     resp.headers = read_headers(headers_path)
 
     return resp, true
+}
+
+// Token de acesso válido, renovando por refresh quando estiver expirando.
+current_bearer :: proc(s: ^Server) -> string {
+    if len(s.bearer) > 0 do return s.bearer
+    if !s.oauth do return ""
+    if oauth_valid_access_token(s.name, &s.oauth_tokens) do return s.oauth_tokens.access_token
+    return ""
+}
+
+// Atalho: POST JSON no servidor MCP.
+http_post :: proc(url: string, body: string, bearer: string, session_id: string, extra_headers: []string) -> (resp: Http_Response, ok: bool) {
+    return http_request(Http_Request {
+        method       = "POST",
+        url          = url,
+        body         = body,
+        bearer       = bearer,
+        session_id   = session_id,
+        extra_headers = extra_headers,
+    })
 }
 
 // Lê o arquivo do `--dump-header`. Guarda o último valor de cada header
@@ -184,7 +229,7 @@ sse_data_events :: proc(body: string, allocator := context.allocator) -> (events
 
 // Envia uma notificação: o servidor responde 202 vazio, sem corpo JSON-RPC.
 http_notify :: proc(s: ^Server, line: string) -> bool {
-    resp, sent := http_post(s.url, line, s.bearer, s.session_id, nil)
+    resp, sent := http_post(s.url, line, current_bearer(s), s.session_id, nil)
     if !sent do return false
     defer http_response_destroy(&resp)
     if resp.status >= 400 {
@@ -196,15 +241,27 @@ http_notify :: proc(s: ^Server, line: string) -> bool {
 
 // Envia uma mensagem JSON-RPC e devolve a resposta correspondente.
 http_rpc  :: proc(s: ^Server, line: string) -> (msg: RPC_Message, ok: bool) {
-    resp, sent := http_post(s.url, line, s.bearer, s.session_id, nil)
+    resp, sent := http_post(s.url, line, current_bearer(s), s.session_id, nil)
     if !sent {
         server_set_error(s, fmt.tprintf("falha de rede ao chamar %s", s.url))
         return {}, false
     }
+    // Um único `defer`: em Odin ele pertence ao bloco, então repeti-lo dentro
+    // de um `if` destruiria a resposta nova (use-after-free).
     defer http_response_destroy(&resp)
 
+    // 401/403: uma tentativa de autorização interativa por chamada.
+    if (resp.status == 401 || resp.status == 403) && s.oauth && authorize_once(s) {
+        http_response_destroy(&resp)
+        resp, sent = http_post(s.url, line, current_bearer(s), s.session_id, nil)
+        if !sent {
+            server_set_error(s, fmt.tprintf("falha de rede ao chamar %s", s.url))
+            return {}, false
+        }
+    }
+
     if resp.status == 401 || resp.status == 403 {
-        server_set_error(s, fmt.tprintf("HTTP %d — o servidor exige autenticação (configure 'bearer' ou use a variante stdio)", resp.status))
+        server_set_error(s, fmt.tprintf("HTTP %d — autenticação recusada (verifique 'bearer'/'oauth' e o escopo)", resp.status))
         fmt.printf("[MCP] HTTP %d em %s\n", resp.status, s.url)
         return {}, false
     }
@@ -221,32 +278,13 @@ http_rpc  :: proc(s: ^Server, line: string) -> (msg: RPC_Message, ok: bool) {
         s.session_id = strings.clone(id)
     }
 
-    content_type := http_header(&resp, "content-type")
+    return parse_rpc_payload(s, &resp)
+}
 
-    if strings.contains(content_type, "text/event-stream") {
-        events, parsed := sse_data_events(resp.body)
-        if !parsed {
-            server_set_error(s, "resposta SSE sem eventos 'data:'")
-            return {}, false
-        }
-        defer {
-            for event in events do delete(event)
-            delete(events)
-        }
-
-        // Pode haver notificações e progresso antes da resposta final:
-        // a primeira mensagem com `id` é a nossa.
-        for event in events {
-            candidate, decoded := rpc_decode(event)
-            if !decoded do continue
-            if _, has_id := candidate.id.?; !has_id {
-                rpc_message_destroy(&candidate)
-                continue
-            }
-            return candidate, true
-        }
-        server_set_error(s, "nenhuma resposta JSON-RPC nos eventos SSE")
-        return {}, false
+// Interpreta o corpo da resposta, seja JSON puro ou SSE.
+parse_rpc_payload :: proc(s: ^Server, resp: ^Http_Response) -> (msg: RPC_Message, ok: bool) {
+    if strings.contains(http_header(resp, "content-type"), "text/event-stream") {
+        return parse_sse_rpc(s, resp.body)
     }
 
     candidate, decoded := rpc_decode(resp.body)
@@ -259,18 +297,94 @@ http_rpc  :: proc(s: ^Server, line: string) -> (msg: RPC_Message, ok: bool) {
     return candidate, true
 }
 
-// Conecta em um servidor Streamable HTTP. `bearer` é opcional.
-server_start_http :: proc(name: string, url: string, bearer: string = "") -> (s: ^Server, ok: bool) {
+// Extrai a mensagem JSON-RPC (a que tem `id`) dos eventos SSE.
+parse_sse_rpc :: proc(s: ^Server, body: string) -> (msg: RPC_Message, ok: bool) {
+    events, parsed := sse_data_events(body)
+    if !parsed {
+        server_set_error(s, "resposta SSE sem eventos 'data:'")
+        return {}, false
+    }
+    defer {
+        for event in events do delete(event)
+        delete(events)
+    }
+
+    // Pode haver notificações e progresso antes da resposta final:
+    // a primeira mensagem com `id` é a nossa.
+    for event in events {
+        candidate, decoded := rpc_decode(event)
+        if !decoded do continue
+        if _, has_id := candidate.id.?; !has_id {
+            rpc_message_destroy(&candidate)
+            continue
+        }
+        return candidate, true
+    }
+    server_set_error(s, "nenhuma resposta JSON-RPC nos eventos SSE")
+    return {}, false
+}
+
+// Reação a um 401/403, uma única vez por servidor: primeiro tenta renovar com
+// o refresh token (não abre navegador); só então pede autorização ao usuário.
+authorize_once :: proc(s: ^Server) -> bool {
+    if s.authorize_attempted do return false
+    s.authorize_attempted = true
+
+    if len(s.oauth_tokens.refresh_token) > 0 {
+        if oauth_refresh(s.name, &s.oauth_tokens) do return true
+    }
+
+    fmt.printf("[MCP] '%s' exige autorização OAuth 2.1; abrindo o navegador...\n", s.name)
+    tokens, ok := oauth_authorize(s.name, s.url, s.oauth_client_id, s.oauth_client_secret)
+    if !ok do return false
+
+    oauth_tokens_destroy(&s.oauth_tokens)
+    s.oauth_tokens = tokens
+    return true
+}
+
+// Opções do transporte HTTP (Odin não tem argumentos nomeados na chamada).
+Http_Options :: struct {
+    bearer:        string,
+    oauth:         bool,
+    client_id:     string,
+    client_secret: string,
+}
+
+// Conecta em um servidor Streamable HTTP.
+//
+// Com `oauth`, usa tokens previamente salvos em `oauth.json` e, se o servidor
+// devolver 401/403 no handshake, dispara a autorização interativa.
+server_start_http :: proc(name: string, url: string, opts: Http_Options = {}) -> (s: ^Server, ok: bool) {
     if len(url) == 0 do return nil, false
 
     s = new(Server)
     s.name = strings.clone(name)
     s.transport = .Streamable_HTTP
     s.url = strings.clone(url)
-    if len(bearer) > 0 do s.bearer = strings.clone(bearer)
+    if len(opts.bearer) > 0 do s.bearer = strings.clone(opts.bearer)
+    s.oauth = opts.oauth
+    s.oauth_client_id = strings.clone(opts.client_id)
+    s.oauth_client_secret = strings.clone(opts.client_secret)
     s.tools = make([dynamic]Remote_Tool)
     s.alive = true
     s.next_id = 1
+
+    if s.oauth {
+        // Credenciais salvas primeiro; se o cliente foi registrado antes,
+        // reaproveitamos client_id/secret em vez de registrar de novo.
+        saved, had_saved := load_tokens(name)
+        if had_saved {
+            s.oauth_tokens = saved
+            if !oauth_valid_access_token(name, &s.oauth_tokens) {
+                fmt.printf("[MCP] '%s': token salvo inválido/expirado sem refresh; será pedida nova autorização\n", name)
+            }
+        }
+        if len(s.oauth_tokens.client_id) == 0 && len(opts.client_id) > 0 {
+            s.oauth_tokens.client_id = strings.clone(opts.client_id)
+            if len(opts.client_secret) > 0 do s.oauth_tokens.client_secret = strings.clone(opts.client_secret)
+        }
+    }
 
     if !server_initialize(s) {
         server_destroy(s)
