@@ -1,12 +1,11 @@
 package tools
 
 import "../../agnt_ports"
+import "../../agnt_util"
 import "core:os"
 import "core:fmt"
-import "core:time"
 import "core:strings"
 import "core:encoding/json"
-import "core:path/filepath"
 
 // --- Run Shell Command ---
 run_shell_command_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_Result {
@@ -48,16 +47,16 @@ run_python_script_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.To
         return {false, "", "Argumentos inválidos. Esperado: {\"script\": \"...\"}"}
     }
 
-    // Cria arquivo temporário no diretório de temporários do sistema
-    tmp_dir, _ := os.temp_directory(context.allocator)
-    defer delete(tmp_dir)
-    tmp_name := fmt.tprintf("agnt_%d.py", time.now()._nsec)
-    tmp_file, _ := filepath.join({tmp_dir, tmp_name}, context.allocator)
-    defer delete(tmp_file)
-    if err := os.write_entire_file(tmp_file, transmute([]byte)args.script); err != nil {
+    // Nome aleatório e modo 0600: este arquivo é código que será executado.
+    // Um nome previsível permitiria a outro usuário plantar conteúdo em /tmp.
+    tmp_file, wrote := agnt_util.temp_file_write_once("agnt_py", transmute([]byte)args.script)
+    if !wrote {
         return {false, "", "Falha ao criar arquivo python temporário."}
     }
-    defer os.remove(tmp_file)
+    defer {
+        os.remove(tmp_file)
+        delete(tmp_file)
+    }
 
     desc := os.Process_Desc {
         command = []string{"python3", tmp_file},

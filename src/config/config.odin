@@ -236,6 +236,9 @@ interactive_setup :: proc() {
     
     err := os.write_entire_file(env_path, transmute([]byte)strings.to_string(sb))
     if err == nil {
+        // O arquivo contém API keys: 0644 deixaria qualquer usuário da máquina
+        // ler. `write_entire_file` cria com o umask do processo (022).
+        os.chmod(env_path, os.Permissions{.Read_User, .Write_User})
         fmt.println("\n✅ Configuração salva com sucesso!")
         load_env_file(env_path)
     } else {

@@ -7,7 +7,6 @@ import "core:time"
 import "core:os"
 import "core:encoding/json"
 import "core:strings"
-import "core:path/filepath"
 import "core:strconv"
 import "../../agnt_util"
 
@@ -190,29 +189,43 @@ compatible_complete :: proc(self: rawptr, session: ^agnt_types.Session, tools: [
     }
     
     // Payload vai por arquivo temporário. `curl` só sabe ler de arquivo via `@`.
-    tmp_dir, _ := os.temp_directory(context.allocator)
-    defer delete(tmp_dir)
-    tmp_name := fmt.tprintf("agnt_req_%d.json", time.now()._nsec)
-    tmp_file, _ := filepath.join({tmp_dir, tmp_name}, context.allocator)
-    defer delete(tmp_file)
-    if write_err := os.write_entire_file(tmp_file, transmute([]byte)final_payload); write_err != nil {
-        compatible_set_error(s, fmt.tprintf("falha ao gravar payload temporário: %v", write_err))
-        fmt.println("[Compat Error] Falha ao escrever o payload temporário:", write_err)
+    // `temp_file_write_once` usa mkstemp: nome aleatório, O_EXCL e modo 0600 —
+    // o histórico da conversa não fica legível em /tmp compartilhado.
+    tmp_file, wrote := agnt_util.temp_file_write_once("agnt_req", transmute([]byte)final_payload)
+    if !wrote {
+        compatible_set_error(s, "falha ao gravar payload temporário")
+        fmt.println("[Compat Error] Falha ao escrever o payload temporário")
         return {}, false
     }
-    defer os.remove(tmp_file)
+    defer {
+        os.remove(tmp_file)
+        delete(tmp_file)
+    }
 
     // --- EXECUÇÃO CURL ---
     auth_header := strings.concatenate({"Authorization: Bearer ", s.api_key})
     defer delete(auth_header)
+
+    // O token NÃO vai em argv: qualquer usuário da máquina lê
+    // /proc/<pid>/cmdline e capturaria a chave. `curl --config` lê o header de
+    // um arquivo 0600 que some no fim da requisição.
+    curl_cfg, cfg_ok := curl_auth_config(auth_header)
+    if !cfg_ok {
+        compatible_set_error(s, "falha ao preparar credencial temporária")
+        return {}, false
+    }
+    defer {
+        os.remove(curl_cfg)
+        delete(curl_cfg)
+    }
 
     fmt.printf("[Compat Provider] Solicitando completamento em %s (%s)...\n", s.api_base, s.model)
 
     curl_data := fmt.tprintf("@%s", tmp_file)
     cmd := []string {
         "curl", "-s", "-X", "POST", s.api_base,
+        "--config", curl_cfg,
         "-H", "Content-Type: application/json",
-        "-H", auth_header,
         "-d", curl_data,
         // Timeout evita travar para sempre se o provedor não responder.
         "--max-time", "180",
@@ -231,6 +244,19 @@ compatible_complete :: proc(self: rawptr, session: ^agnt_types.Session, tools: [
     }
 
     return compatible_complete_with_retry(s, desc)
+}
+
+
+// Prepara um arquivo de configuração do curl com o header de autorização.
+//
+// Existe porque `-H "Authorization: Bearer ..."` põe o segredo em argv, visível
+// em `ps` e em `/proc/<pid>/cmdline` para qualquer usuário da máquina. O arquivo
+// é criado por mkstemp (0600) e apagado pelo chamador.
+curl_auth_config :: proc(auth_header: string) -> (path: string, ok: bool) {
+    // Formato do --config: uma opção por linha, valores entre aspas.
+    body := strings.concatenate({"header = \"", auth_header, "\"\n"})
+    defer delete(body)
+    return agnt_util.temp_file_write_once("agnt_auth", transmute([]byte)body)
 }
 
 // Uma tentativa. Devolve também se o erro é retentável, para o wrapper decidir.

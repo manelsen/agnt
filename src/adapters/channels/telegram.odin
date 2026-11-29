@@ -2,6 +2,7 @@ package channels
 
 import "../../agnt_types"
 import "../../agnt_ports"
+import "../../agnt_util"
 import "core:fmt"
 import "core:os"
 import "core:encoding/json"
@@ -95,16 +96,15 @@ telegram_post :: proc(s: ^Telegram_Channel, url: string, text: string) -> bool {
 
     // O payload vai por arquivo: passar como argumento estoura o limite do sistema
     // (E2BIG) em mensagens longas e corrompe o texto.
-    tmp_dir, _ := os.temp_directory(context.allocator)
-    defer delete(tmp_dir)
-    tmp_name := fmt.tprintf("agnt_tg_%d.json", time.now()._nsec)
-    tmp_file, _ := filepath.join({tmp_dir, tmp_name}, context.allocator)
-    defer delete(tmp_file)
-    if write_err := os.write_entire_file(tmp_file, transmute([]byte)payload); write_err != nil {
-        fmt.println("[Telegram Error] Falha ao gravar payload temporário:", write_err)
+    tmp_file, wrote := agnt_util.temp_file_write_once("agnt_tg", transmute([]byte)payload)
+    if !wrote {
+        fmt.println("[Telegram Error] Falha ao gravar payload temporário")
         return false
     }
-    defer os.remove(tmp_file)
+    defer {
+        os.remove(tmp_file)
+        delete(tmp_file)
+    }
 
     desc := os.Process_Desc {
         command = []string {

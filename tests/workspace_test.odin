@@ -6,6 +6,7 @@ import "core:testing"
 
 import tools "../src/adapters/tools"
 import agnt_ports "../src/agnt_ports"
+import agnt_util "../src/agnt_util"
 
 // --- Confinamento de caminho do workspace ---
 //
@@ -174,4 +175,59 @@ test_tool_write_file_nao_escapa :: proc(t: ^testing.T) {
 
     _, stat_err := os.stat(outside, context.allocator)
     testing.expect(t, stat_err != nil, "arquivo apareceu fora do workspace")
+}
+
+// --- Arquivos temporários seguros (1.3 / 1.2 do DEPLOY.md) ---
+
+@(test)
+test_temp_file_modo_e_nome_aleatorio :: proc(t: ^testing.T) {
+    payload := `{"historico":"conversa inteira"}`
+    path, ok := agnt_util.temp_file_write_once("agnt_test_tmp", transmute([]byte)payload)
+    testing.expect(t, ok, "deveria criar o temporário")
+    if !ok do return
+    defer {
+        _ = os.remove(path)
+        delete(path)
+    }
+
+    // 0600: só o dono lê. Antes era 0644 (write_entire_file + umask 022).
+    info, err := os.stat(path, context.allocator)
+    testing.expect(t, err == nil, "arquivo deveria existir")
+    if err == nil {
+        testing.expect(t, .Read_Other not_in info.mode, "não pode ser legível por outros")
+        testing.expect(t, .Read_Group not_in info.mode, "não pode ser legível pelo grupo")
+        testing.expect(t, .Write_User in info.mode)
+        testing.expect(t, .Read_User in info.mode)
+    }
+
+    // Conteúdo íntegro.
+    content, read_err := os.read_entire_file(path, context.allocator)
+    defer delete(content)
+    testing.expect(t, read_err == nil)
+    testing.expect_value(t, string(content), payload)
+}
+
+@(test)
+test_temp_file_nomes_distintos :: proc(t: ^testing.T) {
+    // Nome previsível permitia pré-criar symlink em /tmp. mkstemp garante
+    // unicidade atômica.
+    many := make([dynamic]string, 0, 8)
+    defer {
+        for p in many {
+            _ = os.remove(p)
+            delete(p)
+        }
+        delete(many)
+    }
+    payload := "x"
+    for _ in 0..<8 {
+        path, ok := agnt_util.temp_file_write_once("agnt_test_uniq", transmute([]byte)payload)
+        testing.expect(t, ok)
+        if ok do append(&many, path)
+    }
+    for i in 0..<len(many) {
+        for j in i + 1..<len(many) {
+            testing.expect(t, many[i] != many[j], "mkstemp devolveu nome repetido")
+        }
+    }
 }
