@@ -45,6 +45,13 @@ Server :: struct {
     session_id: string, // `Mcp-Session-Id` devolvido no initialize
     bearer:     string, // token opcional (`Authorization: Bearer ...`)
 
+    // --- OAuth 2.1 (quando o servidor exige) ---
+    oauth:               bool, // tenta autorizar em caso de 401/403
+    oauth_client_id:     string, // client pré-registrado (servidores sem DCR)
+    oauth_client_secret: string,
+    authorize_attempted: bool, // evita abrir o navegador em laço
+    oauth_tokens:        OAuth_Tokens,
+
     next_id:   i64,
     tools:     [dynamic]Remote_Tool,
     last_error: string,
@@ -136,8 +143,11 @@ server_destroy :: proc(s: ^Server) {
     delete(s.name)
     delete(s.buffer)
     if len(s.url) > 0 do delete(s.url)
+    oauth_tokens_destroy(&s.oauth_tokens)
     if len(s.session_id) > 0 do delete(s.session_id)
     if len(s.bearer) > 0 do delete(s.bearer)
+    if len(s.oauth_client_id) > 0 do delete(s.oauth_client_id)
+    if len(s.oauth_client_secret) > 0 do delete(s.oauth_client_secret)
     for t in s.tools {
         delete(t.name)
         delete(t.description)

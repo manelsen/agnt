@@ -141,9 +141,13 @@ test_mcp_http_handshake_e_lista :: proc(t: ^testing.T) {
         _ = wait_err
     }
     time.sleep(300 * time.Millisecond)
+    testing.expect(t, p != {}, "servidor HTTP falso deveria subir")
+    if p == {} do return
 
     server, ok := mcp.server_start_http("figma", "http://127.0.0.1:3871/mcp")
-    testing.expect(t, ok, fmt.tprintf("handshake HTTP deveria funcionar (%s)", mcp.server_last_error(nil)))
+    if !ok {
+        testing.expect(t, false, fmt.tprintf("handshake HTTP deveria funcionar (servidor vivo? porta %s ocupada?)", PORT))
+    }
     if !ok do return
     defer mcp.server_destroy(server)
 
@@ -223,4 +227,181 @@ test_mcp_http_servidor_fora_do_ar :: proc(t: ^testing.T) {
     server, ok := mcp.server_start_http("morto", "http://127.0.0.1:3899/mcp")
     testing.expect(t, !ok, "conexão com porta fechada deve falhar")
     testing.expect(t, server == nil)
+}
+
+// --- OAuth 2.1 de ponta a ponta (servidor falso com metadata/DCR/PKCE) ---
+
+// Sobe o servidor OAuth falso numa porta própria.
+start_fake_oauth :: proc(port: string) -> os.Process {
+    _ = os.remove("/tmp/fake_oauth_log.json")
+    desc := os.Process_Desc {
+        command = []string{"python3", "tests/fake_oauth_mcp.py", port},
+    }
+    p, err := os.process_start(desc)
+    if err != nil {
+        fmt.println("não foi possível subir o servidor OAuth falso:", err)
+        return {}
+    }
+    for _ in 0..<50 {
+        sock, sock_err := net.dial_tcp_from_hostname_and_port_string(fmt.tprintf("127.0.0.1:%s", port))
+        if sock_err == nil {
+            net.close(sock)
+            return p
+        }
+        time.sleep(100 * time.Millisecond)
+    }
+    return p
+}
+
+stop_fake :: proc(p: os.Process) {
+    kill_err := os.process_kill(p)
+    _ = kill_err
+    state, wait_err := os.process_wait(p, 5 * time.Second)
+    _ = state
+    _ = wait_err
+}
+
+// Configura o dublê de navegador (`AGNT_OAUTH_BROWSER`) e a porta do callback
+// local, para os testes não dependerem de `xdg-open` nem da porta padrão.
+oauth_test_setup :: proc(callback_port: string) {
+    _ = os.set_env("AGNT_OAUTH_BROWSER", "tests/fake_browser.sh")
+    _ = os.set_env("AGNT_OAUTH_CALLBACK_PORT", callback_port)
+    _ = os.set_env("AGNT_OAUTH_TIMEOUT", "20")
+}
+
+oauth_test_teardown :: proc() {
+    _ = os.unset_env("AGNT_OAUTH_BROWSER")
+    _ = os.unset_env("AGNT_OAUTH_CALLBACK_PORT")
+    _ = os.unset_env("AGNT_OAUTH_TIMEOUT")
+}
+
+@(test)
+test_oauth_fluxo_completo_e_refresh :: proc(t: ^testing.T) {
+    // Diretório de configuração próprio: o store de tokens não pode vazar
+    // para o ambiente real (~/.agnt/config/oauth.json).
+    config_home := "/tmp/agnt_oauth_cfg"
+    os.remove_all(config_home) // limpa execuções anteriores
+    os.make_directory_all(config_home)
+    defer os.remove_all(config_home)
+    _ = os.set_env("AGNT_CONFIG_DIR", config_home)
+    defer os.unset_env("AGNT_CONFIG_DIR")
+
+    oauth_test_setup("33431")
+    defer oauth_test_teardown()
+
+    PORT :: "3831"
+    p := start_fake_oauth(PORT)
+    defer if p != {} do stop_fake(p)
+    testing.expect(t, p != {}, "servidor OAuth falso deveria subir")
+    if p == {} do return
+    time.sleep(200 * time.Millisecond)
+
+    url := fmt.tprintf("http://127.0.0.1:%s/mcp", PORT)
+
+    // 1) Sem token: 401 + descoberta + DCR + PKCE + troca do código.
+    server, ok := mcp.server_start_http("oauth-fake", url, mcp.Http_Options{oauth = true})
+    testing.expect(t, ok, "autorização interativa deveria completar")
+    if !ok do return
+    testing.expect(t, len(server.oauth_tokens.access_token) > 0, "access token deveria existir")
+    testing.expect(t, len(server.oauth_tokens.refresh_token) > 0, "refresh token deveria existir")
+    testing.expect(t, server.oauth_tokens.expires_at > 0, "expires_at deveria ser preenchido")
+
+    testing.expect(t, mcp.server_list_tools(server))
+    testing.expect_value(t, len(server.tools), 1)
+    if len(server.tools) == 1 {
+        testing.expect_value(t, server.tools[0].name, "quem_sou_eu")
+    }
+    mcp.server_destroy(server)
+
+    // 2) O token foi salvo e é reutilizado (sem novo /authorize).
+    saved, has_saved := mcp.load_tokens("oauth-fake")
+    defer mcp.oauth_tokens_destroy(&saved)
+    testing.expect(t, has_saved, "tokens deveriam estar em oauth.json")
+    testing.expect_value(t, mcp.oauth_store_path(context.temp_allocator), fmt.tprintf("%s/oauth.json", config_home))
+
+    again, ok2 := mcp.server_start_http("oauth-fake", url, mcp.Http_Options{oauth = true})
+    testing.expect(t, ok2, "token salvo deveria ser reaproveitado")
+    if ok2 do mcp.server_destroy(again)
+
+    // 3) Tokens expirados no servidor → refresh sem abrir navegador.
+    expire, sent := mcp.http_request(mcp.Http_Request {
+        method = "GET",
+        url    = fmt.tprintf("http://127.0.0.1:%s/oauth/control/expire", PORT),
+        accept = "application/json",
+    })
+    testing.expect(t, sent)
+    if sent {
+        testing.expect_value(t, expire.status, 200)
+        mcp.http_response_destroy(&expire)
+    }
+
+    refreshed, ok3 := mcp.server_start_http("oauth-fake", url, mcp.Http_Options{oauth = true})
+    testing.expect(t, ok3, "refresh deveria manter a conexão")
+    if ok3 do mcp.server_destroy(refreshed)
+
+    // O servidor viu um grant `refresh_token`, sem novo `authorize`.
+    log_resp, log_ok := mcp.http_request(mcp.Http_Request {
+        method = "GET",
+        url    = fmt.tprintf("http://127.0.0.1:%s/oauth/control/log", PORT),
+        accept = "application/json",
+    })
+    if log_ok {
+        defer mcp.http_response_destroy(&log_resp)
+        testing.expect(t, strings.contains(log_resp.body, "refresh_token"), "log deveria ter grant refresh_token")
+    }
+}
+
+@(test)
+test_oauth_exigido_sem_flag :: proc(t: ^testing.T) {
+    PORT :: "3832"
+    p := start_fake_oauth(PORT)
+    defer if p != {} do stop_fake(p)
+    testing.expect(t, p != {}, "servidor OAuth falso deveria subir")
+    if p == {} do return
+    time.sleep(200 * time.Millisecond)
+
+    // Sem `oauth: true` o cliente não deve abrir navegador: falha limpa.
+    server, ok := mcp.server_start_http("sem-oauth", fmt.tprintf("http://127.0.0.1:%s/mcp", PORT))
+    testing.expect(t, !ok, "servidor que exige OAuth deve falhar sem a flag")
+    testing.expect(t, server == nil)
+}
+
+@(test)
+test_oauth_client_preregistrado_sem_dcr :: proc(t: ^testing.T) {
+    config_home := "/tmp/agnt_oauth_cfg_dcr"
+    os.remove_all(config_home)
+    os.make_directory_all(config_home)
+    defer os.remove_all(config_home)
+    _ = os.set_env("AGNT_CONFIG_DIR", config_home)
+    defer os.unset_env("AGNT_CONFIG_DIR")
+
+    oauth_test_setup("33432")
+    defer oauth_test_teardown()
+
+    // Servidor no modo Figma: não anuncia `registration_endpoint`.
+    PORT :: "3833"
+    p, start_err := os.process_start(os.Process_Desc {
+        command = []string{"python3", "tests/fake_oauth_mcp.py", PORT, "--no-dcr"},
+    })
+    testing.expect(t, start_err == nil, "servidor deveria subir")
+    if start_err != nil do return
+    defer if p != {} do stop_fake(p)
+    time.sleep(300 * time.Millisecond)
+
+    url := fmt.tprintf("http://127.0.0.1:%s/mcp", PORT)
+
+    // Sem client pré-registrado: falha explicativa, sem navegador.
+    _, no_client := mcp.server_start_http("figma", url, mcp.Http_Options {
+        oauth = true,
+        client_id = "",
+    })
+    testing.expect(t, !no_client, "sem DCR e sem client_id não há como autorizar")
+
+    // Com o client da config: fluxo completa.
+    server, ok := mcp.server_start_http("figma", url, mcp.Http_Options {
+        oauth     = true,
+        client_id = "figma-client",
+    })
+    testing.expect(t, ok, "client pré-registrado deveria autorizar")
+    if ok do mcp.server_destroy(server)
 }

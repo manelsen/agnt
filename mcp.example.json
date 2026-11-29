@@ -1,11 +1,18 @@
 {
   "servers": {
     "filesystem": {
-      "command": ["npx", "-y", "@modelcontextprotocol/server-filesystem", "/tmp"]
+      "command": [
+        "npx",
+        "-y",
+        "@modelcontextprotocol/server-filesystem",
+        "/tmp"
+      ]
     },
-
     "google-workspace": {
-      "command": ["uvx", "google-workspace-mcp"],
+      "command": [
+        "uvx",
+        "google-workspace-mcp"
+      ],
       "enabled_tools": [
         "calendar_listEvents",
         "calendar_getEvent",
@@ -13,25 +20,55 @@
         "drive_getFile"
       ]
     },
-
     "jira": {
-      "command": ["uvx", "mcp-atlassian"],
-      "enabled_tools": ["jira_search", "jira_get_issue", "jira_create_issue"]
+      "command": [
+        "uvx",
+        "mcp-atlassian"
+      ],
+      "enabled_tools": [
+        "jira_search",
+        "jira_get_issue",
+        "jira_create_issue"
+      ]
     },
-
     "figma-desktop": {
       "url": "http://127.0.0.1:3845/mcp"
     },
-
-    "servidor-remoto": {
+    "figma-remoto": {
+      "url": "https://mcp.figma.com/mcp",
+      "oauth": true,
+      "enabled_tools": [
+        "get_design_context",
+        "get_screenshot"
+      ]
+    },
+    "atlassian": {
+      "url": "https://mcp.atlassian.com/v2/mcp",
+      "oauth": true,
+      "enabled_tools": [
+        "getJiraIssue",
+        "searchJiraIssuesUsingJql"
+      ]
+    },
+    "servidor-com-token": {
       "url": "https://exemplo.com/mcp",
       "bearer": "substitua-pelo-seu-token",
-      "enabled_tools": ["buscar", "ler"]
+      "enabled_tools": [
+        "buscar",
+        "ler"
+      ]
     },
-
     "trello": {
-      "command": ["npx", "-y", "@delorenj/mcp-server-trello"],
-      "enabled_tools": ["get_boards", "get_lists", "get_cards"]
+      "command": [
+        "npx",
+        "-y",
+        "@delorenj/mcp-server-trello"
+      ],
+      "enabled_tools": [
+        "get_boards",
+        "get_lists",
+        "get_cards"
+      ]
     }
   }
 }
