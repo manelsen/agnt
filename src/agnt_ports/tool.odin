@@ -1,6 +1,5 @@
 package agnt_ports
 
-import "../agnt_types"
 
 Tool_Result :: struct {
     success: bool,

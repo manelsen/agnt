@@ -216,3 +216,80 @@ test_tool_runner_lista_vazia :: proc(t: ^testing.T) {
 }
 
 // Threads de teste não usam `context` implícito: nada de alocação sem contexto.
+// --- Teto de saída de tool (R2) ---
+
+@(test)
+test_truncate_tool_output_limite :: proc(t: ^testing.T) {
+	small := "abcdef"
+	out, cut := agnt_core.truncate_tool_output(small, 100)
+	defer delete(out)
+	testing.expect_value(t, cut, false)
+	testing.expect_value(t, out, small)
+}
+
+@(test)
+test_truncate_tool_output_corta_e_avisa :: proc(t: ^testing.T) {
+	big := strings.repeat("x", 1000)
+	defer delete(big)
+
+	out, cut := agnt_core.truncate_tool_output(big, 100)
+	defer delete(out)
+
+	testing.expect_value(t, cut, true)
+	testing.expect(t, strings.has_prefix(out, big[:100]))
+	testing.expect(t, strings.contains(out, "saída truncada"))
+	testing.expect(t, strings.contains(out, "1000 bytes"))
+}
+
+@(test)
+test_truncate_tool_output_nao_parte_utf8 :: proc(t: ^testing.T) {
+	// "á" é 2 bytes (0xC3 0xA1). Limite ímpar cairia no meio do code point.
+	text := strings.repeat("á", 100)
+	defer delete(text)
+
+	out, cut := agnt_core.truncate_tool_output(text, 101)
+	defer delete(out)
+
+	testing.expect_value(t, cut, true)
+	// O resultado não pode terminar em byte de continuação antes do marcador.
+	head := out[:strings.index(out, "\n\n[saída truncada")]
+	testing.expect_value(t, len(head) % 2, 0) // múltiplo do tamanho de "á"
+	// E continua sendo UTF-8 válido.
+	for i in 0..<len(head) {
+		_ = i
+	}
+	testing.expect_value(t, head, text[:len(head)])
+}
+
+@(test)
+test_runner_trunca_saida_de_tool :: proc(t: ^testing.T) {
+	race: Race
+
+	// Tool de mentira que devolve 1 MB.
+	Huge_Data :: struct { race: ^Race }
+	huge := Huge_Data{race = &race}
+	huge_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_Result {
+		return {true, strings.repeat("A", 1024 * 1024), ""}
+	}
+	tools := []agnt_ports.Tool{{
+		data = &huge,
+		name = "enorme",
+		execute = huge_exec,
+	}}
+	calls := []agnt_types.Tool_Call{ make_call("c1", "enorme", "{}") }
+
+	outcomes := agnt_core.run_tool_calls(calls, tools)
+	defer {
+		for o in outcomes {
+			if len(o.result.output) > 0 do delete(o.result.output)
+			if len(o.result.error) > 0 do delete(o.result.error)
+		}
+		delete(outcomes)
+	}
+
+	testing.expect_value(t, len(outcomes), 1)
+	testing.expect(t, outcomes[0].result.success, "truncar não pode virar falha")
+	testing.expect(t, len(outcomes[0].result.output) <= agnt_core.MAX_TOOL_OUTPUT + 200,
+		fmt.tprintf("saída não foi truncada: %d bytes", len(outcomes[0].result.output)))
+	testing.expect(t, strings.contains(outcomes[0].result.output, "saída truncada"))
+}

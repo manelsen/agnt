@@ -1,9 +1,7 @@
 package agnt_core
 
-import "../agnt_types"
 import "core:os"
 import "core:strings"
-import "core:fmt"
 import "core:time"
 
 Memory_Category :: enum {

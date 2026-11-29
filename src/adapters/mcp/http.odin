@@ -1,6 +1,5 @@
 package mcp
 
-import "core:encoding/json"
 import "core:fmt"
 import "core:os"
 import "core:path/filepath"
@@ -8,7 +7,6 @@ import "core:strconv"
 import "core:strings"
 import "core:time"
 
-import "../../agnt_util"
 
 // --- Transporte Streamable HTTP ---
 //

@@ -2,9 +2,7 @@ package tools
 
 import "../../agnt_ports"
 import "../../agnt_types"
-import "../../agnt_core"
 import "../providers"
-import "core:fmt"
 import "core:strings"
 import "core:time"
 import "core:encoding/json"
@@ -109,7 +107,7 @@ delegate_task_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_R
     // Nós emulamos o ciclo do agent_loop para ferramentas
     extra_system := make([]agnt_types.Message, 0)
     
-    for i in 0..<10 { // Máximo de 10 passos para evitar loops infinitos
+    for _ in 0..<10 { // Máximo de 10 passos para evitar loops infinitos
         reply, success := provider.complete(provider.data, session, sub_tools[:], extra_system)
         if !success {
             return {false, "", "Falha na inferência do sub-agente."}

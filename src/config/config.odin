@@ -333,6 +333,9 @@ load_env_file :: proc(filename: string) {
 
         pair := strings.split_n(trimmed, "=", 2)
         if len(pair) != 2 {
+            // Antes isto era silencioso: um .env com linha sem "=" virava
+            // configuração vazia e o erro só aparecia longe da causa.
+            fmt.printf("[Config] Aviso: linha inválida em %s (sem '='): %s\n", filename, trimmed)
             continue
         }
 

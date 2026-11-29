@@ -2,13 +2,11 @@ package mcp
 
 import "core:crypto/hash"
 import "core:encoding/base64"
-import "core:encoding/hex"
 import "core:encoding/json"
 import "core:fmt"
 import "core:math/rand"
 import "core:net"
 import "core:os"
-import "core:path/filepath"
 import "core:strings"
 import "core:time"
 

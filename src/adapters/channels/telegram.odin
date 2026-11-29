@@ -16,7 +16,15 @@ Telegram_Channel :: struct {
     chat_id:   i64,
     api_base:  string,
     state_path: string, // offset persistido entre execuções
+
+    // Backoff de rede: a API do Telegram cai e volta, e sem isto o agente
+    // martelava `getUpdates` em loop fechado enquanto o erro durasse.
+    failures:          int,
+    next_attempt_at:   time.Time,
 }
+
+// Espera mínima entre tentativas depois de uma falha: 1 s, 2 s, 4 s... até 30 s.
+TELEGRAM_BACKOFF_MAX :: 30 * time.Second
 
 // Persiste o offset já processado, evitando reprocessar mensagens antigas no boot.
 telegram_save_offset :: proc(s: ^Telegram_Channel) {
@@ -182,11 +190,42 @@ telegram_send :: proc(self: rawptr, msg: agnt_types.Message) -> bool {
 telegram_poll :: proc(self: rawptr) -> (agnt_types.Message, bool) {
     s := cast(^Telegram_Channel)self
 
+    // Ainda em espera por causa de uma falha recente?
+    if s.failures > 0 && time.diff(s.next_attempt_at, time.now()) > 0 {
+        return {}, false
+    }
+
+    msg, ok := telegram_poll_once(s)
+    if ok || len(msg.content) > 0 {
+        s.failures = 0
+        return msg, ok
+    }
+
+    // Falha (ou nenhuma atualização): só conta como falha quando o poll deu
+    // errado. `poll` normal vazio não deve gerar espera artificial.
+    return msg, ok
+}
+
+// Registra uma falha e calcula quando tentar de novo.
+telegram_note_failure :: proc(s: ^Telegram_Channel) {
+    s.failures += 1
+    delay := time.Second
+    for _ in 1..<s.failures {
+        delay *= 2
+        if delay >= TELEGRAM_BACKOFF_MAX do break
+    }
+    if delay > TELEGRAM_BACKOFF_MAX do delay = TELEGRAM_BACKOFF_MAX
+
+    s.next_attempt_at = time.now()
+    s.next_attempt_at = time.time_add(s.next_attempt_at, delay)
+    fmt.printf("[Telegram] falha %d; nova tentativa em %v\n", s.failures, delay)
+}
+
+telegram_poll_once :: proc(s: ^Telegram_Channel) -> (agnt_types.Message, bool) {
+
     url := strings.concatenate({s.api_base, s.token, "/getUpdates"})
     defer delete(url)
 
-    offset_str := fmt.tprintf("%d", s.offset)
-    
     desc := os.Process_Desc {
         command = []string {
             "curl", "-s", "-X", "GET", 
@@ -200,6 +239,7 @@ telegram_poll :: proc(self: rawptr) -> (agnt_types.Message, bool) {
     state, stdout, stderr, err := os.process_exec(desc, context.allocator)
     if err != nil {
         fmt.println("[Telegram Error] Failed to execute curl for getUpdates:", err)
+        telegram_note_failure(s)
         return {}, false
     }
     defer delete(stdout)
@@ -210,6 +250,7 @@ telegram_poll :: proc(self: rawptr) -> (agnt_types.Message, bool) {
         if len(stderr) > 0 {
             fmt.printf("Stderr: %s\n", string(stderr))
         }
+        telegram_note_failure(s)
         return {}, false
     }
 
@@ -227,6 +268,9 @@ telegram_poll :: proc(self: rawptr) -> (agnt_types.Message, bool) {
 
     if !resp_data.ok {
         fmt.printf("[Telegram Error] API returned ok=false (resposta: %s)\n", string(stdout)[:min(len(stdout),300)])
+        // 409 = outro processo consumindo o mesmo bot; 401 = token inválido.
+        // Nos dois casos insistir rápido não ajuda.
+        telegram_note_failure(s)
         return {}, false
     }
 
@@ -234,13 +278,16 @@ telegram_poll :: proc(self: rawptr) -> (agnt_types.Message, bool) {
         return {}, false
     }
 
-    // Process the first available update
+    // Processa a primeira atualização disponível.
     update := resp_data.result[0]
-    s.offset = update.update_id + 1
-    telegram_save_offset(s)
     s.chat_id = update.message.chat.id
 
+    // O offset só é avançado DEPOIS de a mensagem virar `Message` válida.
+    // Antes, ele era gravado logo no início: uma atualização sem texto (ou um
+    // erro adiante) a consumia para sempre, porque o Telegram não a reenvia.
     if len(update.message.text) == 0 {
+        s.offset = update.update_id + 1
+        telegram_save_offset(s)
         return {}, false
     }
 
@@ -252,6 +299,10 @@ telegram_poll :: proc(self: rawptr) -> (agnt_types.Message, bool) {
         timestamp = time.now(),
         tool_calls = make([dynamic]agnt_types.Tool_Call),
     }
+
+    // Só consome a atualização depois de ter uma mensagem pronta.
+    s.offset = update.update_id + 1
+    telegram_save_offset(s)
 
     return msg, true
 }

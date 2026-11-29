@@ -3,7 +3,6 @@ package channels
 import "../../agnt_types"
 import "../../agnt_ports"
 import "core:fmt"
-import "core:os"
 import "core:strings"
 import "core:time"
 import "../../agnt_util"

@@ -350,7 +350,11 @@ oauth_refresh :: proc(server_name: string, tokens: ^OAuth_Tokens) -> bool {
 
     oauth_tokens_destroy(tokens)
     tokens^ = fresh
-    _ = save_tokens(server_name, tokens)
+    if !save_tokens(server_name, tokens) {
+        // Não invalida o token recém-obtido, mas o usuário precisa saber que
+        // precisará autorizar de novo depois de reiniciar.
+        fmt.printf("[OAuth] Aviso: não foi possível salvar o token renovado de '%s'\n", server_name)
+    }
     fmt.printf("[OAuth] token renovado para '%s'\n", server_name)
     return true
 }

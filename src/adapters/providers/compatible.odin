@@ -28,6 +28,9 @@ Compatible_Provider :: struct {
     on_content_chunk: On_Content_Chunk,
     on_stream_end:    On_Stream_End,
     chunk_user_data:  rawptr,
+
+    // Quantas tentativas fazer em erro transitório (429, 5xx, rede).
+    retry: Retry_Policy,
 }
 
 // Guarda a última mensagem de erro para o chamador exibir algo útil.
@@ -220,14 +223,19 @@ compatible_complete :: proc(self: rawptr, session: ^agnt_types.Session, tools: [
 
     // --- STREAMING ---
     if s.on_content_chunk != nil {
-        return compatible_complete_streaming(s, desc, auth_header)
+        return compatible_streaming_with_retry(s, desc, auth_header)
     }
 
+    return compatible_complete_with_retry(s, desc)
+}
+
+// Uma tentativa. Devolve também se o erro é retentável, para o wrapper decidir.
+compatible_complete_once :: proc(s: ^Compatible_Provider, desc: os.Process_Desc) -> (msg: agnt_types.Message, ok: bool, retryable: bool) {
     state, stdout, stderr, err := os.process_exec(desc, context.allocator)
     if err != nil {
         compatible_set_error(s, fmt.tprintf("falha ao executar curl: %v (o curl está instalado?)", err))
         fmt.println("[Compat Error] Falha ao executar curl:", err)
-        return {}, false
+        return {}, false, false
     }
     defer delete(stdout)
     defer delete(stderr)
@@ -244,14 +252,14 @@ compatible_complete :: proc(self: rawptr, session: ^agnt_types.Session, tools: [
         compatible_set_error(s, fmt.tprintf("falha de rede ao chamar %s (curl %d)%s", s.api_base, state.exit_code, hint))
         fmt.printf("[Compat Error] Falha de rede (curl %d)%s.\n", state.exit_code, hint)
         if len(stderr) > 0 do fmt.printf("[Compat Error] %s\n", strings.trim_space(string(stderr)))
-        return {}, false
+        return {}, false, classify_retryable(0, state.exit_code)
     }
 
     // Separa o corpo da resposta do status HTTP que o curl anexou.
     body := string(stdout)
     http_status := 0
     if nl := strings.last_index_byte(body, '\n'); nl >= 0 {
-        if v, ok := strconv.parse_int(strings.trim_space(body[nl + 1:])); ok {
+        if v, parsed := strconv.parse_int(strings.trim_space(body[nl + 1:])); parsed {
             http_status = v
             body = body[:nl]
         }
@@ -259,12 +267,32 @@ compatible_complete :: proc(self: rawptr, session: ^agnt_types.Session, tools: [
 
     if http_status >= 400 {
         classify_http_error(s, http_status, body)
-        return {}, false
+        return {}, false, classify_retryable(http_status, 0)
     }
 
     reply, parse_ok := parse_completion_body(s, body)
-    if !parse_ok do return {}, false
-    return reply, true
+    if !parse_ok do return {}, false, false
+    return reply, true, false
+}
+
+// Repete enquanto o erro for transitório, respeitando o número de tentativas.
+compatible_complete_with_retry :: proc(s: ^Compatible_Provider, desc: os.Process_Desc) -> (agnt_types.Message, bool) {
+    policy := s.retry
+    if policy.max_attempts <= 0 do policy = DEFAULT_RETRY_POLICY
+
+    attempt := 1
+    for attempt <= policy.max_attempts {
+        msg, ok, retryable := compatible_complete_once(s, desc)
+        if ok do return msg, true
+        if !retryable || attempt == policy.max_attempts do return {}, false
+
+        delay := retry_delay(policy, attempt, u64(time.now()._nsec))
+        fmt.printf("[Compat] tentativa %d/%d em %v (falha transitória)\n",
+            attempt + 1, policy.max_attempts, delay)
+        time.sleep(delay)
+        attempt += 1
+    }
+    return {}, false
 }
 
 
@@ -387,10 +415,31 @@ json_escape_utf8 :: proc(s: string, allocator := context.allocator) -> string {
 // O corpo vem como Server-Sent Events (`data: {...}` por linha). Ao final,
 // devolve uma mensagem .Assistant com o texto acumulado — o chamador trata o
 // resultado exatamente como no modo sem streaming.
-compatible_complete_streaming :: proc(s: ^Compatible_Provider, desc: os.Process_Desc, auth_header: string) -> (agnt_types.Message, bool) {
-    desc := desc
+// Retry para o caminho de streaming. Cuidado especial: se o texto já começou a
+// aparecer para o usuário, repetir duplicaria o conteúdo na tela — nesse caso,
+// não retenta mesmo que o erro seja transitório.
+compatible_streaming_with_retry :: proc(s: ^Compatible_Provider, desc: os.Process_Desc, auth_header: string) -> (agnt_types.Message, bool) {
+    policy := s.retry
+    if policy.max_attempts <= 0 do policy = DEFAULT_RETRY_POLICY
+
+    attempt := 1
+    for attempt <= policy.max_attempts {
+        msg, ok, retryable, emitted := compatible_streaming_once(s, desc, auth_header)
+        if ok do return msg, true
+        if !retryable || emitted || attempt == policy.max_attempts do return {}, false
+
+        delay := retry_delay(policy, attempt, u64(time.now()._nsec))
+        fmt.printf("[Compat] tentativa %d/%d em %v (streaming falhou antes do primeiro texto)\n",
+            attempt + 1, policy.max_attempts, delay)
+        time.sleep(delay)
+        attempt += 1
+    }
+    return {}, false
+}
+
+compatible_streaming_once :: proc(s: ^Compatible_Provider, desc_in: os.Process_Desc, auth_header: string) -> (msg_out: agnt_types.Message, ok: bool, retryable: bool, emitted_any: bool) {
+    desc := desc_in
     // `-N` desliga o buffer do curl; sem isso os eventos chegam todos no fim.
-    desc.command = desc.command
     cmd := make([dynamic]string, context.allocator)
     defer delete(cmd)
     for arg in desc.command {
@@ -403,7 +452,7 @@ compatible_complete_streaming :: proc(s: ^Compatible_Provider, desc: os.Process_
     stdout_r, stdout_w, pipe_err := os.pipe()
     if pipe_err != nil {
         compatible_set_error(s, fmt.tprintf("falha ao criar pipe: %v", pipe_err))
-        return {}, false
+        return {}, false, false, false
     }
     defer os.close(stdout_r)
 
@@ -413,7 +462,7 @@ compatible_complete_streaming :: proc(s: ^Compatible_Provider, desc: os.Process_
     if err != nil {
         compatible_set_error(s, fmt.tprintf("falha ao executar curl: %v (o curl está instalado?)", err))
         fmt.println("[Compat Error] Falha ao executar curl:", err)
-        return {}, false
+        return {}, false, false, false
     }
 
     reply := agnt_types.Message {
@@ -464,14 +513,14 @@ compatible_complete_streaming :: proc(s: ^Compatible_Provider, desc: os.Process_
         compatible_set_error(s, fmt.tprintf("falha de rede ao chamar %s (curl %d)%s", s.api_base, state.exit_code, hint))
         fmt.printf("[Compat Error] Falha de rede (curl %d)%s.\n", state.exit_code, hint)
         strings.builder_destroy(&collected)
-        return {}, false
+        return {}, false, classify_retryable(0, state.exit_code), emitted
     }
 
     // Separa o status HTTP que o `-w` anexou ao final do corpo.
     raw := strings.to_string(raw_body)
     http_status := 0
     if nl := strings.last_index_byte(raw, '\n'); nl >= 0 {
-        if v, ok := strconv.parse_int(strings.trim_space(raw[nl + 1:])); ok {
+        if v, parsed := strconv.parse_int(strings.trim_space(raw[nl + 1:])); parsed {
             http_status = v
             raw = raw[:nl]
         }
@@ -480,7 +529,7 @@ compatible_complete_streaming :: proc(s: ^Compatible_Provider, desc: os.Process_
     if http_status >= 400 {
         classify_http_error(s, http_status, raw)
         strings.builder_destroy(&collected)
-        return {}, false
+        return {}, false, classify_retryable(http_status, 0), emitted
     }
 
     reply.content = strings.clone(strings.to_string(collected))
@@ -492,14 +541,14 @@ compatible_complete_streaming :: proc(s: ^Compatible_Provider, desc: os.Process_
     if len(reply.content) == 0 && len(reply.tool_calls) == 0 {
         // Provedor pode ter respondido JSON completo mesmo com `stream:true`.
         if fallback, fallback_ok := parse_completion_body(s, raw); fallback_ok {
-            return fallback, true
+            return fallback, true, false, emitted
         }
         if len(s.last_error) == 0 {
             compatible_set_error(s, "o provedor encerrou o streaming sem conteúdo (a API suporta stream?)")
         }
-        return {}, false
+        return {}, false, true, emitted // provedor sem suporte a stream: pode ser instabilidade
     }
-    return reply, true
+    return reply, true, false, emitted
 }
 
 make_compatible_provider :: proc(api_base: string, api_key: string, model: string) -> agnt_ports.Provider {
@@ -507,6 +556,7 @@ make_compatible_provider :: proc(api_base: string, api_key: string, model: strin
     data.api_key = api_key
     data.api_base = api_base
     data.model = model
+    data.retry = DEFAULT_RETRY_POLICY
     
     return agnt_ports.Provider {
         data = data,

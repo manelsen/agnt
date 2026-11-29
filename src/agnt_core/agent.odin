@@ -27,6 +27,11 @@ Agent :: struct {
 // Quantas mensagens (fora do system) seguem no histórico enviado ao LLM.
 MAX_HISTORY_MESSAGES :: 40
 
+// Quantos ciclos de tool call um único turno pode dar. Sem teto, um modelo que
+// insiste em chamar ferramenta nunca devolve resposta final e o turno gira para
+// sempre — o usuário fica sem retorno e o processo queima CPU e tokens.
+MAX_TOOL_ITERATIONS :: 12
+
 // Descarta as mensagens mais antigas quando o histórico cresce demais,
 // evitando estourar a janela de contexto do modelo em sessões longas.
 trim_history :: proc(a: ^Agent) {
@@ -153,6 +158,7 @@ agent_loop :: proc(a: ^Agent) {
         trim_history(a)
 
         // Loop de processamento (incluindo possíveis chamadas de ferramentas)
+        tool_rounds := 0
         for {
             // 1. Prepara mensagens de sistema temporárias
             dbg("[Debug Agent] Criando extra_system dynamic array...")
@@ -247,6 +253,21 @@ agent_loop :: proc(a: ^Agent) {
 
             // 5. Verifica se há Tool Calls
             if len(reply.tool_calls) > 0 {
+                tool_rounds += 1
+                if tool_rounds > MAX_TOOL_ITERATIONS {
+                    fmt.printf("[Core] Limite de %d ciclos de tools atingido; encerrando o turno.\n", MAX_TOOL_ITERATIONS)
+                    a.channel.send(a.channel.data, agnt_types.Message{
+                        role = .Assistant,
+                        content = strings.clone(fmt.tprintf(
+                            "Parei após %d ciclos de ferramentas sem chegar a uma resposta final. " +
+                            "O histórico foi mantido: peça a continuação ou reformule o pedido.",
+                            MAX_TOOL_ITERATIONS)),
+                        timestamp = time.now(),
+                        tool_calls = make([dynamic]agnt_types.Tool_Call),
+                    })
+                    break
+                }
+
                 fmt.printf("[Core] IA solicitou %d tool calls.\n", len(reply.tool_calls))
                 append(&a.session.messages, reply)
 

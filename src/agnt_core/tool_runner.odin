@@ -26,6 +26,29 @@ import "../agnt_types"
 // Quantas tools rodam ao mesmo tempo.
 MAX_PARALLEL_TOOLS :: 4
 
+// Teto de saída de tool que entra no histórico. Uma tool que devolve um arquivo
+// enorme (ou um servidor MCP malicioso) não pode inflar o contexto: o texto é
+// cortado e o modelo recebe um marcador dizendo que faltou conteúdo.
+MAX_TOOL_OUTPUT :: 32 * 1024
+
+// Corta `text` em `limit` bytes, sem partir um code point UTF-8, e acrescenta um
+// marcador. Devolve uma alocação nova (quem chama libera) e se truncou.
+truncate_tool_output :: proc(text: string, limit := MAX_TOOL_OUTPUT) -> (out: string, truncated: bool) {
+    if len(text) <= limit do return strings.clone(text), false
+
+    cut := limit
+    // Volta até o começo de um code point: bytes de continuação são 10xxxxxx.
+    for cut > 0 && (text[cut] & 0xC0) == 0x80 {
+        cut -= 1
+    }
+
+    marker := fmt.aprintf("\n\n[saída truncada: %d bytes no total, exibidos os primeiros %d]", len(text), cut)
+    defer delete(marker)
+
+    head := strings.concatenate({text[:cut], marker})
+    return head, true
+}
+
 Tool_Outcome :: struct {
     call:    agnt_types.Tool_Call, // referência (vem da sessão)
     result:  agnt_ports.Tool_Result,
@@ -94,6 +117,16 @@ run_one :: proc(state: ^Runner_State, idx: int) {
     defer if slot >= 0 do sync.mutex_unlock(&state.resource_locks[slot])
 
     result := tool.execute(tool.data, call.function.arguments)
+
+    // Política de contexto: vale para toda tool, inclusive MCP de terceiro.
+    // Truncar não é falhar — o modelo recebe o começo e sabe que foi cortado.
+    field := &result.output if result.success else &result.error
+    if len(field^) > MAX_TOOL_OUTPUT {
+        truncated, _ := truncate_tool_output(field^)
+        delete(field^)
+        field^ = truncated
+    }
+
     state.outcomes[idx] = Tool_Outcome{call = call, result = result, found = true}
 }
 
