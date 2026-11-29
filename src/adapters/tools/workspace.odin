@@ -110,6 +110,7 @@ make_workspace_tools :: proc(workspace_path: string) -> [dynamic]agnt_ports.Tool
     append(&tools, agnt_ports.Tool{
         data = data,
         name = "write_file",
+                resource = "workspace",
         description = "Cria ou sobrescreve um arquivo no workspace com o conteúdo fornecido.",
         parameters_json = `{"type": "object", "properties": {"path": {"type": "string", "description": "Nome do arquivo"}, "content": {"type": "string", "description": "Conteúdo completo do arquivo"}}, "required": ["path", "content"]}`,
         execute = write_file_exec,

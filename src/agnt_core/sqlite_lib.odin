@@ -26,4 +26,7 @@ foreign sqlite3 {
     sqlite3_bind_int64    :: proc(stmt: sqlite3_stmt_ptr, iCol: c.int, value: c.int64_t) -> c.int ---
     sqlite3_finalize      :: proc(stmt: sqlite3_stmt_ptr) -> c.int ---
     sqlite3_errmsg        :: proc(db: sqlite3_ptr) -> cstring ---
+    // Espera (em ms) antes de devolver SQLITE_BUSY: sem isso, dois processos
+    // no mesmo workspace fazem o segundo perder o banco.
+    sqlite3_busy_timeout  :: proc(db: sqlite3_ptr, ms: c.int) -> c.int ---
 }

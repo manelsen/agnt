@@ -166,6 +166,7 @@ make_delegation_tools :: proc(api_base: string, api_key: string, model: string, 
     append(&tools, agnt_ports.Tool{
         data = data,
         name = "delegate_task",
+                resource = "delegate",
         description = "Delega uma sub-tarefa para um novo Agente autônomo. Você define a identidade/especialidade dele e a tarefa. Ele tem acesso ao workspace, shell e web. Use para paralelizar pensamentos ou isolar código complexo.",
         parameters_json = `{"type": "object", "properties": {"identity": {"type": "string", "description": "System prompt definindo quem o sub-agente é (ex: 'Você é um engenheiro de dados Python expert')."}, "task": {"type": "string", "description": "A tarefa específica que ele deve realizar e reportar de volta."}}, "required": ["identity", "task"]}`,
         execute = delegate_task_exec,

@@ -1,0 +1,218 @@
+package tests
+
+import "core:fmt"
+import "core:testing"
+import "core:strings"
+import "core:sync"
+import "core:time"
+
+import agnt_core "../src/agnt_core"
+import agnt_ports "../src/agnt_ports"
+import agnt_types "../src/agnt_types"
+
+// --- Execução de tool calls em paralelo (agnt_core.run_tool_calls) ---
+
+Race :: struct {
+    rw:      sync.RW_Mutex,
+    active:  int,
+    highest: int,
+}
+
+race_note_start :: proc(r: ^Race) {
+	sync.rw_mutex_lock(&r.rw)
+	r.active += 1
+	if r.active > r.highest do r.highest = r.active
+	sync.rw_mutex_unlock(&r.rw)
+}
+
+race_note_end :: proc(r: ^Race) {
+	sync.rw_mutex_lock(&r.rw)
+	r.active -= 1
+	sync.rw_mutex_unlock(&r.rw)
+}
+
+// Tool de mentira: dorme e devolve o nome recebido nos argumentos.
+Fake_Data :: struct {
+	race:     ^Race,
+	resource: string,
+	sleep_ms:  int,
+	seen:     [dynamic]string,
+	lock:     ^sync.Mutex,
+}
+
+fake_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_Result {
+	data := cast(^Fake_Data)self
+	race_note_start(data.race)
+	defer race_note_end(data.race)
+
+	if data.sleep_ms > 0 do time.sleep(time.Duration(data.sleep_ms) * time.Millisecond)
+
+	if data.lock != nil {
+		sync.mutex_lock(data.lock)
+		append(&data.seen, strings.clone(args_json))
+		sync.mutex_unlock(data.lock)
+	}
+
+	out := strings.concatenate({args_json, "!"})
+	return {true, out, ""}
+}
+
+make_fake_tool :: proc(name: string, data: ^Fake_Data) -> agnt_ports.Tool {
+	return agnt_ports.Tool {
+		data = data,
+		name = name,
+		execute = fake_exec,
+		resource = data.resource,
+	}
+}
+
+make_call :: proc(id: string, name: string, args: string) -> agnt_types.Tool_Call {
+	return agnt_types.Tool_Call {
+		id = id,
+		type = "function",
+		function = { name = name, arguments = args },
+	}
+}
+
+@(test)
+test_tool_runner_preserva_ordem :: proc(t: ^testing.T) {
+	race: Race
+	shared: sync.Mutex
+	slow := Fake_Data{race = &race, sleep_ms = 120, lock = &shared}
+	mid := Fake_Data{race = &race, sleep_ms = 60, lock = &shared}
+	fast := Fake_Data{race = &race, sleep_ms = 10, lock = &shared}
+	defer { for s in slow.seen do delete(s); delete(slow.seen)
+	         for s in mid.seen do delete(s); delete(mid.seen)
+	         for s in fast.seen do delete(s); delete(fast.seen) }
+
+	tools := []agnt_ports.Tool {
+		make_fake_tool("lento", &slow),
+		make_fake_tool("medio", &mid),
+		make_fake_tool("rapido", &fast),
+	}
+	calls := []agnt_types.Tool_Call {
+		make_call("call_1", "lento", "primeiro"),
+		make_call("call_2", "medio", "segundo"),
+		make_call("call_3", "rapido", "terceiro"),
+	}
+
+	start := time.now()
+	outcomes := agnt_core.run_tool_calls(calls, tools)
+	elapsed := time.since(start)
+	defer {
+		for o in outcomes {
+			if len(o.result.output) > 0 do delete(o.result.output)
+			if len(o.result.error) > 0 do delete(o.result.error)
+		}
+		delete(outcomes)
+	}
+
+	testing.expect_value(t, len(outcomes), 3)
+	// Ordem dos resultados acompanha a ordem das chamadas.
+	testing.expect_value(t, outcomes[0].call.id, "call_1")
+	testing.expect_value(t, outcomes[0].result.output, "primeiro!")
+	testing.expect_value(t, outcomes[1].call.id, "call_2")
+	testing.expect_value(t, outcomes[1].result.output, "segundo!")
+	testing.expect_value(t, outcomes[2].call.id, "call_3")
+	testing.expect_value(t, outcomes[2].result.output, "terceiro!")
+
+	// Rodou em paralelo: bem menos que a soma (190 ms).
+	testing.expect(t, elapsed < 160 * time.Millisecond,
+		fmt.tprintf("serializou: %v", elapsed))
+	testing.expect(t, race.highest > 1, "deveria haver execução simultânea")
+}
+
+@(test)
+test_tool_runner_mesmo_recurso_serializa :: proc(t: ^testing.T) {
+	race: Race
+	db1 := Fake_Data{race = &race, resource = "db", sleep_ms = 60}
+	db2 := Fake_Data{race = &race, resource = "db", sleep_ms = 60}
+
+	tools := []agnt_ports.Tool {
+		make_fake_tool("grava_a", &db1),
+		make_fake_tool("grava_b", &db2),
+	}
+	calls := []agnt_types.Tool_Call {
+		make_call("c1", "grava_a", "a"),
+		make_call("c2", "grava_b", "b"),
+	}
+
+	outcomes := agnt_core.run_tool_calls(calls, tools)
+	defer {
+		for o in outcomes {
+			if len(o.result.output) > 0 do delete(o.result.output)
+			if len(o.result.error) > 0 do delete(o.result.error)
+		}
+		delete(outcomes)
+	}
+
+	// Mesmo recurso: nunca simultâneas.
+	testing.expect_value(t, race.highest, 1)
+	testing.expect_value(t, len(outcomes), 2)
+	testing.expect_value(t, outcomes[0].result.output, "a!")
+	testing.expect_value(t, outcomes[1].result.output, "b!")
+}
+
+@(test)
+test_tool_runner_recursos_diferentes_paralelizam :: proc(t: ^testing.T) {
+	race: Race
+	a := Fake_Data{race = &race, resource = "db", sleep_ms = 80}
+	b := Fake_Data{race = &race, resource = "workspace", sleep_ms = 80}
+
+	tools := []agnt_ports.Tool {
+		make_fake_tool("db_tool", &a),
+		make_fake_tool("fs_tool", &b),
+	}
+	calls := []agnt_types.Tool_Call {
+		make_call("c1", "db_tool", "x"),
+		make_call("c2", "fs_tool", "y"),
+	}
+
+	start := time.now()
+	outcomes := agnt_core.run_tool_calls(calls, tools)
+	elapsed := time.since(start)
+	defer {
+		for o in outcomes {
+			if len(o.result.output) > 0 do delete(o.result.output)
+			if len(o.result.error) > 0 do delete(o.result.error)
+		}
+		delete(outcomes)
+	}
+
+	testing.expect(t, race.highest > 1, "recursos distintos deveriam concorrer")
+	testing.expect(t, elapsed < 140 * time.Millisecond, "serializou sem motivo")
+}
+
+@(test)
+test_tool_runner_tool_inexistente :: proc(t: ^testing.T) {
+	race: Race
+	data := Fake_Data{race = &race}
+	tools := []agnt_ports.Tool{ make_fake_tool("existe", &data) }
+	calls := []agnt_types.Tool_Call {
+		make_call("c1", "existe", "ok"),
+		make_call("c2", "nao_existe", "x"),
+	}
+
+	outcomes := agnt_core.run_tool_calls(calls, tools)
+	defer {
+		for o in outcomes {
+			if len(o.result.output) > 0 do delete(o.result.output)
+			if len(o.result.error) > 0 do delete(o.result.error)
+		}
+		delete(outcomes)
+	}
+
+	testing.expect_value(t, len(outcomes), 2)
+	testing.expect(t, outcomes[0].found)
+	testing.expect(t, !outcomes[1].found, "tool inexistente precisa ser marcada")
+	testing.expect_value(t, outcomes[1].call.id, "c2")
+}
+
+@(test)
+test_tool_runner_lista_vazia :: proc(t: ^testing.T) {
+	outcomes := agnt_core.run_tool_calls(nil, nil)
+	testing.expect_value(t, len(outcomes), 0)
+	delete(outcomes)
+}
+
+// Threads de teste não usam `context` implícito: nada de alocação sem contexto.
