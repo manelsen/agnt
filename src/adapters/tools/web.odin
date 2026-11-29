@@ -7,6 +7,7 @@ import "core:strings"
 import "core:encoding/json"
 import "core:path/filepath"
 import "core:time"
+import "core:strconv"
 
 Web_Tool_Data :: struct {
     workspace_path: string,
@@ -25,15 +26,34 @@ web_fetch_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_Resul
     fmt.printf("[Tool] Fetching URL: %s\n", args.url)
 
     desc := os.Process_Desc {
-        command = []string{"curl", "-sL", args.url},
+        command = []string{
+            "curl", "-sL", "--max-time", "30", "-A", "Mozilla/5.0", args.url,
+            // status HTTP ao final, para diferenciar 404 de página vazia
+            "-w", "\n%{http_code}",
+        },
     }
 
     state, stdout, stderr, err := os.process_exec(desc, context.allocator)
     if err != nil || state.exit_code != 0 {
-        return {false, "", "Falha ao acessar a página"}
+        return {false, "", "Falha ao acessar a página (rede ou URL inválida)"}
     }
     defer delete(stdout)
     defer delete(stderr)
+
+    raw := string(stdout)
+    http_status := 0
+    if nl := strings.last_index_byte(raw, '\n'); nl >= 0 {
+        if v, ok := strconv.parse_int(strings.trim_space(raw[nl + 1:])); ok {
+            http_status = v
+            raw = raw[:nl]
+        }
+    }
+    if http_status >= 400 {
+        return {false, "", fmt.tprintf("A página respondeu HTTP %d", http_status)}
+    }
+    if len(raw) == 0 {
+        return {false, "", "A página retornou conteúdo vazio"}
+    }
 
     // Gera um nome de arquivo baseado no timestamp
     ts := time.now()._nsec
@@ -47,13 +67,18 @@ web_fetch_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_Resul
     full_path, _ := filepath.join({downloads_dir, filename}, context.allocator)
     defer delete(full_path)
 
-    // Salva o conteúdo COMPLETO
-    if write_err := os.write_entire_file(full_path, stdout); write_err != 0 {
+    // Salva o conteúdo COMPLETO (bruto, para consulta posterior)
+    if write_err := os.write_entire_file(full_path, transmute([]byte)raw); write_err != nil {
         fmt.println("[Tool Error] Falha ao salvar cache da web:", write_err)
     }
 
-    content := string(stdout)
-    limit := 5000
+    // O modelo recebe texto legível, não HTML com scripts e estilos.
+    // HTML é detectado pelo começo do documento ou pela presença de tags.
+    head_lower := strings.to_lower(raw[:min(len(raw), 200)])
+    is_html := strings.contains(head_lower, "<html") || strings.contains(head_lower, "<!doctype")
+    delete(head_lower)
+    content := is_html ? html_to_text(raw) : raw
+    limit := 8000
     is_truncated := len(content) > limit
     
     preview := content
@@ -61,17 +86,17 @@ web_fetch_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_Resul
         preview = content[:limit]
     }
 
-    res_msg := strings.builder_make(context.allocator)
-    defer strings.builder_destroy(&res_msg)
-
-    fmt.sbprintf(&res_msg, "Conteúdo completo salvo em: downloads/%s\n\n", filename)
+    // `aprintf` aloca e formata usando o mesmo alocador; a memória de `content`
+    // só pode ser liberada depois que a formatação terminar.
+    out: string
     if is_truncated {
-        fmt.sbprintf(&res_msg, "--- PREVIEW (Primeiros %d caracteres) ---\n%s\n--- FIM DO PREVIEW ---", limit, preview)
+        out = fmt.aprintf("Conteúdo completo salvo em: downloads/%s\n\n--- PREVIEW (Primeiros %d caracteres) ---\n%s\n--- FIM DO PREVIEW ---", filename, limit, preview)
     } else {
-        fmt.sbprintf(&res_msg, "--- CONTEÚDO ---\n%s", preview)
+        out = fmt.aprintf("Conteúdo completo salvo em: downloads/%s\n\n--- CONTEÚDO ---\n%s", filename, preview)
     }
+    if is_html do delete(content)
 
-    return {true, strings.to_string(res_msg), ""}
+    return {true, out, ""}
 }
 
 // --- Web Search ---
@@ -84,24 +109,71 @@ web_search_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_Resu
     }
 
     fmt.printf("[Tool] Searching: %s\n", args.query)
-    search_url := fmt.tprintf("https://duckduckgo.com/html/?q=%s", strings.replace_all(args.query, " ", "+"))
-    
+
+    encoded := url_encode(args.query)
+    defer delete(encoded)
+    search_url := fmt.tprintf("https://duckduckgo.com/html/?q=%s", encoded)
+
     desc := os.Process_Desc {
-        command = []string{"curl", "-sL", "-A", "Mozilla/5.0", search_url},
+        command = []string{
+            "curl", "-sL", "--max-time", "30", "-A", "Mozilla/5.0", search_url,
+            "-w", "\n%{http_code}",
+        },
     }
 
     state, stdout, stderr, err := os.process_exec(desc, context.allocator)
     if err != nil || state.exit_code != 0 {
-        return {false, "", "Falha na busca"}
+        delete(stdout)
+        delete(stderr)
+        detail := err != nil ? fmt.aprintf("%v", err) : fmt.aprintf("curl saiu com código %d", state.exit_code)
+        msg := fmt.aprintf("Falha na busca (rede indisponível ou serviço bloqueado): %s", detail)
+        delete(detail)
+        return {false, "", msg}
     }
     defer delete(stdout)
     defer delete(stderr)
 
-    content := string(stdout)
-    limit := 10000
-    if len(content) > limit do content = content[:limit]
+    raw := string(stdout)
+    http_status := 0
+    if nl := strings.last_index_byte(raw, '\n'); nl >= 0 {
+        if code, ok := strconv.parse_int(strings.trim_space(raw[nl + 1:])); ok {
+            http_status = code
+            raw = raw[:nl]
+        }
+    }
 
-    return {true, content, ""}
+    // HTTP 000 = curl não conseguiu conectar; o corpo é vazio e não há busca.
+    if http_status == 0 {
+        err_detail := strings.trim_space(string(stderr))
+        if len(err_detail) > 200 do err_detail = err_detail[:200]
+        if len(err_detail) > 0 {
+            return {false, "", fmt.aprintf("Falha de rede na busca: %s", err_detail)}
+        }
+        return {false, "", "Falha de rede na busca (sem conexão com o DuckDuckGo)"}
+    }
+    if http_status >= 400 {
+        return {false, "", fmt.aprintf("O DuckDuckGo respondeu HTTP %d (busca bloqueada ou indisponível)", http_status)}
+    }
+
+    if len(raw) == 0 {
+        return {false, "", "A busca não retornou conteúdo"}
+    }
+
+    // O modelo não deve receber o HTML inteiro da página de resultados:
+    // extrai título/URL/trecho.
+    results, ok := extract_search_results(raw)
+    if ok && len(results) > 0 {
+        return {true, results, ""}
+    }
+
+    // Fallback: texto limpo da página (melhor que HTML cru).
+    text := html_to_text(raw)
+    limit := 10000
+    preview := len(text) > limit ? text[:limit] : text
+    out := fmt.aprintf("Nenhum resultado estruturado encontrado. Texto da página de busca:\n\n%s", preview)
+    delete(text)
+
+    return {true, out, ""}
 }
 
 make_web_tools :: proc(workspace_path: string) -> [dynamic]agnt_ports.Tool {
@@ -127,4 +199,115 @@ make_web_tools :: proc(workspace_path: string) -> [dynamic]agnt_ports.Tool {
     })
 
     return tools
+}
+
+// Extrai resultados da página HTML do DuckDuckGo (versão sem JavaScript).
+// Cada resultado é formatado como "1. Título — URL\n   trecho".
+extract_search_results :: proc(html: string, allocator := context.allocator) -> (out: string, ok: bool) {
+    sb := strings.builder_make(allocator)
+    defer strings.builder_destroy(&sb)
+
+    rest := html
+    count := 0
+    // Garante progresso mesmo com HTML inesperado: um resultado com título
+    // vazio (len 0) deixava `rest` no mesmo lugar para sempre.
+    for count < 10 && len(rest) > 0 {
+        marker := strings.index(rest, "result__a")
+        if marker < 0 do break
+        rest = rest[marker + len("result__a"):]
+
+        // O atributo class/href vem antes do ">"; o título é o texto da tag <a>.
+        title, title_ok := anchor_text(rest)
+        if title_ok && len(title) > 0 {
+            count += 1
+            fmt.sbprintf(&sb, "%d. %s\n", count, title)
+
+            if href := attribute_value(rest, "href"); len(href) > 0 {
+                url := clean_search_url(href, allocator)
+                if len(url) > 0 do fmt.sbprintf(&sb, "   URL: %s\n", url)
+                delete(url)
+            }
+
+            if s_idx := strings.index(rest, "result__snippet"); s_idx >= 0 {
+                snippet, snippet_ok := anchor_text(rest[s_idx:])
+                if snippet_ok && len(snippet) > 0 {
+                    fmt.sbprintf(&sb, "   %s\n", snippet)
+                }
+                delete(snippet)
+            }
+            strings.write_byte(&sb, '\n')
+        }
+        // `anchor_text` aloca o texto convertido; sem isso vazava por resultado.
+        delete(title)
+
+        // Avança para depois do </a> deste resultado.
+        if close := strings.index(rest, "</a>"); close >= 0 {
+            rest = rest[close + len("</a>"):]
+        } else {
+            break
+        }
+    }
+
+    if count == 0 do return "", false
+    return strings.clone(strings.to_string(sb)), true
+}
+
+// Texto do <a ...>TEXTO</a> cuja tag de abertura começa em `s`.
+anchor_text :: proc(s: string) -> (text: string, ok: bool) {
+    start := strings.index_byte(s, '>')
+    if start < 0 do return "", false
+    start += 1
+
+    end := strings.index(s[start:], "</a>")
+    if end < 0 do return "", false
+
+    inner := s[start : start + end]
+    if len(inner) == 0 do return "", false
+    return html_to_text(inner), true
+}
+
+// Texto dentro do primeiro par `<tag ...>...</tag>` cuja abertura comece em `s`.
+// Usado depois de posicionar `s` num marcador (ex.: "result__a"), por isso
+// procura a tag de fechamento de verdade em vez de "<".
+tag_text :: proc(s: string, tag: string) -> (text: string, ok: bool) {
+    open_idx := strings.index(s, strings.concatenate({"<", tag}, context.temp_allocator))
+    if open_idx < 0 do return "", false
+
+    start := strings.index_byte(s[open_idx:], '>')
+    if start < 0 do return "", false
+    start += open_idx + 1
+
+    closing := strings.concatenate({"</", tag, ">"}, context.temp_allocator)
+    end := strings.index(s[start:], closing)
+    if end < 0 do return "", false
+
+    inner := s[start : start + end]
+    if len(inner) == 0 do return "", false
+    return html_to_text(inner), true
+}
+
+// Valor do primeiro atributo `name` encontrado em `s`.
+attribute_value :: proc(s: string, name: string) -> string {
+    needle := strings.concatenate({name, "=\""}, context.temp_allocator)
+    idx := strings.index(s, needle)
+    if idx < 0 do return ""
+    start := idx + len(needle)
+    end := strings.index_byte(s[start:], '"')
+    if end < 0 do return ""
+    return s[start : start + end]
+}
+
+// O DuckDuckGo embrulha URLs num redirecionador; mostra o destino real.
+// Sempre devolve memória nova: quem chama é dono e deve liberar.
+clean_search_url :: proc(url: string, allocator := context.allocator) -> string {
+    marker := "uddg="
+    idx := strings.index(url, marker)
+    if idx < 0 do return strings.clone(url, allocator)
+
+    // Sem `strings.split`: a fatia seria alocada e nunca liberada.
+    encoded := url[idx + len(marker):]
+    if amp := strings.index_byte(encoded, '&'); amp >= 0 {
+        encoded = encoded[:amp]
+    }
+    return url_decode(encoded, allocator)
 }

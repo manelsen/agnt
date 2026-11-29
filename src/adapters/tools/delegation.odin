@@ -124,7 +124,7 @@ delegate_task_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_R
                         result := t.execute(t.data, tc.function.arguments)
                         tool_msg := agnt_types.Message {
                             role = .Tool,
-                            content = result.success ? result.output : result.error,
+                            content = strings.clone(result.success ? result.output : result.error),
                             tool_call_id = tc.id,
                             timestamp = time.now(),
                             tool_calls = make([dynamic]agnt_types.Tool_Call),
@@ -137,7 +137,7 @@ delegate_task_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_R
                 if !tool_found {
                     append(&session.messages, agnt_types.Message {
                         role = .Tool,
-                        content = "Erro: Ferramenta não encontrada.",
+                        content = strings.clone("Erro: Ferramenta não encontrada."),
                         tool_call_id = tc.id,
                         timestamp = time.now(),
                         tool_calls = make([dynamic]agnt_types.Tool_Call),

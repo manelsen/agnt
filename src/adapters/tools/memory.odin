@@ -25,7 +25,7 @@ remember_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_Result
         return {false, "", "Falha ao gravar no banco de dados"}
     }
 
-    return {true, fmt.tprintf("Fato fixado com sucesso: %s", args.key), ""}
+    return {true, strings.clone(fmt.tprintf("Fato fixado com sucesso: %s", args.key)), ""}
 }
 
 // --- Recall (Puxar fatos) ---
@@ -52,7 +52,7 @@ recall_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_Result {
         fmt.sbprintf(&sb, "- %s: %s\n", entry.key, entry.content)
     }
 
-    return {true, strings.to_string(sb), ""}
+    return {true, strings.clone(strings.to_string(sb)), ""}
 }
 
 // --- Connect (Criar relação no grafo) ---
@@ -70,7 +70,7 @@ connect_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_Result 
         return {false, "", "Falha ao criar conexão no grafo"}
     }
 
-    return {true, fmt.tprintf("Conexão criada: (%s) --[%s]--> (%s)", args.subject, args.predicate, args.object), ""}
+    return {true, strings.clone(fmt.tprintf("Conexão criada: (%s) --[%s]--> (%s)", args.subject, args.predicate, args.object)), ""}
 }
 
 // --- Trace (Explorar grafo) ---
@@ -97,7 +97,7 @@ trace_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_Result {
         fmt.sbprintf(&sb, "- %s\n", r)
     }
 
-    return {true, strings.to_string(sb), ""}
+    return {true, strings.clone(strings.to_string(sb)), ""}
 }
 
 make_memory_tools :: proc(db: ^agnt_core.Memory_DB) -> [dynamic]agnt_ports.Tool {

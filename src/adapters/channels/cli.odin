@@ -6,31 +6,43 @@ import "core:fmt"
 import "core:os"
 import "core:strings"
 import "core:time"
+import "../../agnt_util"
 
 CLI_Channel :: struct {
     prompt: string,
+    closed: bool,
+    prompt_shown: bool,
 }
 
 cli_send :: proc(self: rawptr, msg: agnt_types.Message) -> bool {
+    // Se o texto já foi impresso durante o streaming, não repete.
+    if agnt_util.take_stream_displayed() {
+        fmt.println()
+        return true
+    }
     fmt.printf("\n[Assistant]: %s\n\n", msg.content)
     return true
 }
 
 cli_poll :: proc(self: rawptr) -> (agnt_types.Message, bool) {
     s := cast(^CLI_Channel)self
-    
-    // Se o stdin não for um terminal, precisamos de cuidado para não floodar
-    fmt.print(s.prompt)
+    if s.closed do return {}, false
 
-    buf: [1024]byte
-    n, err := os.read(os.stdin, buf[:])
-    if err != nil || n <= 0 {
-        // Se houve erro ou EOF, espera um pouco para não floodar o CPU
-        time.sleep(1000 * time.Millisecond)
+    if !s.prompt_shown {
+        fmt.print(s.prompt)
+        s.prompt_shown = true
+    }
+
+    line, ok := agnt_util.read_line()
+    s.prompt_shown = false
+    if !ok {
+        // Fim do stdin (ex: entrada via pipe): encerra o loop em vez de girar para sempre
+        s.closed = true
+        fmt.println()
         return {}, false
     }
 
-    input := strings.trim_space(string(buf[:n]))
+    input := strings.trim_space(line)
     if len(input) == 0 {
         return {}, false
     }
@@ -45,6 +57,11 @@ cli_poll :: proc(self: rawptr) -> (agnt_types.Message, bool) {
     return msg, true
 }
 
+cli_is_closed :: proc(self: rawptr) -> bool {
+    s := cast(^CLI_Channel)self
+    return s.closed
+}
+
 make_cli_channel :: proc(prompt: string = "> ") -> agnt_ports.Channel {
     data := new(CLI_Channel)
     data.prompt = prompt
@@ -52,5 +69,6 @@ make_cli_channel :: proc(prompt: string = "> ") -> agnt_ports.Channel {
         data = data,
         send = cli_send,
         poll = cli_poll,
+        is_closed = cli_is_closed,
     }
 }

@@ -10,6 +10,53 @@ import "config"
 import "adapters/channels"
 import "adapters/providers"
 import "adapters/tools"
+import mcp "adapters/mcp"
+
+// Sobe os servidores MCP configurados e coleta as ferramentas de cada um.
+// Falha em um servidor não impede o agente de iniciar.
+start_mcp_servers :: proc() -> ([dynamic]^mcp.Server, mcp.Server_Config_Set) {
+    servers := make([dynamic]^mcp.Server)
+    mcp.ignore_sigpipe()
+
+    path := mcp.default_config_path()
+    defer delete(path)
+
+    configs, ok := mcp.load_config(path)
+    if !ok do return servers, {}
+
+    for cfg in configs.servers {
+        server: ^mcp.Server
+        started: bool
+
+        if len(cfg.url) > 0 {
+            fmt.printf("[MCP] Conectando em '%s' (HTTP %s)...\n", cfg.name, cfg.url)
+            server, started = mcp.server_start_http(cfg.name, cfg.url, cfg.bearer)
+        } else {
+            fmt.printf("[MCP] Conectando em '%s' (%s)...\n", cfg.name, cfg.command[0])
+            server, started = mcp.server_start(cfg.name, cfg.command)
+        }
+        if !started {
+            fmt.printf("[MCP] Falha ao conectar em '%s'; seguindo sem ele.\n", cfg.name)
+            continue
+        }
+        if !mcp.server_list_tools(server) {
+            fmt.printf("[MCP] Servidor '%s' não listou ferramentas: %s\n", cfg.name, mcp.server_last_error(server))
+            mcp.server_destroy(server)
+            continue
+        }
+        fmt.printf("[MCP] '%s' expôs %d ferramenta(s).\n", cfg.name, len(server.tools))
+        append(&servers, server)
+    }
+
+    return servers, configs
+}
+
+stop_mcp_servers :: proc(servers: [dynamic]^mcp.Server) {
+    for server in servers {
+        mcp.server_destroy(server)
+    }
+    delete(servers)
+}
 
 main :: proc() {
     fmt.println("--- 🔨 Agnt v0.1 (Odin) ---")
@@ -21,6 +68,29 @@ main :: proc() {
     args := os.args
     if len(args) > 1 {
         switch args[1] {
+        case "--version", "-v":
+            fmt.println("agnt 0.1")
+            os.exit(0)
+        case "--help", "-h":
+            fmt.println(`Uso: agnt [comando]
+
+Comandos:
+  (nenhum)        Inicia o agente (canal CLI, ou Telegram se TELEGRAM_TOKEN estiver configurado)
+  --setup         Configuração interativa (provedor, chave, modelo, Telegram)
+  service <cmd>   Gerencia o serviço systemd do usuário
+                  (install | uninstall | start | stop | restart | status)
+  --version, -v   Mostra a versão
+  --help, -h      Mostra esta ajuda
+
+Durante a sessão:
+  /help           Lista os comandos disponíveis
+  /memory         Mostra os fatos e relações guardados no SQLite
+  /bootstrap      Reativa o modo de configuração de identidade
+  /exit           Encerra o agente
+
+Configuração: ~/.agnt/config/.env
+Workspace:    ~/.agnt/workspace`)
+            os.exit(0)
         case "--setup":
             config.interactive_setup()
             os.exit(0)
@@ -41,7 +111,8 @@ main :: proc() {
     telegram_token, tg_ok := config.get_env("TELEGRAM_TOKEN")
     if tg_ok {
         fmt.println("[Init] Usando Telegram Channel.")
-        channel = channels.make_telegram_channel(telegram_token)
+        tg_api_base, tg_base_ok := config.get_env("TELEGRAM_API_BASE")
+        channel = channels.make_telegram_channel(telegram_token, tg_base_ok ? tg_api_base : "")
     } else {
         fmt.println("[Init] Usando CLI Channel.")
         channel = channels.make_cli_channel("Agnt> ")
@@ -76,6 +147,12 @@ if !model_ok {
     fmt.printf("[Init] Usando Provedor em %s (Modelo: %s).\n", compat_base, model)
     provider := providers.make_compatible_provider(compat_base, compat_key, model)
 
+    // No terminal, mostra o texto conforme chega. O canal Telegram não usa
+    // esse caminho (ele trabalha com mensagens completas).
+    if !tg_ok {
+        providers.enable_cli_streaming(&provider)
+    }
+
     // Inicialização da Memória (Heap)
     workspace := config.get_workspace_path()
     memory := agnt_core.memory_init(workspace)
@@ -92,12 +169,23 @@ if !model_ok {
     exec_tools := tools.make_execution_tools()
     delegate_tools := tools.make_delegation_tools(compat_base, compat_key, model, workspace)
 
+    // Servidores MCP declarados em ~/.agnt/config/mcp.json (opcional).
+    mcp_servers, mcp_configs := start_mcp_servers()
+    defer stop_mcp_servers(mcp_servers)
+    defer mcp.server_config_destroy(&mcp_configs)
+
     all_tools := make([dynamic]agnt_ports.Tool)
     for t in workspace_tools do append(&all_tools, t)
     for t in web_tools       do append(&all_tools, t)
     for t in mem_tools       do append(&all_tools, t)
     for t in exec_tools      do append(&all_tools, t)
     for t in delegate_tools  do append(&all_tools, t)
+
+    if len(mcp_servers) > 0 {
+        mcp_tool_set := tools.make_mcp_tools(mcp_servers[:], mcp_configs.servers)
+        defer delete(mcp_tool_set)
+        for t in mcp_tool_set do append(&all_tools, t)
+    }
 
     // Aloca Agent no Heap
     agnt := new(agnt_core.Agent)

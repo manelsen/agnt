@@ -108,25 +108,32 @@ fetch_openrouter_free_models :: proc() -> [dynamic]Provider_Model_Info {
     return models
 }
 
+// Deriva o endpoint de listagem de modelos a partir da base de chat.
+// O resultado pertence ao chamador.
+models_url_for :: proc(api_base: string, allocator := context.allocator) -> string {
+    base := api_base
+    if strings.has_suffix(base, "/chat/completions") {
+        base = base[:len(base) - len("/chat/completions")]
+    }
+
+    // Um único buffer, liberado no fim: concatenar direto no `api_base`
+    // vazava a cada chamada.
+    url_buf := strings.builder_make(allocator)
+    defer strings.builder_destroy(&url_buf)
+    strings.write_string(&url_buf, base)
+    if !strings.has_suffix(base, "/models") {
+        if !strings.has_suffix(base, "/") do strings.write_byte(&url_buf, '/')
+        strings.write_string(&url_buf, "models")
+    }
+    return strings.clone(strings.to_string(url_buf), allocator)
+}
+
 // Busca modelos em qualquer provedor compatível com OpenAI
 fetch_generic_models :: proc(api_base: string, api_key: string) -> [dynamic]Provider_Model_Info {
     models := make([dynamic]Provider_Model_Info)
 
-    // Tenta inferir o endpoint de modelos
-    // Se a base termina em /chat/completions, removemos isso.
-    models_url := api_base
-    if strings.has_suffix(api_base, "/chat/completions") {
-        models_url = api_base[:len(api_base) - len("/chat/completions")]
-    }
-    
-    // Garante que termina com /models
-    if !strings.has_suffix(models_url, "/models") {
-        if strings.has_suffix(models_url, "/") {
-            models_url = strings.concatenate({models_url, "models"}, context.allocator)
-        } else {
-            models_url = strings.concatenate({models_url, "/models"}, context.allocator)
-        }
-    }
+    models_url := models_url_for(api_base)
+    defer delete(models_url)
 
     fmt.printf("[Discovery] Buscando modelos em: %s\n", models_url)
 

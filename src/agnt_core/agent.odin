@@ -5,6 +5,14 @@ import "../agnt_ports"
 import "core:fmt"
 import "core:time"
 import "core:strings"
+import "core:os"
+
+// Imprime mensagens de diagnóstico interno apenas quando AGNT_DEBUG estiver definido.
+dbg :: proc(msg: string) {
+    if v, ok := os.lookup_env("AGNT_DEBUG", context.temp_allocator); ok && len(v) > 0 && v != "0" {
+        fmt.println(msg)
+    }
+}
 
 Agent :: struct {
     session:           ^agnt_types.Session,
@@ -16,6 +24,63 @@ Agent :: struct {
     is_first_run:      bool,
 }
 
+// Quantas mensagens (fora do system) seguem no histórico enviado ao LLM.
+MAX_HISTORY_MESSAGES :: 40
+
+// Descarta as mensagens mais antigas quando o histórico cresce demais,
+// evitando estourar a janela de contexto do modelo em sessões longas.
+trim_history :: proc(a: ^Agent) {
+    msgs := a.session.messages
+    if len(msgs) <= MAX_HISTORY_MESSAGES do return
+
+    // Nunca cortar no meio de um turno de tool: a API exige que todo
+    // tool_calls tenha os respectivos resultados e vice-versa.
+    cut := len(msgs) - MAX_HISTORY_MESSAGES
+    for cut < len(msgs) && (msgs[cut].role == .Tool || len(msgs[cut].tool_calls) > 0) {
+        cut += 1
+    }
+    if cut >= len(msgs) do return
+
+    for i in 0 ..< cut {
+        // Todo content guardado na sessão é alocado no heap (ver comentário
+        // em `agent_loop` sobre nunca guardar literais), então é seguro liberar.
+        delete(msgs[i].content)
+        delete(msgs[i].tool_calls)
+    }
+    remaining := len(msgs) - cut
+    copy(msgs[:remaining], msgs[cut:])
+    resize(&a.session.messages, remaining)
+}
+
+// `defer` dentro de um `for` só executa no retorno da função: para limpar a
+// cada iteração é preciso uma chamada explícita.
+free_extra_system :: proc(extra_system: ^[dynamic]agnt_types.Message) {
+    for m in extra_system {
+        if len(m.content) > 0 do delete(m.content)
+        delete(m.tool_calls)
+    }
+    delete(extra_system^)
+}
+
+
+// Monta o bloco de "contexto relevante" da memória em uma string alocada.
+build_memory_context :: proc(mem: []Memory_Entry, db: []Memory_Entry, graph: []string) -> string {
+    sb := strings.builder_make(context.allocator)
+    strings.write_string(&sb, "Contexto relevante da memória:\n")
+    for entry in mem {
+        fmt.sbprintf(&sb, "- [Static] %s: %s\n", entry.key, entry.content)
+    }
+    for entry in db {
+        fmt.sbprintf(&sb, "- [Learned] %s: %s\n", entry.key, entry.content)
+    }
+    for rel in graph {
+        fmt.sbprintf(&sb, "- [Relation] %s\n", rel)
+    }
+    content := strings.clone(strings.to_string(sb))
+    strings.builder_destroy(&sb)
+    return content
+}
+
 agent_loop :: proc(a: ^Agent) {
     if a.is_first_run {
         fmt.println("[Core] Modo Bootstrap Ativado! (Arquivo BOOTSTRAP.md detectado)")
@@ -24,11 +89,50 @@ agent_loop :: proc(a: ^Agent) {
     for {
         msg, ok := a.channel.poll(a.channel.data)
         if !ok {
+            if a.channel.is_closed != nil && a.channel.is_closed(a.channel.data) {
+                fmt.println("[Core] Canal encerrado. Até logo!")
+                return
+            }
             time.sleep(500 * time.Millisecond)
             continue
         }
 
         fmt.printf("[Core] Nova msg: %s\n", msg.content)
+
+        // Comandos especiais do canal CLI
+        trimmed := strings.trim_space(msg.content)
+        if trimmed == "/exit" || trimmed == "/quit" {
+            a.channel.send(a.channel.data, agnt_types.Message{
+                role = .Assistant,
+                content = "Até logo!",
+                timestamp = time.now(),
+                tool_calls = make([dynamic]agnt_types.Tool_Call),
+            })
+            return
+        }
+        if trimmed == "/help" {
+            a.channel.send(a.channel.data, agnt_types.Message{
+                role = .Assistant,
+                content = "Comandos disponíveis:\n" +
+                          "  /help      - mostra esta ajuda\n" +
+                          "  /bootstrap - reativa o modo de configuração de identidade\n" +
+                          "  /memory    - lista o que está na memória SQLite\n" +
+                          "  /exit      - encerra o agente\n" +
+                          "Qualquer outra coisa é enviada ao modelo.",
+                timestamp = time.now(),
+                tool_calls = make([dynamic]agnt_types.Tool_Call),
+            })
+            continue
+        }
+        if trimmed == "/memory" {
+            a.channel.send(a.channel.data, agnt_types.Message{
+                role = .Assistant,
+                content = memory_db_dump(a.persistent_memory),
+                timestamp = time.now(),
+                tool_calls = make([dynamic]agnt_types.Tool_Call),
+            })
+            continue
+        }
 
         // Comando especial para retornar ao modo bootstrap
         if strings.has_prefix(msg.content, "/bootstrap") {
@@ -44,25 +148,18 @@ agent_loop :: proc(a: ^Agent) {
         }
 
         // Adiciona a mensagem do usuário à sessão
-        fmt.println("[Debug Agent] Adicionando msg à sessão...")
+        dbg("[Debug Agent] Adicionando msg à sessão...")
         append(&a.session.messages, msg)
+        trim_history(a)
 
         // Loop de processamento (incluindo possíveis chamadas de ferramentas)
         for {
             // 1. Prepara mensagens de sistema temporárias
-            fmt.println("[Debug Agent] Criando extra_system dynamic array...")
+            dbg("[Debug Agent] Criando extra_system dynamic array...")
             extra_system := make([dynamic]agnt_types.Message, context.allocator)
-            defer {
-                fmt.println("[Debug Agent] Limpando extra_system...")
-                for m in extra_system {
-                    delete(m.content)
-                    delete(m.tool_calls)
-                }
-                delete(extra_system)
-            }
 
             // 0. Meta-Instrução de Memória
-            fmt.println("[Debug Agent] Adicionando memory_meta...")
+            dbg("[Debug Agent] Adicionando memory_meta...")
             append(&extra_system, agnt_types.Message {
                 role = .System,
                 content = strings.clone("DIRETRIZ DE MEMÓRIA: Seja proativo. Sempre que aprender um fato novo, use 'remember'. Sempre que identificar uma relação entre entidades (pessoas, lugares, conceitos), use 'connect' para mapear seu mapa mental. Não peça permissão."),
@@ -72,9 +169,8 @@ agent_loop :: proc(a: ^Agent) {
 
             // 1. Injeção de Instruções de Bootstrap
             if a.is_first_run {
-                fmt.println("[Debug Agent] Gerando bootstrap context...")
+                dbg("[Debug Agent] Gerando bootstrap context...")
                 bootstrap_buf := strings.builder_make(context.allocator)
-                defer strings.builder_destroy(&bootstrap_buf)
 
                 strings.write_string(&bootstrap_buf, "INSTRUÇÕES DE IDENTIDADE E CAPACIDADES:\n")
                 for entry in a.memory.entries {
@@ -89,73 +185,63 @@ agent_loop :: proc(a: ^Agent) {
                     timestamp = time.now(),
                     tool_calls = make([dynamic]agnt_types.Tool_Call),
                 })
+                strings.builder_destroy(&bootstrap_buf)
             }
 
             // 2. Busca fatos relevantes na memória
             last_msg := a.session.messages[len(a.session.messages)-1]
             if last_msg.role == .User {
-                fmt.println("[Debug Agent] Buscando memória RAM...")
+                dbg("[Debug Agent] Buscando memória RAM...")
                 mem_results := memory_recall(a.memory, last_msg.content, 3)
-                defer delete(mem_results)
 
+                db_results: [dynamic]Memory_Entry
+                graph_results: [dynamic]string
                 if a.persistent_memory != nil {
-                    fmt.println("[Debug Agent] Buscando memória SQLite...")
-                    db_results := memory_db_recall(a.persistent_memory, last_msg.content)
-                    defer delete(db_results)
+                    dbg("[Debug Agent] Buscando memória SQLite...")
+                    db_results = memory_db_recall(a.persistent_memory, last_msg.content)
 
-                    fmt.println("[Debug Agent] Buscando relações de grafo...")
-                    graph_results := memory_db_trace(a.persistent_memory, last_msg.content)
-                    defer delete(graph_results)
+                    dbg("[Debug Agent] Buscando relações de grafo...")
+                    graph_results = memory_db_trace(a.persistent_memory, last_msg.content)
+                }
 
-                    if len(mem_results) > 0 || len(db_results) > 0 || len(graph_results) > 0 {
-                        fmt.println("[Debug Agent] Gerando contexto de memória...")
-                        context_msg_buf := strings.builder_make(context.allocator)
-                        defer strings.builder_destroy(&context_msg_buf)
-
-                        strings.write_string(&context_msg_buf, "Contexto relevante da memória:\n")
-                        for entry in mem_results {
-                            fmt.sbprintf(&context_msg_buf, "- [Static] %s: %s\n", entry.key, entry.content)
-                        }
-                        for entry in db_results {
-                            fmt.sbprintf(&context_msg_buf, "- [Learned] %s: %s\n", entry.key, entry.content)
-                        }
-                        for rel in graph_results {
-                            fmt.sbprintf(&context_msg_buf, "- [Relation] %s\n", rel)
-                        }
-
-                        append(&extra_system, agnt_types.Message {
-                            role = .System,
-                            content = strings.clone(strings.to_string(context_msg_buf)),
-                            timestamp = time.now(),
-                            tool_calls = make([dynamic]agnt_types.Tool_Call),
-                        })
-                    }
-                } else if len(mem_results) > 0 {
-                    fmt.println("[Debug Agent] Gerando contexto de memória (RAM only)...")
-                    context_msg_buf := strings.builder_make(context.allocator)
-                    defer strings.builder_destroy(&context_msg_buf)
-
-                    strings.write_string(&context_msg_buf, "Contexto relevante da memória:\n")
-                    for entry in mem_results {
-                        fmt.sbprintf(&context_msg_buf, "- [Static] %s: %s\n", entry.key, entry.content)
-                    }
-
+                if len(mem_results) > 0 || len(db_results) > 0 || len(graph_results) > 0 {
+                    dbg("[Debug Agent] Gerando contexto de memória...")
                     append(&extra_system, agnt_types.Message {
                         role = .System,
-                        content = strings.clone(strings.to_string(context_msg_buf)),
+                        content = build_memory_context(mem_results[:], db_results[:], graph_results[:]),
                         timestamp = time.now(),
                         tool_calls = make([dynamic]agnt_types.Tool_Call),
                     })
                 }
+
+                // Liberação explícita: `defer` dentro de `if` só roda no retorno
+                // da função, o que acumularia memória a cada turno de tool.
+                delete(mem_results)
+                delete(db_results)
+                delete(graph_results)
             }
 
             // 3. Solicita resposta do LLM
-            fmt.println("[Debug Agent] Chamando complete do provider...")
+            dbg("[Debug Agent] Chamando complete do provider...")
+            if a.provider.status_hint != nil do a.provider.status_hint(a.provider.data)
             reply, success := a.provider.complete(a.provider.data, a.session, a.tools[:], extra_system[:])
-            fmt.printf("[Debug Agent] Complete retornado. Success: %v\n", success)
+            dbg(fmt.tprintf("[Debug Agent] Complete retornado. Success: %v", success))
+            free_extra_system(&extra_system)
 
             if !success {
-                fmt.println("[Core Error] Falha na resposta do LLM.")
+                reason := ""
+                if a.provider.last_error != nil do reason = a.provider.last_error(a.provider.data)
+                if len(reason) > 0 {
+                    fmt.printf("[Core Error] Falha na resposta do LLM: %s\n", reason)
+                    a.channel.send(a.channel.data, agnt_types.Message{
+                        role = .Assistant,
+                        content = strings.clone(fmt.tprintf("Não consegui falar com o provedor.\n%s", reason)),
+                        timestamp = time.now(),
+                        tool_calls = make([dynamic]agnt_types.Tool_Call),
+                    })
+                } else {
+                    fmt.println("[Core Error] Falha na resposta do LLM.")
+                }
                 break
             }
 
@@ -172,11 +258,14 @@ agent_loop :: proc(a: ^Agent) {
                         if t.name == tc.function.name {
                             result := t.execute(t.data, tc.function.arguments)
 
-                            // Cria mensagem de resposta da tool
+                            // Copia para o heap antes de qualquer outra alocação: um
+                            // `result.output` grande fica num bloco separado e não pode
+                            // ser realocado depois de guardado na sessão.
+                            content := strings.clone(result.success ? result.output : result.error)
                             tool_msg := agnt_types.Message {
                                 role = .Tool,
-                                content = result.success ? result.output : result.error,
-                                tool_call_id = tc.id,
+                                content = content,
+                                tool_call_id = strings.clone(tc.id),
                                 timestamp = time.now(),
                                 tool_calls = make([dynamic]agnt_types.Tool_Call),
                             }
@@ -189,7 +278,7 @@ agent_loop :: proc(a: ^Agent) {
                     if !tool_found {
                         append(&a.session.messages, agnt_types.Message {
                             role = .Tool,
-                            content = "Erro: Ferramenta não encontrada.",
+                            content = strings.clone("Erro: Ferramenta não encontrada."),
                             tool_call_id = tc.id,
                             timestamp = time.now(),
                             tool_calls = make([dynamic]agnt_types.Tool_Call),

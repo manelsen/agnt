@@ -5,6 +5,7 @@ import "core:strings"
 import "core:fmt"
 import "core:strconv"
 import "../adapters/providers"
+import "../agnt_util"
 
 _env_map: map[string]string
 _workspace_path: string
@@ -86,7 +87,8 @@ interactive_setup :: proc() {
     fmt.printf("- Modelo Padrão:  %s\n", model_val)
 
     fmt.print("\nDeseja alterar as configurações? (s/N): ")
-    if strings.to_lower(read_line_stdin()) != "s" {
+    answer, got_answer := agnt_util.read_line_trimmed()
+    if !got_answer || strings.to_lower(answer) != "s" {
         fmt.println("Setup finalizado sem alterações.")
         return
     }
@@ -233,19 +235,19 @@ interactive_setup :: proc() {
     defer delete(env_path)
     
     err := os.write_entire_file(env_path, transmute([]byte)strings.to_string(sb))
-    if err == 0 {
+    if err == nil {
         fmt.println("\n✅ Configuração salva com sucesso!")
         load_env_file(env_path)
     } else {
-        fmt.printf("\n❌ Erro ao salvar: %d\n", err)
+        fmt.printf("\n❌ Erro ao salvar: %v\n", err)
     }
 }
 
 // Auxiliar para ler linha do stdin de forma limpa
 read_line_stdin :: proc() -> string {
-    buf: [512]byte
-    n, _ := os.read(os.stdin, buf[:])
-    return strings.clone(strings.trim_space(string(buf[:n])))
+    line, ok := agnt_util.read_line_trimmed()
+    if !ok do return ""
+    return strings.clone(line)
 }
 
 // Auxiliar para mostrar menu de modelos e retornar o ID selecionado (com paginação)
@@ -314,7 +316,7 @@ show_model_menu :: proc(models: [dynamic]providers.Provider_Model_Info, default_
 load_env_file :: proc(filename: string) {
     // Em Odin, a versão atual de os.read_entire_file exige um alocador e retorna (data, err)
     data, err := os.read_entire_file(filename, context.allocator)
-    if err != 0 { // Em Odin, 0 (os.ERROR_NONE) significa sucesso
+    if err != nil { // Em Odin, nil significa sucesso (sem erro)
         return
     }
     defer delete(data)
