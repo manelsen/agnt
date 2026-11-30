@@ -46,9 +46,10 @@ Ssl_Lib :: struct {
 	ERR_get_error:                    proc() -> c.ulong,
 	// Verificação de NOME do certificado. `SSL_VERIFY_PEER` sozinho não faz
 	// isso: sem `set1_host`, qualquer CA do sistema vale para qualquer domínio.
+	// (Só `set1_host`: `set_hostflags` não é usado — ver a nota em
+	// `http_client.odin` sobre `NO_PARTIAL_WILDCARDS`.)
 	SSL_get0_param:                   proc(ssl: SSL) -> X509_VERIFY_PARAM,
 	X509_VERIFY_PARAM_set1_host:      proc(param: X509_VERIFY_PARAM, name: cstring, name_len: c.size_t) -> c.int,
-	X509_VERIFY_PARAM_set_hostflags:  proc(param: X509_VERIFY_PARAM, flags: c.uint),
 	// Opcionais: só alimentam mensagens de erro.
 	ERR_error_string_n:               proc(e: c.ulong, buf: [^]u8, len: c.size_t),
 	OPENSSL_init_ssl:                 proc(opts: u64, settings: rawptr) -> c.int,
@@ -58,8 +59,6 @@ Ssl_Lib :: struct {
 SSL_VERIFY_PEER              :: 0x01
 SSL_CTRL_SET_TLSEXT_HOSTNAME :: 55
 TLSEXT_NAMETYPE_host_name    :: 0
-// Impede que um cert para `*.a.example` valha para `b.a.example`.
-X509_V_FLAG_NO_PARTIAL_WILDCARDS :: 0x2
 SSL_ERROR_NONE               :: 0
 SSL_ERROR_ZERO_RETURN        :: 6
 SSL_ERROR_SSL                :: 1
@@ -174,7 +173,6 @@ tls_load :: proc() -> bool {
 		}{
 			{"SSL_get0_param", field_ptr(&lib.SSL_get0_param), false},
 			{"X509_VERIFY_PARAM_set1_host", field_ptr(&lib.X509_VERIFY_PARAM_set1_host), true},
-			{"X509_VERIFY_PARAM_set_hostflags", field_ptr(&lib.X509_VERIFY_PARAM_set_hostflags), true},
 		}
 		for entry in name_checks {
 			source := entry.from_crypto ? crypto_lib : loaded_lib

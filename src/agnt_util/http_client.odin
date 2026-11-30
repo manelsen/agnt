@@ -280,6 +280,13 @@ conn_open :: proc(u: Url, timeout_in: time.Duration) -> (c: Conn, err: Http_Erro
 		// É obrigatória, não opcional: sem os símbolos, o handshake falha em vez
 		// de degradar para "confia em qualquer certificado".
 		param := lib.SSL_get0_param(ssl)
+		// NÃO ligar `NO_PARTIAL_WILDCARDS` aqui: medido contra o OpenSSL,
+		// ele recusa `api.exemplo.com` para um certificado `*.exemplo.com`
+		// (que é válido e é o que CDNs usam) e ainda recusa `a.a.exemplo.com`.
+		// Sem a flag, o comportamento padrão já é o seguro: `a.a.exemplo.com`
+		// para certificado `*.a.exemplo.com` é rejeitado — ele só permitiria
+		// o caso "curinga parcial", que nenhuma CA emite.
+		//
 		// Qualquer falha daqui em diante libera ssl, ctx e socket.
 		if param == nil || lib.X509_VERIFY_PARAM_set1_host(param, host_c, 0) != 1 {
 			lib.SSL_free(ssl)
@@ -287,7 +294,6 @@ conn_open :: proc(u: Url, timeout_in: time.Duration) -> (c: Conn, err: Http_Erro
 			net.close(sock)
 			return {}, .Tls_Handshake
 		}
-		lib.X509_VERIFY_PARAM_set_hostflags(param, X509_V_FLAG_NO_PARTIAL_WILDCARDS)
 
 		// SNI: sem isto, servidores com vários hosts no mesmo IP (a maioria dos
 		// CDNs) devolvem o certificado errado. Reusa o mesmo cstring.
