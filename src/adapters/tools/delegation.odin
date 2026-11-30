@@ -46,6 +46,9 @@ Delegation_Tool_Data :: struct {
     api_key:  string,
     model:    string,
     workspace: string,
+    // Repassado ao sandbox do shell do sub-agente: o sub-agente não pode
+    // escapar do isolamento que o agente principal tem.
+    state_root: string,
 }
 
 delegate_task_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_Result {
@@ -78,7 +81,8 @@ delegate_task_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_R
     defer delete(workspace_tools)
     web_tools := make_web_tools(data.workspace)
     defer delete(web_tools)
-    exec_tools := make_execution_tools()
+    exec_tools := make_execution_tools(data.workspace, data.state_root)
+    defer destroy_execution_tools(exec_tools)
     defer delete(exec_tools)
 
     sub_tools := make([dynamic]agnt_ports.Tool)
@@ -152,7 +156,7 @@ delegate_task_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_R
     return {false, "", "Sub-agente excedeu o limite máximo de turnos (10)."}
 }
 
-make_delegation_tools :: proc(api_base: string, api_key: string, model: string, workspace: string) -> [dynamic]agnt_ports.Tool {
+make_delegation_tools :: proc(api_base: string, api_key: string, model: string, workspace: string, state_root := "") -> [dynamic]agnt_ports.Tool {
     tools := make([dynamic]agnt_ports.Tool)
     
     data := new(Delegation_Tool_Data)
@@ -160,6 +164,7 @@ make_delegation_tools :: proc(api_base: string, api_key: string, model: string, 
     data.api_key = strings.clone(api_key)
     data.model = strings.clone(model)
     data.workspace = strings.clone(workspace)
+    data.state_root = strings.clone(state_root)
 
     append(&tools, agnt_ports.Tool{
         data = data,

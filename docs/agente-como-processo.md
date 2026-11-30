@@ -1,0 +1,203 @@
+# Agente como processo — o que foi entregue, com prova
+
+Implementação do degrau 1 de `docs/PRD-005-agente-como-processo.md`, segundo
+`docs/RFC-005-agente-como-processo.md`. Degrau 2 (micro-VM por usuário) e
+degrau 3 (navegador headless + cofre de credenciais) **não** estão aqui.
+
+Binário: `odin build src -o:speed` → **1.259.832 B** (era 1.180.392 B; +78 KB
+para sessão, agenda e webhook).
+
+Suíte: **170 testes, 0 falhas** (eram 153; +17 nesta rodada). `odin build src -vet`
+e `odin check src` limpos.
+
+`docs/RFC-005-agente-como-processo.md` registra as decisões e as alternativas
+rejeitadas; este documento registra **o que roda e o que foi medido**.
+
+---
+
+## O que mudou, em uma frase
+
+O agente deixou de viver só enquanto havia alguém digitando: a conversa
+sobrevive ao reinício, uma agenda pode acordá-lo, e um `POST` local autenticado
+também. Sem segundo laço de agente — o mesmo `agent_loop` consome as três fontes.
+
+---
+
+## R1 — Sessão persistida (`session.json`)
+
+**Antes:** `session.id = "default-cli-session"` e o histórico vivia em RAM.
+`systemctl restart` apagava a conversa; só os fatos em SQLite sobreviviam.
+
+**Depois:** `session_save` grava `$AGNT_HOME/session.json` ao **fim do turno**
+(temporário `0600` + `rename` atômico). Na partida, `session_load` retoma; o
+prefixo inválido de um turno interrompido (`assistant` com `tool_calls` sem os
+`tool` correspondentes) é **descartado** por `session_valid_prefix`, porque é
+exatamente esse histórico que a API recusa no envio seguinte.
+
+Prova com o binário real, provedor apontado para uma porta morta:
+
+```
+$ AGNT_HOME=/tmp/h2 ./agnt            # POST /hook com o texto, turno falha, sai
+$ ls -l /tmp/h2/session.json
+-rw------- 1 user user 108 session.json
+$ python3 -c "import json;print([m['role'] for m in json.load(open('/tmp/h2/session.json'))['messages']])"
+['user', 'assistant']
+$ AGNT_HOME=/tmp/h2 ./agnt
+[Sessão] 2 mensagem(ns) restaurada(s) de /tmp/h2/session.json
+[Sessão] retomando conversa anterior (2 mensagens).
+```
+
+Permissão `600` é conferida no `stat` acima: a conversa é dado sensível.
+
+---
+
+## R2 — Agenda (`schedule.json`)
+
+Formato (editável à mão, recarregado sem reiniciar — o canal compara o `mtime`):
+
+```json
+{"jobs": [
+  {"id": "relatorio", "prompt": "manda o resumo", "every_seconds": 3600, "enabled": true},
+  {"id": "manha", "prompt": "bom dia", "at_hhmm": "09:00", "enabled": true}
+]}
+```
+
+- `every_seconds` usa o relógio **monotônico** do processo: mudar a hora do
+  sistema não dispara nem pula intervalo.
+- `at_hhmm` é comparado no **fuso local** (`core:time/timezone`), uma vez por dia.
+- **Recuperação com janela** (`grace`, padrão 3600 s): se o último disparo está
+  atrasado demais, a tarefa **não** roda em rajada; o pulo é registrado no log
+  com o motivo. `last_run_unix` é gravado **antes** de rodar, então um `kill -9`
+  no meio da tarefa não a repete no próximo boot.
+- Entrada inválida (sem `prompt`, sem intervalo, `HH:MM` impossível) é **pulada
+  com aviso**, não derruba as outras.
+
+Prova com o binário real, tarefa de 1 h com `last_run_unix` de 1 h e 1 min atrás:
+
+```
+[Agenda] 1 tarefa(s) carregada(s).
+[Agenda] disparando 'relatorio'
+[Core] Nova msg: manda o relatorio
+...
+$ cat /tmp/h4/schedule.json
+{"jobs":[{"id":"relatorio","prompt":"manda o relatorio","enabled":true,
+          "every_seconds":3600,"last_run_unix":1796077052}]}
+```
+
+E com atraso de 3 dias, a tarefa **não** dispara:
+
+```
+[Agenda] 'relatorio' não disparou: atraso_unix 259200s excede intervalo 3600s + janela 3600s
+```
+
+---
+
+## R3 — Webhook local autenticado (`POST /hook`)
+
+`AGNT_HOOK_TOKEN` é **obrigatório**. Sem token o servidor **não sobe**:
+
+```
+[Webhook] AGNT_HOOK_TOKEN não definido; servidor de gatilho desligado.
+          Sem token, um endpoint local vira shell remoto: corpo → tool call → shell.
+```
+
+Com token, escuta só em `127.0.0.1:33419` (`AGNT_HOOK_PORT` muda a porta),
+compara o token em tempo constante (`Authorization: Bearer …` ou
+`X-Agnt-Token: …`), responde `202` e enfileira — o cliente não fica preso por um
+turno de 10 minutos. Fila limitada a 16: cheia, responde `429`.
+
+Prova com `curl` contra o binário real:
+
+| requisição | resposta |
+|---|---|
+| `POST /hook` sem token | `401` |
+| `POST /hook` com token errado | `401` |
+| `POST /outro` | `404` |
+| `GET /hook` | `404` |
+| `POST /hook` com `Bearer s3cret` e corpo | `202 {"status":"queued"}` |
+| `POST /hook` com token e corpo vazio | `400` |
+
+E o efeito no laço, na mesma execução:
+
+```
+[Webhook] mensagem enfileirada (15 bytes)
+[Webhook] nova mensagem.
+[Core] Nova msg: me diz as horas
+```
+
+---
+
+## R4 — Um laço, não dois
+
+`make_schedule_channel(state_root, canal_do_usuário)` **envolve** o canal
+escolhido (CLI ou Telegram). O `poll` devolve, nesta ordem de prioridade:
+webhook → tarefa vencida → mensagem do usuário. Quando não há nada, dorme 1 s.
+
+Dois detalhes que a execução encontrou:
+
+1. **CLI bloqueando em `stdin`.** Se o canal emprestado fosse consultado
+   diretamente, uma tarefa nunca dispararia sem alguém digitar. A entrada do
+   usuário é lida numa thread e enfileirada; a espera do laço passa a ser nossa.
+2. **`Ctrl-D` sumindo.** Com a thread lendo, um `EOF` no `stdin` não chegaria
+   mais ao laço e o agente ficaria vivo para sempre esperando a agenda. O canal
+   propaga `is_closed` do canal emprestado.
+
+Prova: as duas execuções acima encerraram com `Canal encerrado` no `EOF` e a
+tarefa disparou **sem** ninguém digitar.
+
+---
+
+## Testes novos (17)
+
+`tests/schedule_channel_test.odin`:
+
+- sessão: ida e volta com aspas/quebra de linha/barra; `tool_calls` e
+  `tool_call_id` preservados; arquivo ausente não é erro; arquivo corrompido
+  devolve sessão vazia (perder a conversa é ruim, não subir é pior);
+  `session_valid_prefix` corta turno de tool incompleto;
+- agenda: carga pula entradas inválidas sem derrubar as válidas; intervalo
+  vencido dispara e 10 min não; janela de recuperação barra atraso excessivo
+  com motivo; job desligado nunca roda; `schedule_mark_ran` persiste e preserva
+  o `prompt`; `parse_hhmm` recusa `25:00` e texto;
+- webhook: comparação de token estrita (prefixo não vale); extração dos dois
+  headers; fila FIFO; **sem token não sobe**;
+- canal: tarefa vencida sai como mensagem `user` e `last_run_unix` avança;
+  agenda vazia não inventa mensagem.
+
+---
+
+## O que ficou sem prova
+
+- **Retomada com provedor de verdade.** A prova acima usou provedor morto: o que
+  está verificado é que a mensagem e o `assistant` de erro voltam ao contexto.
+  Uma conversa de 3 turnos com tool calls reais não foi executada (sem chave).
+- **Tarefa agendada sobrevivendo a um `kill -9` no meio do turno.** O desenho
+  (marcar antes de rodar) está testado em unidade; não houve teste destrutivo
+  com o binário.
+- **`at_hhmm` no fuso local.** O caminho `timezone.region_load("local")` foi
+  exercitado no boot (sem aviso de fuso indisponível), mas nenhum teste esperou
+  o minuto do dia virar. Sem `TZ` de verdade no sandbox, seria teatro.
+- **Telegram como canal emprestado.** O caminho CLI foi exercitado; com Telegram
+  o `poll` é remoto e a thread é a mesma, mas não há bot configurado aqui.
+- **Concorrência sob carga.** Duas fontes simultâneas (webhook e agenda no mesmo
+  segundo) não foram estressadas; há `Mutex` nas duas filas, sem teste de
+  corrida.
+
+---
+
+## Como usar
+
+```sh
+# agenda (opcional)
+cat > ~/.agnt/schedule.json <<'EOF'
+{"jobs": [{"id": "resumo", "prompt": "resume o dia", "every_seconds": 86400, "enabled": true}]}
+EOF
+
+# gatilho (opcional; sem token, o servidor não sobe)
+export AGNT_HOOK_TOKEN="$(head -c 24 /dev/urandom | base64)"
+curl -X POST -H "X-Agnt-Token: $AGNT_HOOK_TOKEN" \
+     --data 'o CI do repo X quebrou: investigue' http://127.0.0.1:33419/hook
+```
+
+Se o agente roda como serviço systemd, ponha `AGNT_HOOK_TOKEN` em
+`~/.agnt/config/.env` (`EnvironmentFile` já está no unit).

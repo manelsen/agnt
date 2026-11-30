@@ -4,6 +4,38 @@ import "core:os"
 import "core:fmt"
 import "core:path/filepath"
 
+// Conteúdo da unidade systemd, como função pura para poder ser testada sem
+// instalar nada.
+//
+// KillSignal/TimeoutStopSec casam com o shutdown da RFC 002: o SIGTERM pede
+// parada, o agente termina o turno corrente e sai. 90 s cobre o pior caso
+// documentado (prazo de turno + fechamento do banco); passou disso, o systemd
+// mata — e aí voltamos ao estado sujo.
+service_unit_content :: proc(exe_path: string, home: string) -> string {
+    return fmt.aprintf(`[Unit]
+Description=Agnt AI Agent Service
+After=network.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+ExecStart=%s
+Restart=always
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=90
+StandardOutput=journal
+StandardError=journal
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=1000
+Environment=PATH=/usr/bin:/usr/local/bin
+WorkingDirectory=%s
+
+[Install]
+WantedBy=default.target
+`, exe_path, home)
+}
+
 handle_service_command :: proc(args: []string) {
     if len(args) < 2 {
         fmt.println("Uso: agnt service [install|uninstall|start|stop|restart|status]")
@@ -26,20 +58,7 @@ handle_service_command :: proc(args: []string) {
         // Pega o caminho absoluto do executável atual
         exe_path, _ := filepath.abs(os.args[0], context.allocator)
         
-        service_content := fmt.tprintf(`[Unit]
-Description=Agnt AI Agent Service
-After=network.target
-
-[Service]
-ExecStart=%s
-Restart=always
-RestartSec=5
-Environment=PATH=/usr/bin:/usr/local/bin
-WorkingDirectory=%s
-
-[Install]
-WantedBy=default.target
-`, exe_path, home)
+        service_content := service_unit_content(exe_path, home)
 
         if dir_err := os.make_directory_all(service_dir); dir_err != nil && dir_err != .Exist {
             fmt.printf("❌ Falha ao criar %s: %v\n", service_dir, dir_err)

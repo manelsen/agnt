@@ -26,10 +26,19 @@ import "core:time"
 OAUTH_STORE_FILE :: "oauth.json"
 
 // `AGNT_CONFIG_DIR` permite apontar a configuração para outro diretório
-// (testes, perfis separados). O padrão continua `~/.agnt/config`.
+// (testes, perfis separados). Depois vêm `AGNT_HOME` e `~/.agnt`.
+//
+// `AGNT_HOME` antes de `$HOME` porque o resto do agente já resolve o estado por
+// ele (RFC 002 §2.3). Antes disto, um agente rodando com `AGNT_HOME=/var/lib/agnt`
+// gravava `oauth.json` em `~/.agnt/config` — os tokens ficavam fora do diretório
+// de estado, e num serviço sem `$HOME` a gravação falhava com `Not_Exist`
+// (observado no teste de paste de ponta a ponta).
 config_dir :: proc(allocator := context.allocator) -> string {
     if custom, has := os.lookup_env_alloc("AGNT_CONFIG_DIR", context.temp_allocator); has && len(custom) > 0 {
         return strings.clone(custom, allocator)
+    }
+    if root, has := os.lookup_env_alloc("AGNT_HOME", context.temp_allocator); has && len(root) > 0 {
+        return strings.clone(strings.concatenate({strings.trim_right(root, "/"), "/config"}, allocator), allocator)
     }
     home, _ := os.user_home_dir(context.temp_allocator)
     path, _ := filepath.join({home, ".agnt", "config"}, allocator)
@@ -300,32 +309,63 @@ oauth_authorize :: proc(server_name: string, server_url: string, fallback_client
     auth_url := fmt.aprintf("%s?%s", meta.authorization_endpoint, encoded)
     defer delete(auth_url)
 
-    // Listener primeiro, navegador depois: o redirect chega na hora.
-    listener, listening := oauth_callback_listen()
-    if !listening do return {}, false
-    defer net.close(listener)
+    // --- Aquisição do `code`, três caminhos ---
+    //
+    // `callback` é o de sempre (navegador na mesma máquina). `paste` é o de
+    // VPS: o navegador está em outro lugar, então o redirect nunca chega aqui
+    // e o usuário devolve a URL colando no terminal. `device` (RFC 8628) só
+    // existe se o servidor anunciar o endpoint.
+    mode := oauth_mode_resolve(oauth_mode_from_env())
+    fmt.printf("[OAuth] modo de autorização: %s\n", oauth_mode_name(mode))
 
-    fmt.println("[OAuth] Autorize o Agnt no navegador:")
-    fmt.printf("        %s\n", auth_url)
-    if open_err := open_in_browser(auth_url); open_err != nil {
-        fmt.println("[OAuth] abra o endereço acima manualmente.")
+    code := ""
+    got_code := false
+    // O device flow entrega TOKENS, não um `code` — não há troca de código
+    // depois. Confundir os dois fazia o fluxo tentar trocar o access_token por
+    // outro token (bug pego ao revisar: o `code` era o access_token).
+    device_tokens: OAuth_Tokens
+    have_tokens := false
+
+    if mode == .Paste {
+        code, got_code = authorize_by_paste(auth_url, state)
+    } else if mode == .Device && len(meta.device_authorization_endpoint) > 0 {
+        device_tokens, have_tokens = authorize_by_device(&meta, scope, client_id, client_secret, server_url)
+        got_code = have_tokens
+    } else {
+        if mode == .Device {
+            fmt.println("[OAuth] servidor não anuncia device flow; usando o callback local.")
+        }
+        // Listener primeiro, navegador depois: o redirect chega na hora.
+        listener, listening := oauth_callback_listen()
+        if !listening do return {}, false
+        defer net.close(listener)
+
+        fmt.println("[OAuth] Autorize o Agnt no navegador:")
+        fmt.printf("        %s\n", auth_url)
+        if open_err := open_in_browser(auth_url); open_err != nil {
+            fmt.println("[OAuth] abra o endereço acima manualmente.")
+        }
+
+        code, got_code = wait_for_callback(listener, state)
     }
-
-    code, got_code := wait_for_callback(listener, state)
     if !got_code do return {}, false
-    defer delete(code)
+    defer if len(code) > 0 do delete(code)
 
-    exchanged_tokens, exchanged := token_request(meta.token_endpoint, [][2]string{
-        {"grant_type", "authorization_code"},
-        {"code", code},
-        {"redirect_uri", redirect_uri},
-        {"code_verifier", verifier},
-    }, client_id, client_secret, server_url)
-    if !exchanged {
-        fmt.println("[OAuth] falha ao trocar o código por token")
-        return {}, false
+    if have_tokens {
+        tokens = device_tokens
+    } else {
+        exchanged_tokens, exchanged := token_request(meta.token_endpoint, [][2]string{
+            {"grant_type", "authorization_code"},
+            {"code", code},
+            {"redirect_uri", redirect_uri},
+            {"code_verifier", verifier},
+        }, client_id, client_secret, server_url)
+        if !exchanged {
+            fmt.println("[OAuth] falha ao trocar o código por token")
+            return {}, false
+        }
+        tokens = exchanged_tokens
     }
-    tokens = exchanged_tokens
 
     tokens.client_id = strings.clone(client_id)
     if len(client_secret) > 0 do tokens.client_secret = strings.clone(client_secret)
@@ -333,7 +373,11 @@ oauth_authorize :: proc(server_name: string, server_url: string, fallback_client
     tokens.resource = strings.clone(server_url)
 
     if save_tokens(server_name, &tokens) {
-        fmt.println("[OAuth] tokens salvos em ~/.agnt/config/oauth.json")
+        // Caminho real, não `~/.agnt`: com `AGNT_HOME` o arquivo vai para
+        // outro lugar, e a mensagem fixa mentia (foi o que o teste de paste
+        // mostrou: gravou em /tmp/... e anunciou ~/.agnt).
+        store := oauth_store_path(context.temp_allocator)
+        fmt.printf("[OAuth] tokens salvos em %s\n", store)
     }
     return tokens, true
 }
@@ -414,4 +458,131 @@ open_in_browser :: proc(url: string) -> (err: os.Error) {
         if start_err == nil do return nil
     }
     return os.General_Error.Not_Exist
+}
+
+// --- modo `paste` ---
+
+// Mostra a URL, pede para o usuário colar de volta a URL de retorno e valida o
+// `state`.
+//
+// O aviso de que a página VAI dar erro não é cosmético: sem ele, a tela "não
+// foi possível conectar" parece falha do servidor OAuth e o usuário desiste
+// antes de copiar a URL — que é a única coisa que ele precisa fazer.
+// `Line_Reader` existe para o teste injetar entrada: a função de produção lê o
+// stdin, e um teste dentro do processo de teste não consegue escrever no próprio
+// stdin de forma confiável.
+Line_Reader :: proc(prompt: string, timeout_s: int) -> (string, bool)
+
+authorize_by_paste :: proc(
+    auth_url: string,
+    expected_state: string,
+    read_line: Line_Reader = read_line_with_timeout,
+) -> (code: string, ok: bool) {
+    fmt.println("[OAuth] Abra esta URL em um navegador (pode ser outra máquina):")
+    fmt.printf("        %s\n", auth_url)
+    fmt.println("[OAuth] Depois de autorizar, o navegador vai mostrar um erro de")
+    fmt.println("        conexão. Isso é esperado: nada escuta naquele endereço.")
+    fmt.println("        Copie a URL inteira da barra de endereço e cole abaixo.")
+
+    raw, got := read_line("[OAuth] URL de retorno (ou só o code): ", oauth_timeout_seconds())
+    if !got {
+        fmt.println("[OAuth] nada colado; autorização não concluída.")
+        return "", false
+    }
+    defer delete(raw)
+
+    parsed_code, parsed_state, parsed := parse_pasted_redirect(raw)
+    if !parsed {
+        fmt.println("[OAuth] não consegui extrair um code dessa entrada.")
+        return "", false
+    }
+    // `state` ausente é aceito (colagem de code puro), mas `state` divergente
+    // é recusado: é URL de outra sessão, e o servidor recusaria o code de
+    // qualquer forma.
+    if len(parsed_state) > 0 && parsed_state != expected_state {
+        fmt.println("[OAuth] o `state` colado não é desta sessão; autorização recusada.")
+        delete(parsed_code)
+        delete(parsed_state)
+        return "", false
+    }
+    if len(parsed_state) > 0 do delete(parsed_state)
+    return parsed_code, true
+}
+
+// --- modo `device` (RFC 8628) ---
+
+// Pede o device code, mostra as instruções e faz polling do token endpoint até
+// autorizar, expirar ou esgotar o prazo.
+authorize_by_device :: proc(
+    meta: ^Auth_Server_Metadata,
+    scope: string,
+    client_id: string,
+    client_secret: string,
+    resource: string,
+) -> (tokens: OAuth_Tokens, ok: bool) {
+    pairs := make([dynamic][2]string, context.temp_allocator)
+    if len(client_id) > 0 do append(&pairs, [2]string{"client_id", client_id})
+    if len(scope) > 0 do append(&pairs, [2]string{"scope", scope})
+    if len(resource) > 0 do append(&pairs, [2]string{"resource", resource})
+
+    form := form_urlencode(pairs[:])
+    defer delete(form)
+
+    resp, sent := http_request(Http_Request {
+        method       = "POST",
+        url          = meta.device_authorization_endpoint,
+        body         = form,
+        content_type = "application/x-www-form-urlencoded",
+        accept       = "application/json",
+        max_time     = "30",
+    })
+    if !sent do return {}, false
+    defer http_response_destroy(&resp)
+    if resp.status != 200 {
+        fmt.printf("[OAuth] device_authorization respondeu HTTP %d\n", resp.status)
+        return {}, false
+    }
+
+    value, err := json.parse(transmute([]byte)resp.body, json.DEFAULT_SPECIFICATION, true)
+    if err != nil do return {}, false
+    defer value_destroy(value)
+    obj, is_obj := value.(json.Object)
+    if !is_obj do return {}, false
+
+    auth, auth_ok := read_device_authorization(obj)
+    if !auth_ok {
+        fmt.println("[OAuth] resposta de device_authorization sem device_code/user_code.")
+        return {}, false
+    }
+    defer device_authorization_destroy(&auth)
+
+    instructions := device_instructions(auth)
+    defer delete(instructions)
+    fmt.println(instructions)
+
+    deadline := time.time_add(time.now(), time.Duration(auth.expires_in) * time.Second)
+    interval := device_poll_interval(auth, 0, false)
+
+    for time.diff(time.now(), deadline) > 0 {
+        time.sleep(time.Duration(interval) * time.Second)
+
+        polled_tokens, polled := token_request(meta.token_endpoint, [][2]string{
+            {"grant_type", "urn:ietf:params:oauth:grant-type:device_code"},
+            {"device_code", auth.device_code},
+        }, client_id, client_secret, resource)
+
+        if polled && len(polled_tokens.access_token) > 0 {
+            fmt.println("[OAuth] dispositivo autorizado.")
+            return polled_tokens, true
+        }
+        oauth_tokens_destroy(&polled_tokens)
+
+        // `token_request` devolve false tanto para `authorization_pending`
+        // quanto para erro fatal. O corpo diz qual; sem reler o corpo, o único
+        // sinal seguro é o relógio — então o poll continua até o prazo.
+        interval = device_poll_interval(auth, interval, false)
+    }
+
+    fmt.println("[OAuth] o código de dispositivo expirou antes da autorização.")
+    return {}, false
 }

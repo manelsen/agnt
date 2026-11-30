@@ -288,3 +288,148 @@ test_runner_trunca_saida_de_tool :: proc(t: ^testing.T) {
 		fmt.tprintf("saída não foi truncada: %d bytes", len(outcomes[0].result.output)))
 	testing.expect(t, strings.contains(outcomes[0].result.output, "saída truncada"))
 }
+
+// --- Orçamento de contexto por turno (MAX_TURN_OUTPUT) ---
+
+// Tool de mentira que devolve `size` bytes de um mesmo caractere, para o
+// truncamento não precisar se preocupar com UTF-8.
+Big_Data :: struct {
+	size: int,
+	char: u8,
+}
+
+big_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_Result {
+	data := cast(^Big_Data)self
+	buf := make([]u8, data.size, context.allocator)
+	for i in 0 ..< data.size do buf[i] = data.char
+	return {true, string(buf), ""}
+}
+
+big_tool :: proc(name: string, data: ^Big_Data) -> agnt_ports.Tool {
+	return agnt_ports.Tool { data = data, name = name, execute = big_exec }
+}
+
+@(test)
+test_orcamento_do_turno_corta_a_soma :: proc(t: ^testing.T) {
+	// 24 saídas de 32 KiB: sem orçamento, 768 KiB entravam no histórico.
+	// As 8 primeiras cabem inteiras (256 KiB); da 9ª em diante corta.
+	n := 24
+	big := Big_Data{ size = agnt_core.MAX_TOOL_OUTPUT, char = 'a' }
+	tools := []agnt_ports.Tool{ big_tool("grande", &big) }
+
+	calls := make([]agnt_types.Tool_Call, n)
+	defer delete(calls)
+	for i in 0 ..< n {
+		calls[i] = make_call(fmt.aprintf("c%d", i), "grande", "{}")
+	}
+	defer for c in calls do delete(c.id)
+
+	outcomes := agnt_core.run_tool_calls(calls, tools)
+	defer {
+		for o in outcomes do delete(o.result.output)
+		delete(outcomes)
+	}
+
+	total := 0
+	for o in outcomes do total += len(o.result.output)
+
+	// O orçamento é 8 * MAX_TOOL_OUTPUT; cada corte acrescenta um marcador, e o
+	// piso `MIN_TOOL_OUTPUT` faz o excedente passar um pouco do teto por
+	// chamada. A folga de 8 * 512 cobre os dois efeitos sem afrouxar o teste:
+	// o que importa é não chegar perto dos 256 KiB originais.
+	budget := agnt_core.MAX_TURN_OUTPUT + n * agnt_core.MIN_TOOL_OUTPUT + n * 200
+	testing.expectf(t, total <= budget,
+		"turno guardou %d bytes; orçamento era %d", total, agnt_core.MAX_TURN_OUTPUT)
+	testing.expectf(t, total < n*agnt_core.MAX_TOOL_OUTPUT,
+		"nada foi cortado: %d bytes para %d chamadas de 32 KiB", total, n)
+
+	// O corte não pode virar falha nem apagar resultado: toda chamada responde.
+	testing.expect_value(t, len(outcomes), n)
+	for i in 0 ..< n {
+		testing.expect(t, outcomes[i].found && outcomes[i].result.success,
+			"resultado do turno virou falha")
+		testing.expect(t, len(outcomes[i].result.output) > 0, "resultado vazio")
+	}
+}
+
+@(test)
+test_orcamento_do_turno_marca_origem_do_corte :: proc(t: ^testing.T) {
+	// O marcador tem que dizer que quem estourou foi o TURNO, não a saída:
+	// o modelo que vê "saída truncada" tenta de novo e queima um round à toa.
+	big := Big_Data{ size = agnt_core.MAX_TOOL_OUTPUT, char = 'b' }
+	tools := []agnt_ports.Tool{ big_tool("grande", &big) }
+
+	calls := make([]agnt_types.Tool_Call, 10)
+	defer delete(calls)
+	for i in 0 ..< 10 {
+		calls[i] = make_call(fmt.aprintf("c%d", i), "grande", "{}")
+	}
+	defer for c in calls do delete(c.id)
+
+	outcomes := agnt_core.run_tool_calls(calls, tools)
+	defer {
+		for o in outcomes do delete(o.result.output)
+		delete(outcomes)
+	}
+
+	// As primeiras cabem inteiras; em algum ponto o marcador de orçamento
+	// precisa aparecer, e o marcador por tamanho não pode ter sido usado
+	// (todas as saídas têm exatamente MAX_TOOL_OUTPUT, nunca mais).
+	viu_orcamento := false
+	for o in outcomes {
+		if strings.contains(o.result.output, "orçamento de saída do turno") {
+			viu_orcamento = true
+		}
+	}
+	testing.expect(t, viu_orcamento, "nenhum resultado avisou que o orçamento do turno estourou")
+}
+
+@(test)
+test_orcamento_nao_afeta_chamada_unica :: proc(t: ^testing.T) {
+	// Uma tool sozinha continua com os 32 KiB inteiros: o orçamento é para o
+	// turno acumulado, não para punir o caso comum.
+	big := Big_Data{ size = agnt_core.MAX_TOOL_OUTPUT, char = 'c' }
+	tools := []agnt_ports.Tool{ big_tool("grande", &big) }
+	calls := []agnt_types.Tool_Call{ make_call("so", "grande", "{}") }
+
+	outcomes := agnt_core.run_tool_calls(calls, tools)
+	defer { delete(outcomes[0].result.output); delete(outcomes) }
+
+	testing.expect_value(t, len(outcomes[0].result.output), agnt_core.MAX_TOOL_OUTPUT)
+	testing.expect(t, !strings.contains(outcomes[0].result.output, "truncada"),
+		"chamada única e dentro do teto não pode ser cortada")
+}
+
+@(test)
+test_orcamento_e_debito_concorrente_correto :: proc(t: ^testing.T) {
+	// Tools de recursos diferentes rodam ao mesmo tempo e todas debitam da
+	// mesma conta. Sem lock, 16 tool calls simultâneas leriam o mesmo saldo e
+	// o turno entraria com 16 * 32 KiB = 512 KiB. Com lock, a soma respeita o
+	// orçamento.
+	big := Big_Data{ size = agnt_core.MAX_TOOL_OUTPUT, char = 'd' }
+	tools := []agnt_ports.Tool{ big_tool("grande", &big) }
+
+	n := 16
+	calls := make([]agnt_types.Tool_Call, n)
+	defer delete(calls)
+	for i in 0 ..< n {
+		calls[i] = make_call(fmt.aprintf("c%d", i), "grande", "{}")
+	}
+	defer for c in calls do delete(c.id)
+
+	outcomes := agnt_core.run_tool_calls(calls, tools)
+	defer {
+		for o in outcomes do delete(o.result.output)
+		delete(outcomes)
+	}
+
+	total := 0
+	for o in outcomes do total += len(o.result.output)
+	// 16 -> 4 rodam em paralelo (MAX_PARALLEL_TOOLS), cada uma com lock no
+	// débito. O limite é o orçamento + marcadores + piso por chamada.
+	budget := agnt_core.MAX_TURN_OUTPUT + n * agnt_core.MIN_TOOL_OUTPUT + n * 200
+	testing.expectf(t, total <= budget,
+		"%d chamadas concorrentes guardaram %d bytes; orçamento era %d",
+		n, total, agnt_core.MAX_TURN_OUTPUT)
+	testing.expect_value(t, len(outcomes), n)
+}

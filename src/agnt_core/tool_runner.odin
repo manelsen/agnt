@@ -1,6 +1,7 @@
 package agnt_core
 
 import "core:fmt"
+import "core:mem"
 import "core:strings"
 import "core:sync"
 import "core:thread"
@@ -31,9 +32,29 @@ MAX_PARALLEL_TOOLS :: 4
 // cortado e o modelo recebe um marcador dizendo que faltou conteúdo.
 MAX_TOOL_OUTPUT :: 32 * 1024
 
+// Teto de saída de um TURNO inteiro. Um turno pode ter até
+// MAX_TOOL_ITERATIONS rounds de MAX_PARALLEL_TOOLS tools cada; sem teto
+// agregado, o histórico chegaria a 12 * 4 * 32 KiB = 1,5 MiB (~384k tokens)
+// ANTES de qualquer poda — `trim_history` só roda uma vez por mensagem do
+// usuário, não durante o turno. Medido: 8 shells de 32 KiB num round somavam
+// 256 KiB; 12 rounds, 3,0 MiB.
+//
+// 256 KiB = 8 * MAX_TOOL_OUTPUT: uma tool sozinha continua com seus 32 KiB
+// inteiros; o orçamento só aperta quando o turno acumula.
+MAX_TURN_OUTPUT :: 8 * MAX_TOOL_OUTPUT
+
+// Marcador quando o corte foi por orçamento do turno, e não por tamanho da
+// própria saída. Distinto de propósito: o modelo precisa saber que a chamada
+// não foi a culpada e que pedir de novo não vai trazer o resto.
+TURN_BUDGET_MARKER :: "\n\n[orçamento de saída do turno esgotado: %d bytes restantes de %d]"
+
 // Corta `text` em `limit` bytes, sem partir um code point UTF-8, e acrescenta um
 // marcador. Devolve uma alocação nova (quem chama libera) e se truncou.
-truncate_tool_output :: proc(text: string, limit := MAX_TOOL_OUTPUT) -> (out: string, truncated: bool) {
+truncate_tool_output :: proc(
+    text: string,
+    limit := MAX_TOOL_OUTPUT,
+    marker_format := "\n\n[saída truncada: %d bytes no total, exibidos os primeiros %d]",
+) -> (out: string, truncated: bool) {
     if len(text) <= limit do return strings.clone(text), false
 
     cut := limit
@@ -42,7 +63,7 @@ truncate_tool_output :: proc(text: string, limit := MAX_TOOL_OUTPUT) -> (out: st
         cut -= 1
     }
 
-    marker := fmt.aprintf("\n\n[saída truncada: %d bytes no total, exibidos os primeiros %d]", len(text), cut)
+    marker := fmt.aprintf(marker_format, len(text), cut)
     defer delete(marker)
 
     head := strings.concatenate({text[:cut], marker})
@@ -68,6 +89,45 @@ Runner_State :: struct {
     resource_count: int,
     resource_locks: [8]sync.Mutex,
     resource_lock:  sync.Mutex, // protege o cadastro acima
+
+    // Orçamento de contexto do turno: bytes que ainda podem entrar no
+    // histórico. Cada resultado consome o que usa; quando acaba, o resto é
+    // cortado. Protegido por `budget_lock` — tools de recursos diferentes
+    // rodam em paralelo e todas debitam da mesma conta.
+    budget_left:  int,
+    budget_lock:  sync.Mutex,
+
+    // Alocador do fio que chamou `run_tool_calls`. As threads de trabalho NÃO
+    // herdam o contexto do pai: sem repassar isto, a saída de uma tool era
+    // alocada no heap do fio e liberada pelo alocador do pai (com o tracking
+    // allocator dos testes isso aparece como `bad free`; em produção é o mesmo
+    // heap e o erro fica silencioso, que é pior).
+    allocator: mem.Allocator,
+}
+
+// Quanto do orçamento `text` pode ocupar. Chamado com `budget_lock` preso.
+// Devolve o limite efetivo para esta saída: o menor entre o teto por tool e o
+// que resta do turno. Nunca devolve 0: uma tool sem nenhum byte de saída deixa
+// o modelo sem saber o que aconteceu, e o mínimo `MIN_TOOL_OUTPUT` mantém algo
+// legível com o marcador.
+MIN_TOOL_OUTPUT :: 512
+
+budget_claim :: proc(state: ^Runner_State, size: int) -> (limit: int, from_turn: bool) {
+    // Primeiro o teto da própria saída. Uma tool que devolve 1 MiB é grande por
+    // conta própria: o aviso tem que ser "saída truncada", não "orçamento do
+    // turno", senão o modelo culpa o turno e tenta de novo à toa.
+    per_tool := min(size, MAX_TOOL_OUTPUT)
+    if per_tool <= state.budget_left {
+        state.budget_left -= per_tool
+        return per_tool, false
+    }
+
+    // Só aqui o turno é o gargalo.
+    limit = state.budget_left
+    if limit < MIN_TOOL_OUTPUT do limit = MIN_TOOL_OUTPUT
+    state.budget_left -= min(per_tool, limit)
+    if state.budget_left < 0 do state.budget_left = 0
+    return limit, true
 }
 
 // Índice (estável) do recurso, cadastrando-o na primeira vez.
@@ -120,11 +180,22 @@ run_one :: proc(state: ^Runner_State, idx: int) {
 
     // Política de contexto: vale para toda tool, inclusive MCP de terceiro.
     // Truncar não é falhar — o modelo recebe o começo e sabe que foi cortado.
+    //
+    // Duas barreiras, nesta ordem: o teto da própria saída (32 KiB) e o
+    // orçamento do turno (256 KiB no total). O débito acontece aqui, com o
+    // lock, porque tools de recursos diferentes rodam ao mesmo tempo.
     field := &result.output if result.success else &result.error
-    if len(field^) > MAX_TOOL_OUTPUT {
-        truncated, _ := truncate_tool_output(field^)
-        delete(field^)
-        field^ = truncated
+    if len(field^) > 0 {
+        sync.mutex_lock(&state.budget_lock)
+        limit, from_turn := budget_claim(state, len(field^))
+        sync.mutex_unlock(&state.budget_lock)
+
+        if len(field^) > limit {
+            format := TURN_BUDGET_MARKER if from_turn else "\n\n[saída truncada: %d bytes no total, exibidos os primeiros %d]"
+            truncated, _ := truncate_tool_output(field^, limit, format)
+            delete(field^)
+            field^ = truncated
+        }
     }
 
     state.outcomes[idx] = Tool_Outcome{call = call, result = result, found = true}
@@ -132,6 +203,7 @@ run_one :: proc(state: ^Runner_State, idx: int) {
 
 worker :: proc(t: ^thread.Thread) {
     state := cast(^Runner_State)t.data
+    context.allocator = state.allocator
     for {
         idx := take_index(state)
         if idx < 0 do return
@@ -146,9 +218,11 @@ run_tool_calls :: proc(calls: []agnt_types.Tool_Call, tools: []agnt_ports.Tool) 
     if len(calls) == 0 do return outcomes
 
     state := Runner_State {
-        calls    = calls,
-        tools    = tools,
-        outcomes = outcomes,
+        calls       = calls,
+        tools       = tools,
+        outcomes    = outcomes,
+        budget_left = MAX_TURN_OUTPUT,
+        allocator   = context.allocator,
     }
 
     // Uma chamada só (ou nenhuma) não ganha nada com thread.

@@ -199,13 +199,40 @@ Para revogar o acesso, apague a entrada do servidor em
 odin test tests
 ```
 
-The suite covers HTML extraction, DuckDuckGo result parsing, the SSE streaming
+The suite covers session persistence and the scheduler (see "Agente como
+processo" below), HTML extraction, DuckDuckGo result parsing, the SSE streaming
 parser, the SQLite memory layer, Web search URL handling and the MCP client
 (JSON-RPC, config, prefixing, stdio and Streamable HTTP transports, plus the
 full OAuth 2.1 flow) — no network needed: the MCP tests spawn local fake
 servers (`tests/fake_stdio_mcp.py`, `tests/fake_http_mcp.py`,
 `tests/fake_oauth_mcp.py`).
 The Odin test runner also reports memory leaks per test (see `tests/README.md`).
+
+## ⏰ Agente como processo (sessão, agenda, gatilho)
+
+O agente não precisa mais de alguém digitando para existir.
+
+- **Sessão persistida** — `~/.agnt/session.json` (modo `600`), gravado no fim de
+  cada turno e retomado na partida. Turno interrompido no meio das tools tem o
+  rabo inválido descartado, porque é ele que a API recusa.
+- **Agenda** — `~/.agnt/schedule.json`, recarregado sem reiniciar:
+
+  ```json
+  {"jobs": [
+    {"id": "resumo", "prompt": "resume o dia", "every_seconds": 86400, "enabled": true},
+    {"id": "manha",  "prompt": "bom dia",      "at_hhmm": "09:00",     "enabled": true}
+  ]}
+  ```
+
+  Atraso grande não vira rajada: há uma janela de recuperação
+  (`AGNT_SCHEDULE_GRACE`, padrão 3600 s) e o pulo aparece no log com o motivo.
+- **Gatilho HTTP** — `POST http://127.0.0.1:33419/hook` acorda o agente com o
+  texto do corpo (responde `202` e enfileira). `AGNT_HOOK_TOKEN` é
+  **obrigatório**: sem ele o servidor não sobe, porque um endpoint local aberto
+  é um shell remoto disfarçado. `AGNT_HOOK_PORT` muda a porta.
+
+As três fontes entram no **mesmo** laço (`agent_loop`), então não há dois turnos
+escrevendo na mesma conversa. Detalhes e provas: `docs/agente-como-processo.md`.
 
 ## 🖥️ Service Management
 Agnt can run as a background service on Linux:
@@ -218,6 +245,7 @@ Agnt can run as a background service on Linux:
 Agnt keeps your system clean by isolating its brain in:
 - **Config**: `~/.agnt/config/.env`
 - **Memory**: `~/.agnt/workspace/` (`memory.db`, downloads, offset do Telegram)
+- **Estado**: `~/.agnt/session.json` (conversa) e `~/.agnt/schedule.json` (agenda)
 
 ### Configuração (`.env`)
 
@@ -228,6 +256,9 @@ Agnt keeps your system clean by isolating its brain in:
 | `DEFAULT_MODEL` | ID do modelo |
 | `TELEGRAM_TOKEN` | Token do bot (ativa o canal Telegram) |
 | `TELEGRAM_API_BASE` | Opcional: Bot API próprio (padrão `https://api.telegram.org/bot`) |
+| `AGNT_HOOK_TOKEN` | Token do `POST /hook`; sem ele o gatilho HTTP fica desligado |
+| `AGNT_HOOK_PORT` | Opcional: porta do gatilho (padrão `33419`, só `127.0.0.1`) |
+| `AGNT_SCHEDULE_GRACE` | Opcional: janela de recuperação da agenda em segundos (padrão `3600`) |
 
 ## 🗺 Roadmap
 

@@ -4,6 +4,7 @@ import "core:testing"
 import "core:strings"
 import "core:fmt"
 import "core:encoding/json"
+import "core:sync"
 
 import "core:os"
 import mcp "../src/adapters/mcp"
@@ -354,4 +355,298 @@ test_oauth_montagem_urls :: proc(t: ^testing.T) {
 
     host2 := mcp.url_host("http://127.0.0.1:3845/mcp")
     testing.expect_value(t, host2, "127.0.0.1:3845")
+}
+
+// --- OAuth headless (RFC 004) ---
+
+@(test)
+test_oauth_mode_padrao_e_auto :: proc(t: ^testing.T) {
+    _ = os.unset_env("AGNT_OAUTH_MODE")
+    testing.expect_value(t, mcp.oauth_mode_from_env(), mcp.OAuth_Mode.Auto)
+}
+
+@(test)
+test_oauth_mode_le_valores :: proc(t: ^testing.T) {
+    sync.mutex_lock(&OAUTH_ENV_LOCK)
+    defer sync.mutex_unlock(&OAUTH_ENV_LOCK)
+    os.set_env("AGNT_OAUTH_MODE", "paste")
+    testing.expect_value(t, mcp.oauth_mode_from_env(), mcp.OAuth_Mode.Paste)
+
+    os.set_env("AGNT_OAUTH_MODE", "device")
+    testing.expect_value(t, mcp.oauth_mode_from_env(), mcp.OAuth_Mode.Device)
+
+    os.set_env("AGNT_OAUTH_MODE", "callback")
+    testing.expect_value(t, mcp.oauth_mode_from_env(), mcp.OAuth_Mode.Callback)
+
+    os.set_env("AGNT_OAUTH_MODE", "coisa-estranha")
+    testing.expect_value(t, mcp.oauth_mode_from_env(), mcp.OAuth_Mode.Auto)
+
+    _ = os.unset_env("AGNT_OAUTH_MODE")
+}
+
+@(test)
+test_oauth_mode_auto_vira_paste_sem_display :: proc(t: ^testing.T) {
+    sync.mutex_lock(&OAUTH_ENV_LOCK)
+    defer sync.mutex_unlock(&OAUTH_ENV_LOCK)
+    // Sem DISPLAY e sem WAYLAND_DISPLAY não há navegador nesta máquina: é o
+    // caso da VPS, e o motivo do item 8 do DEPLOY.md.
+    _ = os.unset_env("DISPLAY")
+    _ = os.unset_env("WAYLAND_DISPLAY")
+    testing.expect_value(t, mcp.oauth_mode_resolve(.Auto), mcp.OAuth_Mode.Paste)
+}
+
+@(test)
+test_oauth_mode_explicito_nao_e_sobrescrito :: proc(t: ^testing.T) {
+    sync.mutex_lock(&OAUTH_ENV_LOCK)
+    defer sync.mutex_unlock(&OAUTH_ENV_LOCK)
+    _ = os.unset_env("DISPLAY")
+    // Quem configurou `callback` sabe o que está fazendo (ex.: túnel SSH).
+    testing.expect_value(t, mcp.oauth_mode_resolve(.Callback), mcp.OAuth_Mode.Callback)
+    testing.expect_value(t, mcp.oauth_mode_resolve(.Device), mcp.OAuth_Mode.Device)
+}
+
+@(test)
+test_oauth_timeout_aceita_sufixo :: proc(t: ^testing.T) {
+    // Antes: `strconv_port` ("parser de porta") lia "10m" como 10 SEGUNDOS.
+    testing.expect_value(t, mcp.parse_seconds("300", 60), 300)
+    testing.expect_value(t, mcp.parse_seconds("300s", 60), 300)
+    testing.expect_value(t, mcp.parse_seconds("10m", 60), 600)
+    testing.expect_value(t, mcp.parse_seconds("1h", 60), 3600)
+    testing.expect_value(t, mcp.parse_seconds(" 45 ", 60), 45)
+}
+
+@(test)
+test_oauth_timeout_invalido_cai_no_padrao :: proc(t: ^testing.T) {
+    // Errar para o lado do padrão é melhor que virar zero (espera nenhuma).
+    testing.expect_value(t, mcp.parse_seconds("abc", 60), 60)
+    testing.expect_value(t, mcp.parse_seconds("10x", 60), 60)
+    testing.expect_value(t, mcp.parse_seconds("m", 60), 60)
+    testing.expect_value(t, mcp.parse_seconds("0", 60), 60)
+    testing.expect_value(t, mcp.parse_seconds("", 60), 60)
+}
+
+// --- paste-URL ---
+
+@(test)
+test_paste_url_completa :: proc(t: ^testing.T) {
+    code, state, ok := mcp.parse_pasted_redirect("http://127.0.0.1:33418/callback?code=abc123&state=xyz")
+    defer { delete(code); delete(state) }
+    testing.expect(t, ok)
+    testing.expect_value(t, code, "abc123")
+    testing.expect_value(t, state, "xyz")
+}
+
+@(test)
+test_paste_query_isolada :: proc(t: ^testing.T) {
+    // Colagem que perdeu o começo da URL: só a query sobrevive.
+    code, state, ok := mcp.parse_pasted_redirect("code=abc123&state=xyz")
+    defer { delete(code); delete(state) }
+    testing.expect(t, ok)
+    testing.expect_value(t, code, "abc123")
+    testing.expect_value(t, state, "xyz")
+}
+
+@(test)
+test_paste_code_puro :: proc(t: ^testing.T) {
+    // Colagem que perdeu tudo menos o código.
+    code, state, ok := mcp.parse_pasted_redirect("  4/0AX4XfWh-abc_123  ")
+    defer if ok { delete(code); delete(state) }
+    testing.expect(t, ok)
+    testing.expect_value(t, code, "4/0AX4XfWh-abc_123")
+    testing.expect_value(t, state, "")
+}
+
+@(test)
+test_paste_remove_aspas :: proc(t: ^testing.T) {
+    // Terminal cola com aspas quando o usuário copia do navegador.
+    code, state, ok := mcp.parse_pasted_redirect(`"http://127.0.0.1:1/callback?code=abc&state=s1"`)
+    defer if ok { delete(code); delete(state) }
+    testing.expect(t, ok)
+    testing.expect_value(t, code, "abc")
+    testing.expect_value(t, state, "s1")
+}
+
+@(test)
+test_paste_recusa_lixo :: proc(t: ^testing.T) {
+    code, state, ok := mcp.parse_pasted_redirect("isso não é um código!")
+    testing.expect(t, !ok, "texto com espaço/pontuação não pode virar code")
+    _ = code; _ = state
+
+    code2, state2, ok2 := mcp.parse_pasted_redirect("")
+    testing.expect(t, !ok2)
+    _ = code2; _ = state2
+}
+
+@(test)
+test_paste_url_de_erro :: proc(t: ^testing.T) {
+    // `error=access_denied` não tem code: tem que falhar, não devolver "" como
+    // se fosse sucesso.
+    code, state, ok := mcp.parse_pasted_redirect("http://127.0.0.1:1/callback?error=access_denied&state=s")
+    testing.expect(t, !ok)
+    _ = code; _ = state
+}
+
+@(test)
+test_paste_ignora_fragmento :: proc(t: ^testing.T) {
+    code, state, ok := mcp.parse_pasted_redirect("http://127.0.0.1:1/callback?code=abc&state=s#frag")
+    defer if ok { delete(code); delete(state) }
+    testing.expect(t, ok)
+    testing.expect_value(t, code, "abc")
+    testing.expect_value(t, state, "s")
+}
+
+// --- device flow (RFC 8628) ---
+
+// Devolve o objeto E o valor raiz: `value_destroy` precisa da raiz, e liberar
+// só o objeto vaza (ou pior, libera parcial).
+device_json :: proc(text: string) -> (obj: json.Object, root: json.Value, ok: bool) {
+    value, err := json.parse(transmute([]byte)text, json.DEFAULT_SPECIFICATION, true)
+    if err != nil do return nil, nil, false
+    object, is_obj := value.(json.Object)
+    if !is_obj {
+        mcp.value_destroy(value)
+        return nil, nil, false
+    }
+    return object, value, true
+}
+
+@(test)
+test_device_le_resposta :: proc(t: ^testing.T) {
+    obj, root, ok := device_json(`{"device_code":"dev-1","user_code":"ABCD-1234","verification_uri":"https://x/verify","expires_in":600,"interval":7}`)
+    if !ok do testing.fail_now(t, "json inválido")
+    defer mcp.value_destroy(root)
+    auth, auth_ok := mcp.read_device_authorization(obj)
+    defer mcp.device_authorization_destroy(&auth)
+    testing.expect(t, auth_ok)
+    testing.expect_value(t, auth.device_code, "dev-1")
+    testing.expect_value(t, auth.user_code, "ABCD-1234")
+    testing.expect_value(t, auth.verification_uri, "https://x/verify")
+    testing.expect_value(t, auth.interval, 7)
+    testing.expect_value(t, auth.expires_in, 600)
+}
+
+@(test)
+test_device_padroes_quando_campos_faltam :: proc(t: ^testing.T) {
+    // RFC: sem `interval`, 5 s. Sem `expires_in`, um padrão conservador.
+    obj, root, ok := device_json(`{"device_code":"d","user_code":"U","verification_uri":"https://x"}`)
+    if !ok do testing.fail_now(t, "json inválido")
+    defer mcp.value_destroy(root)
+    auth, auth_ok := mcp.read_device_authorization(obj)
+    defer mcp.device_authorization_destroy(&auth)
+    testing.expect(t, auth_ok)
+    testing.expect_value(t, auth.interval, 5)
+    testing.expect(t, auth.expires_in > 0)
+}
+
+@(test)
+test_device_sem_campos_obrigatorios_falha :: proc(t: ^testing.T) {
+    obj, root, ok := device_json(`{"user_code":"U"}`)
+    if !ok do testing.fail_now(t, "json inválido")
+    defer mcp.value_destroy(root)
+    _, auth_ok := mcp.read_device_authorization(obj)
+    testing.expect(t, !auth_ok, "sem device_code não há fluxo")
+}
+
+@(test)
+test_device_slow_down_dobra_o_intervalo :: proc(t: ^testing.T) {
+    // Ignorar `slow_down` faz o servidor responder `access_denied` e o fluxo
+    // morrer — é a pegadinha clássica da RFC 8628.
+    auth := mcp.Device_Authorization{ interval = 5 }
+    first := mcp.device_poll_interval(auth, 0, false)
+    testing.expect_value(t, first, 5)
+    second := mcp.device_poll_interval(auth, first, true)
+    testing.expect_value(t, second, 10)
+    third := mcp.device_poll_interval(auth, second, true)
+    testing.expect_value(t, third, 20)
+    // Sem slow_down, o intervalo fica estável.
+    testing.expect_value(t, mcp.device_poll_interval(auth, third, false), 20)
+}
+
+@(test)
+test_device_instrucoes_mostram_codigo_e_url :: proc(t: ^testing.T) {
+    // É a única coisa que o usuário tem para agir: se o código não aparecer,
+    // o fluxo é inútil.
+    auth := mcp.Device_Authorization {
+        user_code = "ABCD-1234",
+        verification_uri = "https://exemplo.com/device",
+        expires_in = 600,
+    }
+    msg := mcp.device_instructions(auth)
+    defer delete(msg)
+    testing.expect(t, strings.contains(msg, "ABCD-1234"))
+    testing.expect(t, strings.contains(msg, "https://exemplo.com/device"))
+
+    with_complete := mcp.Device_Authorization {
+        user_code = "ABCD-1234",
+        verification_uri = "https://exemplo.com/device",
+        verification_uri_complete = "https://exemplo.com/device?code=ABCD-1234",
+        expires_in = 600,
+    }
+    msg2 := mcp.device_instructions(with_complete)
+    defer delete(msg2)
+    testing.expect(t, strings.contains(msg2, "verification_uri_complete") == false)
+    testing.expect(t, strings.contains(msg2, "code=ABCD-1234"),
+        "com URI completa, o usuário não precisa digitar o código")
+}
+
+// --- paste com leitor injetado (o fluxo real, sem terminal) ---
+
+// Lê de uma string preparada; é o que o usuário digitaria.
+Static_Reader :: struct {
+    text: string,
+}
+
+static_reader :: proc(prompt: string, timeout_s: int) -> (string, bool) {
+    _ = timeout_s
+    _ = prompt
+    return strings.clone(pasted_text), true
+}
+
+pasted_text: string
+
+@(test)
+test_paste_autoriza_com_url_colada :: proc(t: ^testing.T) {
+    // Fluxo real de `authorize_by_paste`, com o leitor injetado: evita abrir
+    // navegador, listener e stdin — e ainda exercita a validação de state.
+    pasted_text = "http://127.0.0.1:33418/callback?code=abc123&state=state-certo"
+    defer pasted_text = ""
+
+    code, ok := mcp.authorize_by_paste("https://exemplo/auth?x=1", "state-certo", static_reader)
+    defer if len(code) > 0 do delete(code)
+    testing.expect(t, ok, "URL colada com state correto tem que autorizar")
+    testing.expect_value(t, code, "abc123")
+}
+
+@(test)
+test_paste_recusa_state_de_outra_sessao :: proc(t: ^testing.T) {
+    // Colar URL de outra sessão (outro usuário, outra execução) tem que falhar
+    // ANTES de gastar o code no servidor.
+    pasted_text = "http://127.0.0.1:33418/callback?code=abc123&state=de-outra-sessao"
+    defer pasted_text = ""
+
+    code, ok := mcp.authorize_by_paste("https://exemplo/auth", "meu-state", static_reader)
+    defer if len(code) > 0 do delete(code)
+    testing.expect(t, !ok, "state divergente não pode autorizar")
+}
+
+@(test)
+test_paste_aceita_code_puro_sem_state :: proc(t: ^testing.T) {
+    // Terminal quebrou a linha e a colagem perdeu a query: aceitar o code puro.
+    pasted_text = "4/0AX4XfWh-abc_123"
+    defer pasted_text = ""
+
+    code, ok := mcp.authorize_by_paste("https://exemplo/auth", "meu-state", static_reader)
+    defer if len(code) > 0 do delete(code)
+    testing.expect(t, ok)
+    testing.expect_value(t, code, "4/0AX4XfWh-abc_123")
+}
+
+@(test)
+test_paste_falha_quando_nada_e_colado :: proc(t: ^testing.T) {
+    // EOF/timeout no terminal: o fluxo tem que terminar, não ficar pendurado.
+    pasted_text = ""
+    defer pasted_text = ""
+    code, ok := mcp.authorize_by_paste("https://exemplo/auth", "s", static_reader)
+    defer if len(code) > 0 do delete(code)
+    testing.expect(t, !ok)
 }

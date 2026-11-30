@@ -34,3 +34,4 @@ downloads/
 agnt_asan
 agnt_tests
 tests.bin
+/src.bin

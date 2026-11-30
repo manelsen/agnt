@@ -10,20 +10,53 @@ import "../agnt_util"
 _env_map: map[string]string
 _workspace_path: string
 _config_path:    string
+_state_root:     string
+
+// Monta o caminho base do estado.
+//
+// Antes: `HOME` ausente virava `"."`, e o caminho relativo `./.agnt` resolvia
+// para o cwd — em container isso dava `/.agnt` quando o cwd era `/`, criando
+// diretório na raiz ou falhando de forma confusa.
+//
+// Regra (RFC 002 §2.3): `AGNT_HOME` manda; senão `$HOME/.agnt`; sem nenhum dos
+// dois, `ok=false` e quem chamou decide morrer com mensagem.
+resolve_state_root :: proc() -> (root: string, ok: bool) {
+    if v, has := os.lookup_env("AGNT_HOME", context.allocator); has && len(strings.trim_space(v)) > 0 {
+        return strings.trim_right(v, "/"), true
+    }
+    home, has_home := os.lookup_env("HOME", context.allocator)
+    if !has_home || len(strings.trim_space(home)) == 0 {
+        return "", false
+    }
+    return strings.clone(strings.concatenate({home, "/.agnt"})), true
+}
+
+get_state_root :: proc() -> string {
+    return _state_root
+}
 
 init :: proc() {
     _env_map = make(map[string]string)
 
-    home, ok := os.lookup_env("HOME", context.allocator)
-    if !ok {
-        home = "."
+    root, root_ok := resolve_state_root()
+    if !root_ok {
+        // Este é o caminho de recusa: `main.odin` chama `config.init()` cedo,
+        // então morrer aqui é a mensagem que o usuário vê.
+        fmt.println("[Erro] Não sei onde guardar o estado: `HOME` não está definido.")
+        fmt.println("       Rode com HOME definido ou aponte AGNT_HOME para um diretório seu:")
+        fmt.println("         AGNT_HOME=/var/lib/agnt ./agnt")
+        os.exit(1)
     }
-    _workspace_path = strings.concatenate({home, "/.agnt/workspace"}, context.allocator)
-    _config_path    = strings.concatenate({home, "/.agnt/config"}, context.allocator)
-    
-    // Garante diretórios
-    parent := strings.concatenate({home, "/.agnt"}, context.allocator)
-    os.make_directory(parent)
+    _state_root = root
+    _workspace_path = strings.concatenate({root, "/workspace"}, context.allocator)
+    _config_path    = strings.concatenate({root, "/config"}, context.allocator)
+
+    // Garante diretórios. Erro explícito, não silencioso: um AGNT_HOME em
+    // caminho inválido tem que doer agora, não no primeiro `remember`.
+    if err := os.make_directory_all(root); err != nil && err != .Exist {
+        fmt.printf("[Erro] Não consegui criar %s: %v\n", root, err)
+        os.exit(1)
+    }
     os.make_directory(_workspace_path)
     os.make_directory(_config_path)
     
@@ -41,7 +74,7 @@ init :: proc() {
         load_env_file(".env")
     }
     
-    fmt.printf("[Config] Config: %s | Workspace: %s\n", _config_path, _workspace_path)
+    fmt.printf("[Config] Estado: %s | Config: %s | Workspace: %s\n", _state_root, _config_path, _workspace_path)
 }
 
 get_workspace_path :: proc() -> string {

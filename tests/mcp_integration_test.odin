@@ -324,6 +324,10 @@ oauth_test_setup :: proc(callback_port: string, config_dir := "") {
         // enquanto o lock estiver tomado.
         _ = os.set_env("AGNT_CONFIG_DIR", config_dir)
     }
+    // O ambiente de teste não tem DISPLAY: `auto` resolveria para `paste`.
+    // Estes testes exercitam o fluxo de CALLBACK, então fixam o modo — que é
+    // justamente o comportamento documentado (modo explícito não é sobrescrito).
+    _ = os.set_env("AGNT_OAUTH_MODE", "callback")
     _ = os.set_env("AGNT_OAUTH_BROWSER", "tests/fake_browser.sh")
     _ = os.set_env("AGNT_OAUTH_CALLBACK_PORT", callback_port)
     _ = os.set_env("AGNT_OAUTH_TIMEOUT", "20")
@@ -331,6 +335,7 @@ oauth_test_setup :: proc(callback_port: string, config_dir := "") {
 
 oauth_test_teardown :: proc() {
     _ = os.unset_env("AGNT_OAUTH_BROWSER")
+    _ = os.unset_env("AGNT_OAUTH_MODE")
     _ = os.unset_env("AGNT_OAUTH_CALLBACK_PORT")
     _ = os.unset_env("AGNT_OAUTH_TIMEOUT")
     _ = os.unset_env("AGNT_CONFIG_DIR")
@@ -629,3 +634,4 @@ test_mcp_servidor_morto_nao_derruba_outras_tools :: proc(t: ^testing.T) {
     testing.expect(t, !is_err)
     testing.expect_value(t, text, "echo: vivo")
 }
+
