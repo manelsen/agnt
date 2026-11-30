@@ -24,6 +24,9 @@ PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 3849
 # `--no-dcr`: como o Figma remoto — nada de registro dinâmico, só o client
 # pré-registrado "figma-client" (o mesmo que mcp.json declara).
 NO_DCR = "--no-dcr" in sys.argv
+# `--device`: anuncia e implementa o device flow (RFC 8628), como fazem os
+# authorization servers que suportam login em outro dispositivo.
+DEVICE = "--device" in sys.argv
 PREREGISTERED = "figma-client"
 BASE = "http://127.0.0.1:%d" % PORT
 ISSUER = BASE + "/oauth"
@@ -35,6 +38,7 @@ STATE = {
     "tokens": {},        # access_token -> {"client_id":..., "expires": bool}
     "refresh": {},       # refresh_token -> client_id
     "expired": set(),    # access tokens marcados como expirados
+    "device_codes": {},  # device_code -> {"approved": bool} (device flow)
     "log": [],
 }
 if NO_DCR:
@@ -87,6 +91,21 @@ class H(BaseHTTPRequestHandler):
     # ---- MCP ----
     def do_POST(self):
         path = self.path.split("?")[0]
+
+        if path == "/oauth/device" and DEVICE:
+            length = int(self.headers.get("Content-Length", 0))
+            form = urllib.parse.parse_qs(self.rfile.read(length).decode())
+            code = "dev-" + uuid.uuid4().hex
+            STATE["device_codes"][code] = {"approved": False}
+            STATE["device_approved"] = False
+            log("device_authorization", client_id=form.get("client_id", [""])[0])
+            return self._json(200, {
+                "device_code": code,
+                "user_code": "ABCD-1234",
+                "verification_uri": BASE + "/oauth/device/verify",
+                "expires_in": 60,
+                "interval": 1,
+            })
         if path == "/mcp":
             return self._mcp_post()
         if path == "/oauth/token":
@@ -150,8 +169,31 @@ class H(BaseHTTPRequestHandler):
         self._json(201, {"client_id": client_id, "redirect_uris": req.get("redirect_uris", [])})
 
     def _token(self):
-        length = int(self.headers.get("Content-Length", 0))
-        form = urllib.parse.parse_qs(self.rfile.read(length).decode())
+        # Antes de tudo: device flow (RFC 8628).
+        length0 = int(self.headers.get("Content-Length", 0))
+        raw0 = self.rfile.read(length0).decode()
+        form0 = urllib.parse.parse_qs(raw0)
+
+        if form0.get("grant_type", [""])[0] == "urn:ietf:params:oauth:grant-type:device_code":
+            device_code = form0.get("device_code", [""])[0]
+            entry = STATE["device_codes"].get(device_code)
+            if entry is None:
+                return self._json(400, {"error": "invalid_grant"})
+            if not STATE["device_approved"]:
+                # "pendente": o cliente deve continuar o polling.
+                return self._json(400, {"error": "authorization_pending"})
+            access = "devtok-" + uuid.uuid4().hex
+            STATE["tokens"][access] = {"client_id": "device", "expires": False}
+            log("device_grant", token=access[:12])
+            return self._json(200, {
+                "access_token": access,
+                "token_type": "Bearer",
+                "expires_in": 3600,
+                "refresh_token": "devref-" + uuid.uuid4().hex,
+            })
+        return self._token_inner(form0)
+
+    def _token_inner(self, form):
         grant = form.get("grant_type", [""])[0]
 
         if grant == "authorization_code":
@@ -213,6 +255,8 @@ class H(BaseHTTPRequestHandler):
             }
             if not NO_DCR:
                 metadata["registration_endpoint"] = ISSUER + "/register"
+            if DEVICE:
+                metadata["device_authorization_endpoint"] = ISSUER + "/device"
             return self._json(200, dict(metadata, **{
                 "scopes_supported": ["mcp:connect"],
                 "code_challenge_methods_supported": ["S256"],
@@ -238,6 +282,15 @@ class H(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
+
+        if path == "/oauth/device" and DEVICE:
+            return self._json(404, {"error": "use POST"})
+
+        if path == "/oauth/control/device/approve":
+            # "O usuário digitou o código em outro dispositivo."
+            STATE["device_approved"] = True
+            log("device_approved")
+            return self._json(200, {"approved": True})
 
         if path == "/oauth/control/expire":
             for token in list(STATE["tokens"]):

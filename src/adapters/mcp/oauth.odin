@@ -34,6 +34,8 @@ Auth_Server_Metadata :: struct {
     authorization_endpoint: string,
     token_endpoint:         string,
     registration_endpoint:  string,
+    // RFC 8628: só existe quando o servidor suporta device flow.
+    device_authorization_endpoint: string,
     scopes_supported:       []string,
     using_explicit_default: bool, // endpoints derivados do issuer, não anunciados
 }
@@ -43,6 +45,7 @@ auth_metadata_destroy :: proc(m: ^Auth_Server_Metadata) {
     if len(m.authorization_endpoint) > 0 do delete(m.authorization_endpoint)
     if len(m.token_endpoint) > 0 do delete(m.token_endpoint)
     if len(m.registration_endpoint) > 0 do delete(m.registration_endpoint)
+    if len(m.device_authorization_endpoint) > 0 do delete(m.device_authorization_endpoint)
     for scope in m.scopes_supported do delete(scope)
     delete(m.scopes_supported)
 }
@@ -272,6 +275,7 @@ fetch_auth_metadata :: proc(issuer: string) -> (meta: Auth_Server_Metadata, ok: 
         meta.authorization_endpoint = json_string_field(obj, "authorization_endpoint")
         meta.token_endpoint = json_string_field(obj, "token_endpoint")
         meta.registration_endpoint = json_string_field(obj, "registration_endpoint")
+        meta.device_authorization_endpoint = json_string_field(obj, "device_authorization_endpoint")
 
         if scopes_value, has_scopes := obj["scopes_supported"]; has_scopes {
             if scopes, is_arr := scopes_value.(json.Array); is_arr {
@@ -386,6 +390,12 @@ token_request :: proc(token_endpoint: string, pairs: [][2]string, client_id: str
 
     if resp.status != 200 {
         detail := strings.trim_space(resp.body)
+        // `authorization_pending` é o estado NORMAL do device flow enquanto o
+        // usuário não autoriza: imprimir como erro faz parecer falha a cada
+        // poll. Silêncio aqui; o fluxo de device já informou o que fazer.
+        if strings.contains(detail, "authorization_pending") {
+            return {}, false
+        }
         if len(detail) > 300 do detail = detail[:300]
         fmt.printf("[OAuth] token endpoint respondeu HTTP %d: %s\n", resp.status, detail)
         return {}, false
@@ -447,10 +457,9 @@ oauth_callback_listen :: proc() -> (socket: net.TCP_Socket, ok: bool) {
 // e `state`. Bloqueia até `OAUTH_TIMEOUT` segundos.
 wait_for_callback :: proc(socket: net.TCP_Socket, expected_state: string) -> (code: string, ok: bool) {
 
-    timeout_seconds := OAUTH_TIMEOUT
-    if raw, has := os.lookup_env_alloc("AGNT_OAUTH_TIMEOUT", context.temp_allocator); has {
-        if parsed := strconv_port(raw); parsed > 0 do timeout_seconds = parsed
-    }
+    // `parse_seconds` (e não `strconv_port`): um `10m` no prazo virava 10 s,
+    // porque porta e tempo não são o mesmo formato.
+    timeout_seconds := oauth_timeout_seconds()
     deadline := time.time_add(time.now(), time.Duration(timeout_seconds) * time.Second)
     // `time.diff(now, deadline)` devolve o tempo restante: positivo enquanto
     // ainda vale esperar, zero/negativo quando estourou.
