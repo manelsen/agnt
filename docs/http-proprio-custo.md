@@ -1,144 +1,119 @@
-# Custo de um cliente HTTP próprio no binário
+# Custo do cliente HTTP no binário — medido em Odin
 
-Pergunta: **quanto o HTTP próprio impacta o binário?**
+Pergunta: **quanto o HTTP próprio engorda o `agnt` compilado?**
 
-Resposta curta: **14 KB de código executável e ~48 KB de memória por requisição
-em andamento.** O peso real da decisão não está no binário — está nas 30
-bibliotecas que o `libcurl` arrastaria (15,9 MB em disco) e na
-impossibilidade de saber o tamanho do binário final sem compilar.
+Resposta: **244 KB (16,6%) com `-o:speed`, sendo só 6 KB do cliente HTTP** — o
+resto é código que só existe porque algo no `agnt` faz requisições (OAuth, MCP,
+providers). O cliente em si é 4 KB de código executável.
 
-Tudo abaixo foi medido neste sandbox. Onde a medição não alcança o alvo (o
-binário em Odin), está dito.
+Medido com o compilador funcionando (ver `docs/toolchain-odin.md`), não por
+estimativa. Data: 2026-11-28.
 
----
+## Método
 
-## 1. O que entra no binário
+Três árvores com o **resto do código idêntico**, diferindo só no cliente HTTP:
 
-| origem | tamanho medido |
-|---|---|
-| `http_client.odin` + `http_url.odin` = 962 linhas | ~14 KB de código compilado (estimativa por analogia — ver abaixo) |
-| `tls.odin` = 249 linhas | ~2 KB (só a tabela de ponteiros; o OpenSSL vem de `dlopen`) |
-| `bss` de um leitor HTTP (buffer 32 KB) | 32 KB de memória zerada, não de arquivo |
-
-**Como cheguei nos 14 KB.** Não há `odin` neste sandbox, então compilei em C um
-cliente de escopo equivalente (socket, requisição, parser de status/cabeçalho,
-corpo em pedaços, tetos de tamanho), `-O2`:
-
-```
-texto  2.746 bytes   ← o código
-dados    664 bytes
-bss   32.800 bytes   ← o buffer de leitura
-arquivo 16.512      (o "hello world" em C neste sistema tem 15.840)
-```
-
-Ou seja: **o cliente inteiro custa ~1 KB a mais que um programa vazio.** O
-código de rede é ruído no tamanho do arquivo; o que aparece é o buffer de 32 KB
-no `bss`, que também é ruído (não ocupa bytes no disco).
-
-O `agnt` inteiro é 1,02 MiB (medido em `docs/DEPLOY.md`, `@f161a35`). O HTTP
-próprio é ~1,3% disso. A analogia é boa porque o trabalho é o mesmo — as 962
-linhas em Odin incluem tratamento de erro, redirects e `chunked`, que o C de
-teste não tem; se o fator for 3×, são 42 KB, ainda 4% do binário.
-
-**O que fica sem prova:** o número exato. Precisa de `odin build` numa máquina
-com toolchain. O que dá para afirmar sem medo: não é o binário que decide essa
-questão.
-
-## 2. O impacto que importa: o que ele *não* arrasta
-
-Medido com dois binários C de escopo idêntico, um com cliente próprio e outro
-com `libcurl`:
-
-| | cliente próprio | via `libcurl` |
+| build | o que tem | como foi feito |
 |---|---|---|
-| arquivo | 16.512 B | 16.128 B |
-| bibliotecas carregadas | **2** (`libc`, `ld`) | **33** |
-| peso em disco das libs extras | — | **+15,9 MB em 30 arquivos** |
-| `ldd` na imagem `scratch` | roda | **não roda** |
+| **A** completo | `http_client.odin` + `http_url.odin` + `tls.odin` | `odin build src -o:speed` |
+| **E** sem TLS | HTTP real, `tls_available` devolve `false` | `tls.odin` removido, stub de 5 linhas; bloco TLS de `conn_open`/`conn_write`/`conn_read` substituído por `return .Tls_Unavailable` |
+| **B** sem HTTP | nada | os três arquivos removidos e substituídos por `http_stub.odin` com a **mesma superfície** (`http_do`, `http_do_stream`, `Http_Response`, `Http_Error`…) devolvendo erro |
 
-As maiores do `libcurl`: `libcrypto.so.3` (4,7 MB), `libc.so.6` (1,9 MB),
-`libssl.so.3` (688 KB), `librtmp` (122 KB). Mais `libnghttp2`, `libidn2`,
-`libssh2`, `libpsl`, `libldap`, `libkrb5`, `libgnutls`, `libbrotli`, `libzstd`,
-`libsasl2`, `libp11-kit` — a lista inteira só para fazer um GET.
+A > E > B é garantido pela construção. A diferença A−B é exatamente o custo do
+cliente HTTP; E−B isola a parte TLS.
 
-Isso muda materialmente o deploy: com cliente próprio o binário roda em
-`scratch`/`distroless` desde que `libsqlite3` esteja lá. Com `libcurl`, não.
+## Resultado
 
-**Ressalva honesta:** `libcurl` é normalmente *já instalado* no sistema. O
-custo de 15,9 MB só é real em imagem mínima ou container próprio. Em
-`debian:12` o `libcurl` já está lá e o argumento do peso desaparece — sobram
-os outros (credencial em `argv`, ver o doc do PR #3).
+`-o:speed` (o modo do `DEPLOY.md`):
 
-## 3. Memória em execução
+| | arquivo | `.text` (código) |
+|---|---|---|
+| **A** completo | 1.467.448 | 923.915 |
+| **E** sem TLS | 1.461.216 | 919.755 |
+| **B** sem HTTP nem TLS | 1.223.248 | 763.931 |
+| **A − B** | **244.200 B (16,6%)** | **159.984 B** |
+| ↳ HTTP puro (A − E) | 6.232 | 4.160 |
+| ↳ TLS (E − B) | 237.968 | 155.824 |
 
-Um processo vazio em C neste sistema: **RSS 8,4 MB**. Um GET com cliente
-próprio: **8,4 MB**. `dlopen` de `libssl`+`libcrypto`: **8,4 MB**.
+`-o:size`:
 
-Conclusão: no nível de resolução do `ru_maxrss` (KB), abrir TLS e fazer um GET
-não move o ponteiro. O `agnt` mede ~5 MB RSS em repouso (número do
-`DEPLOY.md`), abaixo dos 8,4 MB do meu processo C de teste — são páginas que só
-sujam quando tocadas, e o `dlopen` mapeia 5,2 MB de espaço de endereço sem
-necessariamente residentar tudo.
-
-**O custo por requisição, esse sim, existe:**
-
-| item | valor |
+| | arquivo |
 |---|---|
-| `Response_Reader` (pilha) | 32 KB |
-| `buf` local do loop de corpo | 16 KB |
-| buffer de saída do `strings.Builder` | cresce com o corpo |
-| teto de corpo | 32 MB (só se o servidor mandar isso) |
+| **A** completo | 1.049.320 |
+| **B** sem HTTP | 858.304 |
+| **A − B** | **191.016 B** |
+| ↳ HTTP puro | 5.376 |
+| ↳ TLS | 185.640 |
 
-Um `Connection: close` sem pool significa **32 KB de pilha por requisição
-simultânea**, não por conexão acumulada. O agnt hoje faz uma por vez. Não é
-problema — mas é a razão de o `Http_Max_Body` de 32 MB ser o risco real, não o
-cliente.
+O padrão se mantém: **o TLS domina; o cliente HTTP é 3% do custo que ele
+desbloqueia.**
 
-## 4. Os custos que não aparecem no `ls -l`
+## Onde vão os 244 KB
 
-O binário é a parte barata. O que a decisão custa de verdade:
+Por seção do ELF (A − B):
 
-1. **~962 linhas para manter.** Todo bug de protocolo é nosso: header sem
-   `\r\n`, `chunked` com extensão, redirect relativo, resposta sem
-   `Content-Length`, servidor que fecha no meio do header. Cada um é um teste
-   que precisamos escrever.
-2. **Sem `--proxy`.** Em rede corporativa, `HTTPS_PROXY` é o único caminho.
-   Hoje não existe. É o item que mais provavelmente vai morder.
-3. **Sem HTTP/2 nem compressão.** Alguns endpoints recusam HTTP/1.1 ou só
-   respondem bem com `Accept-Encoding`. Funciona até não funcionar.
-4. **Sem pool de conexões.** Toda chamada paga um handshake TCP+TLS completo.
-   Para um agente que faz uma chamada por turno, irrelevante (~100 ms). Para
-   streaming de token, já pesa no tempo até o primeiro byte.
-5. **Sem retry/backoff.** Erro transitório vira erro. O `curl` também não dava
-   retry por padrão aqui, então não é regressão — mas é dívida.
+| seção | bytes | o que é |
+|---|---|---|
+| `.text` | 159.984 | código |
+| `.rela.dyn` | 26.736 | tabela de relocação do loader |
+| `.data.rel.ro` | 21.376 | vtables/type info (read-only após relocação) |
+| `.rodata` | 19.472 | strings, nomes de tipo |
+| `.eh_frame` + `.eh_frame_hdr` | 5.776 | unwind |
+| `.odinti` | 4.832 | tabela de type info do Odin |
+| `.bss` | 352 | — |
 
-## 5. O número que resume
+## Quem puxa o quê
 
-| decisão | custo em disco | custo em código | custo em risco |
-|---|---|---|---|
-| HTTP próprio | +14 KB (binário), 0 libs | 962 linhas nossas | bugs de protocolo, sem proxy |
-| `libcurl` | +16 KB (binário), +15,9 MB de libs | ~50 linhas de `bind` | credencial em `argv`/`config` |
+As 77 funções que só existem no build com HTTP somam 143.829 B de `.text`:
 
-Se o critério é **tamanho do binário**, a diferença é irrelevante (2 KB) e a
-decisão deveria ser tomada por outro critério — que foi o que aconteceu: o
-motivo de escrever o cliente foi tirar o token da linha de comando, não o
-tamanho.
+| categoria | bytes | funções |
+|---|---|---|
+| código do `agnt` que usa HTTP (OAuth, MCP, providers) | 56.875 | 21 |
+| **nosso cliente HTTP** | **24.852** | 9 |
+| resolvedor DNS do `core:net` | 24.348 | 12 |
+| hash/base64 (MD5/SHA do OAuth) | 20.179 | 4 |
+| suporte de runtime/core | 6.804 | 10 |
+| outros | 10.771 | 21 |
 
-Se o critério é **peso de implantação**, a diferença é grande (15,9 MB e 30
-dependências a menos) e o cliente próprio ganha com folga.
+As maiores: `mcp::oauth_authorize` 24,6 KB, `agnt_util::http_do_stream` 20,7 KB,
+`crypto_hash::hash_bytes` 16,8 KB, `providers::stream_chunk_cb` 9 KB,
+`net::get_dns_records_from_os` 7,6 KB.
 
-Se o critério é **custo de manutenção**, o `libcurl` ganha — e é o único dos
-três em que o HTTP próprio perde.
+**Leitura:** o cliente HTTP não é um bloco isolado de 244 KB. Ele **reativa**
+código que o linker descartaria — `oauth_authorize` sozinho é maior que o
+cliente inteiro. Com `curl` como subprocesso, esse código sumiria do binário:
+a lógica de OAuth viraria parsing de saída de processo.
+
+## Contexto: quanto é "grande"
+
+- binário Odin vazio: **21.952 B** (16,7 KB de `.text`)
+- runtime do Odin presente em qualquer programa: ~764 KB de `.text` (o build B)
+- `agnt` completo: **1.467.448 B**
+
+O cliente HTTP é **16,6%** do binário. O `-o:size` reduz o arquivo em 28%
+(1.049.320) — e nesse modo o HTTP custa 191 KB em vez de 244 KB.
+
+## O que isto muda na decisão
+
+O argumento de tamanho **não** favorece o cliente próprio: 244 KB contra os
+~0 B de código que o `libcurl` dinâmico adicionaria ao binário. O `libcurl`
+custa 15,9 MB em bibliotecas no disco e 30 dependências; o cliente próprio
+custa 244 KB no binário. Um é espaço em disco do sistema, o outro é espaço em
+disco do programa.
+
+O motivo real de escrever o cliente continua sendo o que era: a credencial
+nunca passa por `argv` nem por arquivo temporário. Se o critério fosse o
+binário, o `curl` ganharia — e é bom que isso esteja medido em vez de
+suposto.
 
 ## Reproduzir
 
-```c
-// a.c — cliente mínimo: 16.512 B, ldd com 2 entradas
-// b.c — mesmo GET via libcurl: 16.128 B, ldd com 33 entradas
-gcc -O2 -o a a.c
-gcc -O2 -o b b.c -l:libcurl.so.4
-size a b; ldd a; ldd b
+```sh
+odin build src -o:speed -out:A            # completo
+# E: remover tls.odin, stubar tls_*, cortar o bloco https de conn_open
+# B: remover http_client/http_url/tls, http_stub.odin com a API
+objdump -h A B | grep -E "\.text|\.rodata|\.rela.dyn"
+nm --defined-only -S E | awk '$3=="t"' > e.syms   # e comparar com B
 ```
 
-Os fontes estão descartáveis (`.scratch`), não versionados, como os da prova
-de TLS.
+As árvores de medição são descartáveis (`/tmp/custo`), não versionadas.
