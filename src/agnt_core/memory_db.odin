@@ -361,6 +361,10 @@ memory_db_recall :: proc(db: ^Memory_DB, query: string) -> [dynamic]Memory_Entry
 
 memory_db_close :: proc(db: ^Memory_DB) {
     if db != nil {
+        // `wal_checkpoint(TRUNCATE)` antes do close: sem isto o `-wal` fica
+        // com o conteúdo não consolidado e o próximo processo refaz o trabalho
+        // (ou, pior, o arquivo sobra se o exit for sujo).
+        _ = sqlite3_exec(db.handle, "PRAGMA wal_checkpoint(TRUNCATE);", nil, nil, nil)
         sqlite3_close(db.handle)
         delete(db.path)
         free(db)

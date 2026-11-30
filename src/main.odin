@@ -12,6 +12,18 @@ import "adapters/providers"
 import "adapters/tools"
 import mcp "adapters/mcp"
 
+// Banco aberto pelo processo, para o hook de shutdown fechar com checkpoint.
+// Global porque Odin não tem closure e `shutdown_register` recebe um `proc()`.
+g_persistent_mem: ^agnt_core.Memory_DB
+
+close_persistent_memory :: proc() {
+    if g_persistent_mem != nil {
+        fmt.println("[Core] Fechando banco (wal_checkpoint + close).")
+        agnt_core.memory_db_close(g_persistent_mem)
+        g_persistent_mem = nil
+    }
+}
+
 // Sobe os servidores MCP configurados e coleta as ferramentas de cada um.
 // Falha em um servidor não impede o agente de iniciar.
 start_mcp_servers :: proc() -> ([dynamic]^mcp.Server, mcp.Server_Config_Set) {
@@ -111,6 +123,25 @@ Workspace:    ~/.agnt/workspace`)
     session.messages = make([dynamic]agnt_types.Message)
     session.metadata = make(map[string]string)
 
+    // Parada limpa: instalar ANTES do loop, para um `systemctl stop` durante a
+    // inicialização também ser tratado (RFC 002 §2.2).
+    agnt_core.install_signal_handlers()
+
+    // Instância única sobre o diretório de estado. Dois agentes no mesmo
+    // AGNT_HOME disputam o mesmo bot, o mesmo SQLite e a mesma unidade.
+    state_lock, lock_ok, owner_pid := agnt_core.acquire_state_lock(config.get_state_root())
+    if !lock_ok {
+        if owner_pid > 0 {
+            fmt.printf("[Erro] Já existe um agente rodando neste diretório de estado (PID %d).\n", owner_pid)
+        } else {
+            fmt.println("[Erro] Já existe um agente rodando neste diretório de estado.")
+        }
+        fmt.println("       Estado: ", config.get_state_root())
+        fmt.println("       Encerre o outro, use outro AGNT_HOME, ou force com AGNT_ALLOW_MULTI=1.")
+        os.exit(1)
+    }
+    defer agnt_core.release_state_lock(&state_lock)
+
     // Seleção de canal (CLI por padrão, Telegram se token for provido)
     channel: agnt_ports.Channel
     telegram_token, tg_ok := config.get_env("TELEGRAM_TOKEN")
@@ -195,6 +226,19 @@ if !model_ok {
         for t in mcp_tool_set do append(&all_tools, t)
     }
 
+    // Prazo de turno e hooks de saída. O banco é fechado no shutdown para o
+    // `-wal` ser consolidado; a trava é liberada pelo kernel, mas liberar aqui
+    // deixa o arquivo limpo para quem olhar depois.
+    deadline := agnt_core.turn_deadline_from_env()
+    if deadline > 0 {
+        fmt.printf("[Init] Prazo por turno: %v (AGNT_TURN_DEADLINE).\n", deadline)
+    } else {
+        fmt.println("[Init] AVISO: prazo por turno DESATIVADO (AGNT_TURN_DEADLINE=0).")
+    }
+    // Odin não tem closure: o hook lê um global do pacote.
+    g_persistent_mem = persistent_mem
+    agnt_core.shutdown_register(close_persistent_memory)
+
     // Aloca Agent no Heap
     agnt := new(agnt_core.Agent)
     agnt.session = session
@@ -204,8 +248,15 @@ if !model_ok {
     agnt.persistent_memory = persistent_mem
     agnt.tools = all_tools
     agnt.is_first_run = is_first_run
+    agnt.turn_deadline = deadline
 
     fmt.println("[Init] Agente pronto. Digite algo para começar.")
 
     agnt_core.agent_loop(agnt)
+
+    // Saída normal (EOF no CLI, /exit, canal fechado) também passa pela limpeza:
+    // fechar o banco sem checkpoint era exatamente o estado sujo que a RFC 002
+    // quer evitar, e isso vale para `Ctrl-D` tanto quanto para `SIGTERM`.
+    fmt.println("[Core] Encerrando: liberando recursos.")
+    agnt_core.shutdown_run()
 }

@@ -1,5 +1,14 @@
 # Deploy — pontos cegos
 
+> **Este documento virou histórico.** Era uma varredura; virou produto em
+> `docs/PRD-002-deploy-seguro.md` (requisitos e aceite) e
+> `docs/RFC-002-deadline-e-parada-limpa.md` (decisões e implementação).
+> O que foi entregue está em `docs/deploy-seguro.md`, com as provas.
+>
+> Estado dos itens da tabela de prioridade no fim deste arquivo: 1, 2, 3
+> (credenciais) e 4, 5, 6 (vida longa) **implementados**. 7 (sandbox) e 8
+> (OAuth headless) seguem abertos, cada um precisando de RFC própria.
+
 Varredura feita na branch `arena/fad40ab5-agnt` @ `f161a35`. Cada item abaixo foi
 **verificado executando**, não deduzido do código.
 

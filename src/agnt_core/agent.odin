@@ -22,6 +22,8 @@ Agent :: struct {
     persistent_memory: ^Memory_DB, // SQLite
     tools:             [dynamic]agnt_ports.Tool,
     is_first_run:      bool,
+    // Prazo de um turno inteiro. 0 = sem limite (AGNT_TURN_DEADLINE=0).
+    turn_deadline:     time.Duration,
 }
 
 // Quantas mensagens (fora do system) seguem no histórico enviado ao LLM.
@@ -114,8 +116,19 @@ agent_loop :: proc(a: ^Agent) {
     }
 
     for {
+        // Parada pedida enquanto esperávamos mensagem: saída limpa, sem turno
+        // em andamento para terminar.
+        if stop_requested() {
+            fmt.println("[Core] Sinal de parada recebido. Encerrando.")
+            return
+        }
+
         msg, ok := a.channel.poll(a.channel.data)
         if !ok {
+            if stop_requested() {
+                fmt.println("[Core] Sinal de parada recebido. Encerrando.")
+                return
+            }
             if a.channel.is_closed != nil && a.channel.is_closed(a.channel.data) {
                 fmt.println("[Core] Canal encerrado. Até logo!")
                 return
@@ -187,6 +200,7 @@ agent_loop :: proc(a: ^Agent) {
 
         // Loop de processamento (incluindo possíveis chamadas de ferramentas)
         tool_rounds := 0
+        clock := turn_clock_begin(a.turn_deadline)
         for {
             // 1. Prepara mensagens de sistema temporárias
             dbg("[Debug Agent] Criando extra_system dynamic array...")
@@ -260,6 +274,26 @@ agent_loop :: proc(a: ^Agent) {
                 delete(graph_results)
             }
 
+            // 3.0 Fronteira: prazo do turno.
+            //
+            // Checado aqui, e não no meio da requisição: cancelar um POST
+            // aberto deixaria o histórico com um `tool_call` sem resultado, que
+            // a API recusa no envio seguinte (RFC 002 §2.1).
+            if expired, elapsed := turn_clock_expired(&clock); expired {
+                fmt.printf("[Core] Turno excedeu %v (decorrido: %v); encerrando.\n",
+                    clock.deadline, elapsed)
+                a.channel.send(a.channel.data, agnt_types.Message{
+                    role = .Assistant,
+                    content = strings.clone(fmt.tprintf(
+                        "Parei: este turno passou do prazo de %v (decorrido: %v) depois de %d ciclo(s) de ferramentas. " +
+                        "O histórico foi mantido; peça a continuação ou reformule o pedido em partes menores.",
+                        clock.deadline, elapsed, tool_rounds)),
+                    timestamp = time.now(),
+                    tool_calls = make([dynamic]agnt_types.Tool_Call),
+                })
+                break
+            }
+
             // 3. Solicita resposta do LLM
             dbg("[Debug Agent] Chamando complete do provider...")
             if a.provider.status_hint != nil do a.provider.status_hint(a.provider.data)
@@ -308,6 +342,14 @@ agent_loop :: proc(a: ^Agent) {
                 // ordem dos resultados é preservada (a API exige).
                 for tc in reply.tool_calls {
                     fmt.printf("[Core] Executando tool: %s(%s)\n", tc.function.name, tc.function.arguments)
+                }
+
+                // Sinal no meio do turno: não começa um round novo de tools.
+                // O turno termina com o que já foi executado, para o histórico
+                // ficar consistente (todo tool_call com resultado).
+                if stop_requested() {
+                    fmt.println("[Core] Sinal de parada: encerrando o turno antes do próximo round.")
+                    break
                 }
 
                 outcomes := run_tool_calls(reply.tool_calls[:], a.tools[:])
