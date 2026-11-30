@@ -174,7 +174,7 @@ if !model_ok {
     workspace_tools := tools.make_workspace_tools(workspace)
     web_tools := tools.make_web_tools(workspace)
     mem_tools := tools.make_memory_tools(persistent_mem)
-    exec_tools := tools.make_execution_tools()
+    exec_tools := tools.make_execution_tools(workspace)
     delegate_tools := tools.make_delegation_tools(compat_base, compat_key, model, workspace)
 
     // Servidores MCP declarados em ~/.agnt/config/mcp.json (opcional).

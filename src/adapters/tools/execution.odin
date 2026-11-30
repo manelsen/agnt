@@ -5,38 +5,128 @@ import "../../agnt_util"
 import "core:os"
 import "core:fmt"
 import "core:strings"
+import "core:thread"
+import "core:time"
 import "core:encoding/json"
+import "core:sys/linux"
 
 // --- Run Shell Command ---
+//
+// Três propriedades que este caminho precisa garantir — antes não tinha nenhuma:
+//
+//  1. o comando roda NO workspace (antes herdava o cwd do agente, que podia
+//     ser `/` — medido: `pwd` devolvia `/`);
+//  2. existe teto de tempo, e o relógio é do COMANDO inteiro (medido: `sleep
+//     30` levava 30,008 s, sem nada cortando);
+//  3. quando o tempo estoura, o GRUPO inteiro morre — matar só o `bash` deixa
+//     `sleep`/`curl` vivos, e um `sleep 1d` fica órfão para sempre.
+//
+// O processo nasce líder de sessão (`setsid`) para o item 3 funcionar: sem
+// isso `kill(-pgid)` não alcança os netos.
+Shell_Timeout    :: 60 * time.Second
+Shell_Max_Output :: 256 * 1024   // o runner corta para 32 KB depois
+
 run_shell_command_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_Result {
-    Args :: struct { command: string }
+    Args :: struct { command: string, timeout_seconds: int }
     args: Args
     if json.unmarshal(transmute([]byte)args_json, &args) != nil {
         return {false, "", "Argumentos inválidos. Esperado: {\"command\": \"...\"}"}
     }
+    if len(strings.trim_space(args.command)) == 0 {
+        return {false, "", "Comando vazio."}
+    }
 
+    // O workspace vem no `data` do tool; nil em teste roda no cwd do agente.
+    workspace := ""
+    if self != nil {
+        data := cast(^Workspace_Tool_Data)self
+        if data != nil do workspace = data.workspace_path
+    }
+
+    limit := Shell_Timeout
+    if args.timeout_seconds > 0 do limit = time.Duration(args.timeout_seconds) * time.Second
+
+    out_r, out_w, pipe_err := os.pipe()
+    if pipe_err != nil {
+        return {false, "", fmt.aprintf("Falha ao criar pipe: %v", pipe_err)}
+    }
+
+    // `exec setsid bash -c "$1"`: o `sh` só faz o exec, o `bash` é o comando do
+    // usuário e vira líder de sessão.
     desc := os.Process_Desc {
-        command = []string{"bash", "-c", args.command},
+        command     = []string{"sh", "-c", `exec setsid bash -c "$1"`, "agnt-shell", args.command},
+        working_dir = workspace,
+        stdout      = out_w,
+        stderr      = out_w,   // mesma ordem: usuário vê stdout e stderr intercalados
+    }
+    proc_handle, start_err := os.process_start(desc)
+    os.close(out_w)   // nossa cópia do write-end; sem isso o read nunca vê EOF
+    defer os.close(out_r)
+
+    if start_err != nil {
+        return {false, "", fmt.aprintf("Falha ao iniciar processo: %v", start_err)}
     }
 
-    state, stdout, stderr, err := os.process_exec(desc, context.allocator)
-    if err != nil {
-        return {false, "", fmt.tprintf("Falha ao iniciar processo: %v", err)}
+    // Leitura em fio separado: esperar o processo e ler no mesmo fio trava
+    // para sempre quando um neto herda o fd e não fecha.
+    collect := Output_Collector{ file = out_r }
+    reader := thread.create_and_start_with_poly_data(&collect, output_reader)
+
+    state, wait_err := os.process_wait(proc_handle, limit)
+    timed_out := wait_err == .Timeout || !state.exited
+
+    if timed_out {
+        kill_process_group(proc_handle.pid)
+        _, _ = os.process_wait(proc_handle, 2 * time.Second)
     }
-    defer delete(stdout)
-    defer delete(stderr)
+
+    thread.join(reader)
+    thread.destroy(reader)
 
     output := strings.builder_make(context.allocator)
     defer strings.builder_destroy(&output)
 
-    if len(stdout) > 0 do strings.write_string(&output, string(stdout))
-    if len(stderr) > 0 do strings.write_string(&output, string(stderr))
-    
-    if state.exit_code != 0 {
+    // `collect.buf` é liberado DEPOIS de ser lido: o `delete` antes de
+    // `string(...)` devolvia memória já devolvida ao alocador (a saída saía
+    // como lixo, `\a(\xdd\xeb`).
+    defer delete(collect.buf)
+    text := string(collect.buf[:])
+    if len(text) > Shell_Max_Output do text = text[:Shell_Max_Output]
+    if len(text) > 0 do strings.write_string(&output, text)
+
+    if timed_out {
+        fmt.sbprintf(&output, "\n[Timeout: interrompido após %v]", limit)
+    } else if state.exit_code != 0 {
         fmt.sbprintf(&output, "\n[Exit Code: %d]", state.exit_code)
     }
 
     return {true, strings.clone(strings.to_string(output)), ""}
+}
+
+Output_Collector :: struct {
+    file: ^os.File,
+    buf:  [dynamic]byte,
+}
+
+output_reader :: proc(c: ^Output_Collector) {
+    buf: [4096]u8
+    for {
+        n, err := os.read(c.file, buf[:])
+        if n > 0 do append(&c.buf, ..buf[:n])
+        if err != nil || n == 0 do break
+        if len(c.buf) >= Shell_Max_Output * 2 do break   // teto duro de memória
+    }
+}
+
+// `kill(-pgid)` alcança o grupo: sinal negativo é o detalhe que faz funcionar.
+// Se o processo não virou líder de sessão, cai para o pid — melhor que não
+// matar nada.
+kill_process_group :: proc(pid: int) {
+    p := linux.Pid(pid)
+    if _, errno := linux.getpgid(p); errno == .NONE {
+        linux.kill(-p, .SIGKILL)
+    }
+    linux.kill(p, .SIGKILL)
 }
 
 // --- Run Python Script ---
@@ -82,14 +172,19 @@ run_python_script_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.To
     return {true, strings.clone(strings.to_string(output)), ""}
 }
 
-make_execution_tools :: proc() -> [dynamic]agnt_ports.Tool {
+make_execution_tools :: proc(workspace_path := "") -> [dynamic]agnt_ports.Tool {
     tools := make([dynamic]agnt_ports.Tool)
-    
+
+    // `run_shell_command` recebe o workspace: sem ele o comando roda no cwd do
+    // agente (que pode ser `/`) em vez de onde o modelo acha que está.
+    shell_data := new(Workspace_Tool_Data)
+    shell_data.workspace_path = strings.clone(workspace_path)
+
     append(&tools, agnt_ports.Tool{
-        data = nil,
+        data = shell_data,
         name = "run_shell_command",
         description = "Executa um comando bash no sistema operacional hospedeiro e retorna a saída (stdout/stderr).",
-        parameters_json = `{"type": "object", "properties": {"command": {"type": "string", "description": "Comando bash a ser executado."}}, "required": ["command"]}`,
+        parameters_json = `{"type": "object", "properties": {"command": {"type": "string", "description": "Comando bash a ser executado."}, "timeout_seconds": {"type": "integer", "description": "Teto de tempo em segundos (padrão 60)."}}, "required": ["command"]}`,
         execute = run_shell_command_exec,
     })
 
@@ -102,4 +197,15 @@ make_execution_tools :: proc() -> [dynamic]agnt_ports.Tool {
     })
 
     return tools
+}
+
+// Libera o `data` compartilhado do `run_shell_command`. Chamar depois de
+// `delete(tools)`; quem usa as tools para o processo inteiro (`main.odin`) não
+// precisa, quem cria por chamada (`delegation.odin`) precisa.
+destroy_execution_tools :: proc(tools: [dynamic]agnt_ports.Tool) {
+    if len(tools) > 0 && tools[0].data != nil {
+        data := cast(^Workspace_Tool_Data)tools[0].data
+        delete(data.workspace_path)
+        free(data)
+    }
 }

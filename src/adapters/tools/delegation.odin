@@ -78,7 +78,8 @@ delegate_task_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_R
     defer delete(workspace_tools)
     web_tools := make_web_tools(data.workspace)
     defer delete(web_tools)
-    exec_tools := make_execution_tools()
+    exec_tools := make_execution_tools(data.workspace)
+    defer destroy_execution_tools(exec_tools)
     defer delete(exec_tools)
 
     sub_tools := make([dynamic]agnt_ports.Tool)
