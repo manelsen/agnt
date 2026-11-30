@@ -8,6 +8,9 @@ import "core:encoding/json"
 
 Workspace_Tool_Data :: struct {
     workspace_path: string,
+    // Usados só por `run_shell_command` (sandbox). Os outros tools ignoram.
+    state_root: string,
+    sandbox:    Sandbox_Plan,
 }
 
 

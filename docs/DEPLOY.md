@@ -5,9 +5,10 @@
 > `docs/RFC-002-deadline-e-parada-limpa.md` (decisões e implementação).
 > O que foi entregue está em `docs/deploy-seguro.md`, com as provas.
 >
-> Estado dos itens da tabela de prioridade no fim deste arquivo: 1, 2, 3
-> (credenciais) e 4, 5, 6 (vida longa) **implementados**. 7 (sandbox) e 8
-> (OAuth headless) seguem abertos, cada um precisando de RFC própria.
+> Estado dos itens da tabela de prioridade no fim deste arquivo: **1 a 7
+> implementados**. O 7 (sandbox do shell) está em
+> `docs/PRD-003-sandbox-do-shell.md`, `docs/RFC-003-sandbox-do-shell.md` e
+> `docs/sandbox-shell.md`. O 8 (OAuth headless) é o único aberto.
 
 Varredura feita na branch `arena/fad40ab5-agnt` @ `f161a35`. Cada item abaixo foi
 **verificado executando**, não deduzido do código.

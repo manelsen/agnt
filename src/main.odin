@@ -205,8 +205,8 @@ if !model_ok {
     workspace_tools := tools.make_workspace_tools(workspace)
     web_tools := tools.make_web_tools(workspace)
     mem_tools := tools.make_memory_tools(persistent_mem)
-    exec_tools := tools.make_execution_tools(workspace)
-    delegate_tools := tools.make_delegation_tools(compat_base, compat_key, model, workspace)
+    exec_tools := tools.make_execution_tools(workspace, config.get_state_root())
+    delegate_tools := tools.make_delegation_tools(compat_base, compat_key, model, workspace, config.get_state_root())
 
     // Servidores MCP declarados em ~/.agnt/config/mcp.json (opcional).
     mcp_servers, mcp_configs := start_mcp_servers()
@@ -249,6 +249,22 @@ if !model_ok {
     agnt.tools = all_tools
     agnt.is_first_run = is_first_run
     agnt.turn_deadline = deadline
+
+    // Estado do sandbox, dito UMA vez. O que se quer evitar é "achava que
+    // estava isolado": modo, disponibilidade e consequência na mesma linha.
+    shell_plan := tools.sandbox_detect(tools.sandbox_mode_from_env())
+    switch {
+    case shell_plan.mode == .Off:
+        fmt.println("[AVISO] run_shell_command SEM isolamento (AGNT_SHELL_SANDBOX=off):")
+        fmt.println("        o comando tem rede e lê toda a sua $HOME.")
+    case shell_plan.available:
+        fmt.printf("[Sandbox] run_shell_command isolado por %s (modo %s, rede cortada por padrão).\n",
+            shell_plan.bwrap, tools.sandbox_mode_name(shell_plan.mode))
+    case:
+        fmt.printf("[AVISO] %s — run_shell_command será RECUSADO (modo %s).\n",
+            shell_plan.reason, tools.sandbox_mode_name(shell_plan.mode))
+        fmt.println("        Instale bubblewrap, ou use AGNT_SHELL_SANDBOX=off para rodar sem isolamento.")
+    }
 
     fmt.println("[Init] Agente pronto. Digite algo para começar.")
 

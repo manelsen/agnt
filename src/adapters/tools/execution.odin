@@ -27,7 +27,6 @@ Shell_Timeout    :: 60 * time.Second
 Shell_Max_Output :: 256 * 1024   // o runner corta para 32 KB depois
 
 run_shell_command_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_Result {
-    Args :: struct { command: string, timeout_seconds: int }
     args: Args
     if json.unmarshal(transmute([]byte)args_json, &args) != nil {
         return {false, "", "Argumentos inválidos. Esperado: {\"command\": \"...\"}"}
@@ -36,11 +35,33 @@ run_shell_command_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.To
         return {false, "", "Comando vazio."}
     }
 
+    Args :: struct { command: string, timeout_seconds: int, network: bool }
+
     // O workspace vem no `data` do tool; nil em teste roda no cwd do agente.
     workspace := ""
+    state_root := ""
+    // `self == nil` = chamada direta (harness, teste unitário): sem plano de
+    // sandbox, roda como antes. Com `data`, o plano é o do boot — e um plano
+    // zerado, sem `bwrap`, RECUSA (falha fechada), que é o comportamento certo.
+    plan := Sandbox_Plan{ mode = .Off }
     if self != nil {
         data := cast(^Workspace_Tool_Data)self
-        if data != nil do workspace = data.workspace_path
+        if data != nil {
+            workspace = data.workspace_path
+            state_root = data.state_root
+            plan = data.sandbox
+        }
+    }
+
+    // Falha fechada: sem `bwrap` e modo `auto`/`required`, não roda. O erro
+    // diz o que fazer — recusar sem instrução é indistinguível de bug.
+    naked := false
+    if plan.mode != .Off && !plan.available {
+        return {false, "", sandbox_refusal_message(plan)}
+    }
+    if plan.mode == .Off {
+        // Escape explícito: roda, mas diz na saída para não haver dúvida.
+        naked = true
     }
 
     limit := Shell_Timeout
@@ -51,10 +72,34 @@ run_shell_command_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.To
         return {false, "", fmt.aprintf("Falha ao criar pipe: %v", pipe_err)}
     }
 
-    // `exec setsid bash -c "$1"`: o `sh` só faz o exec, o `bash` é o comando do
-    // usuário e vira líder de sessão.
+    // O `setsid` continua: o sandbox também precisa de grupo de processos
+    // próprio para `kill(-pgid)` no timeout.
+    //
+    // Com sandbox: `setsid bwrap ... -- bash -c <comando>`. Os argumentos vêm
+    // de `sandbox_build_argv`, testado como dado puro.
+    argv: []string
+    if plan.mode != .Off && plan.available {
+        profile := Sandbox_Profile {
+            workspace  = workspace,
+            state_root = state_root,
+            network    = args.network,
+        }
+        inner := sandbox_build_argv(plan, args.command, profile)
+        defer delete(inner)
+
+        // +1 pelo `setsid` — não +2: o slot extra virava um argumento VAZIO no
+        // fim do argv, que o bwrap recebia como comando a mais. O `bwrap` de
+        // mentira usou `$#` e mostrou 41 argumentos onde deveriam ser 40.
+        argv = make([]string, len(inner) + 1, context.allocator)
+        argv[0] = "setsid"
+        copy(argv[1:], inner)
+    } else {
+        argv = []string{"sh", "-c", `exec setsid bash -c "$1"`, "agnt-shell", args.command}
+    }
+    defer if plan.mode != .Off && plan.available do delete(argv)
+
     desc := os.Process_Desc {
-        command     = []string{"sh", "-c", `exec setsid bash -c "$1"`, "agnt-shell", args.command},
+        command     = argv,
         working_dir = workspace,
         stdout      = out_w,
         stderr      = out_w,   // mesma ordem: usuário vê stdout e stderr intercalados
@@ -94,6 +139,9 @@ run_shell_command_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.To
     if len(text) > Shell_Max_Output do text = text[:Shell_Max_Output]
     if len(text) > 0 do strings.write_string(&output, text)
 
+    if naked && len(text) == 0 {
+        fmt.sbprintf(&output, "\n[Sem sandbox: bwrap ausente e AGNT_SHELL_SANDBOX=off]")
+    }
     if timed_out {
         fmt.sbprintf(&output, "\n[Timeout: interrompido após %v]", limit)
     } else if state.exit_code != 0 {
@@ -172,7 +220,7 @@ run_python_script_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.To
     return {true, strings.clone(strings.to_string(output)), ""}
 }
 
-make_execution_tools :: proc(workspace_path := "") -> [dynamic]agnt_ports.Tool {
+make_execution_tools :: proc(workspace_path := "", state_root := "") -> [dynamic]agnt_ports.Tool {
     tools := make([dynamic]agnt_ports.Tool)
 
     // `run_shell_command` recebe o workspace: sem ele o comando roda no cwd do
@@ -180,11 +228,17 @@ make_execution_tools :: proc(workspace_path := "") -> [dynamic]agnt_ports.Tool {
     shell_data := new(Workspace_Tool_Data)
     shell_data.workspace_path = strings.clone(workspace_path)
 
+    // Sandbox: detecção feita UMA vez (aqui), não por comando — são centenas de
+    // comandos por sessão e um `which` em cada um seria fork desnecessário.
+    mode := sandbox_mode_from_env()
+    shell_data.sandbox = sandbox_detect(mode)
+    shell_data.state_root = strings.clone(state_root)
+
     append(&tools, agnt_ports.Tool{
         data = shell_data,
         name = "run_shell_command",
         description = "Executa um comando bash no sistema operacional hospedeiro e retorna a saída (stdout/stderr).",
-        parameters_json = `{"type": "object", "properties": {"command": {"type": "string", "description": "Comando bash a ser executado."}, "timeout_seconds": {"type": "integer", "description": "Teto de tempo em segundos (padrão 60)."}}, "required": ["command"]}`,
+        parameters_json = `{"type": "object", "properties": {"command": {"type": "string", "description": "Comando bash a ser executado."}, "timeout_seconds": {"type": "integer", "description": "Teto de tempo em segundos (padrão 60)."}, "network": {"type": "boolean", "description": "Libera rede dentro do sandbox (padrão false)."}}, "required": ["command"]}`,
         execute = run_shell_command_exec,
     })
 
@@ -206,6 +260,9 @@ destroy_execution_tools :: proc(tools: [dynamic]agnt_ports.Tool) {
     if len(tools) > 0 && tools[0].data != nil {
         data := cast(^Workspace_Tool_Data)tools[0].data
         delete(data.workspace_path)
+        delete(data.state_root)
+        if len(data.sandbox.bwrap) > 0 do delete(data.sandbox.bwrap)
+        if len(data.sandbox.reason) > 0 do delete(data.sandbox.reason)
         free(data)
     }
 }

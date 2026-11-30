@@ -98,6 +98,10 @@ test_shell_respeita_workspace :: proc(t: ^testing.T) {
 	data := new(agnt_tools.Workspace_Tool_Data)
 	defer free(data)
 	data.workspace_path = dir
+	// Sandbox desligado explicitamente: este teste é sobre `cwd`, e sem `bwrap`
+	// no ambiente um plano `auto` recusaria o comando (que é o comportamento
+	// certo — ver tests/sandbox_test.odin). Aqui, roda cru.
+	data.sandbox = agnt_tools.Sandbox_Plan{ mode = .Off }
 
 	res := agnt_tools.run_shell_command_exec(data, `{"command":"pwd"}`)
 	defer delete(res.output)
