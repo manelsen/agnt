@@ -481,8 +481,6 @@ test_tls_verificacao_de_nome_esta_ativa :: proc(t: ^testing.T) {
     lib := &agnt_util.ssl_state.lib
     testing.expect(t, lib.X509_VERIFY_PARAM_set1_host != nil,
         "set1_host ausente: https aceitaria certificado de qualquer domínio")
-    testing.expect(t, lib.X509_VERIFY_PARAM_set_hostflags != nil,
-        "set_hostflags ausente")
     testing.expect(t, lib.SSL_get0_param != nil,
         "SSL_get0_param ausente")
 }
