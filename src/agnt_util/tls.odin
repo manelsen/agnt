@@ -218,6 +218,15 @@ tls_available :: proc() -> bool {
 	return tls_load()
 }
 
+// Diz se os símbolos que implementam a verificação de NOME do certificado
+// foram resolvidos. `tls_load()` já falha quando faltam, então isto é só uma
+// forma de o teste observar o requisito sem acessar estado interno.
+tls_name_check_ready :: proc() -> bool {
+	if !tls_load() do return false
+	return ssl_state.lib.SSL_get0_param != nil &&
+		ssl_state.lib.X509_VERIFY_PARAM_set1_host != nil
+}
+
 // Motivo pelo qual o TLS não está disponível, ou "" se está.
 tls_problem :: proc() -> string {
 	tls_load()
