@@ -2,13 +2,11 @@ package mcp
 
 import "core:crypto/hash"
 import "core:encoding/base64"
-import "core:encoding/hex"
 import "core:encoding/json"
 import "core:fmt"
 import "core:math/rand"
 import "core:net"
 import "core:os"
-import "core:path/filepath"
 import "core:strings"
 import "core:time"
 
@@ -88,6 +86,9 @@ base64url :: proc(data: []byte) -> string {
         case:     append(&buf, c)
         }
     }
+    // `string` a partir do buffer do dynamic array funciona (o array é do
+    // heap), mas quem chama tem que liberar. Era exatamente o que faltava:
+    // cada parâmetro encodado vazava 12–21 bytes.
     return string(buf[:])
 }
 
@@ -125,9 +126,13 @@ form_urlencode :: proc(pairs: [][2]string) -> string {
     buf := strings.builder_make()
     for pair, i in pairs {
         if i > 0 do strings.write_byte(&buf, '&')
-        strings.write_string(&buf, percent_encode(pair[0]))
+        enc0 := percent_encode(pair[0])
+        strings.write_string(&buf, enc0)
+        delete(enc0)
         strings.write_byte(&buf, '=')
-        strings.write_string(&buf, percent_encode(pair[1]))
+        enc1 := percent_encode(pair[1])
+        strings.write_string(&buf, enc1)
+        delete(enc1)
     }
     return strings.to_string(buf)
 }

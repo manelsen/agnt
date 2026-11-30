@@ -33,3 +33,4 @@ downloads/
 # Builds de teste/sanitizer (temporários)
 agnt_asan
 agnt_tests
+tests.bin

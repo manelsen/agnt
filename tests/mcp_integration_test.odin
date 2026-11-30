@@ -2,6 +2,7 @@ package tests
 
 import "core:testing"
 import "core:strings"
+import "core:sync"
 import "core:fmt"
 import "core:os"
 import "core:time"
@@ -11,6 +12,9 @@ import "core:thread"
 import mcp "../src/adapters/mcp"
 
 FAKE_CMD := []string{"python3", "tests/fake_stdio_mcp.py"}
+
+// Ver `start_fake_http`: serializa a subida dos processos de teste.
+FAKE_START_LOCK: sync.Mutex
 
 fake_server_available :: proc() -> bool {
     return true // o comando é verificado no próprio start
@@ -110,6 +114,13 @@ test_mcp_integration_comando_inexistente :: proc(t: ^testing.T) {
 // na mesma porta fariam o segundo falhar com EADDRINUSE.
 // Sobe o servidor falso em background e espera a porta aceitar conexão.
 start_fake_http :: proc(port: string) -> os.Process {
+    // Serializa a SUBIDA dos `python3` da suíte: com 8 threads de teste
+    // subindo intérpretes ao mesmo tempo, o handshake de um deles estoura o
+    // tempo de espera e o teste falha por disputa de recurso, não por defeito.
+    // O lock cobre só a subida (até a porta/prompt responder).
+    sync.mutex_lock(&FAKE_START_LOCK)
+    defer sync.mutex_unlock(&FAKE_START_LOCK)
+
     desc := os.Process_Desc {
         command = []string{"python3", "tests/fake_http_mcp.py", port},
     }
@@ -132,7 +143,8 @@ start_fake_http :: proc(port: string) -> os.Process {
 
 @(test)
 test_mcp_http_handshake_e_lista :: proc(t: ^testing.T) {
-    PORT :: "3871"
+    PORT := free_port(t)
+    defer delete(PORT)
     p := start_fake_http(PORT)
     defer {
         kill_err := os.process_kill(p)
@@ -145,7 +157,7 @@ test_mcp_http_handshake_e_lista :: proc(t: ^testing.T) {
     testing.expect(t, p != {}, "servidor HTTP falso deveria subir")
     if p == {} do return
 
-    server, ok := mcp.server_start_http("figma", "http://127.0.0.1:3871/mcp")
+    server, ok := mcp.server_start_http("figma", fmt.tprintf("http://127.0.0.1:%s/mcp", PORT))
     if !ok {
         testing.expect(t, false, fmt.tprintf("handshake HTTP deveria funcionar (servidor vivo? porta %s ocupada?)", PORT))
     }
@@ -166,7 +178,8 @@ test_mcp_http_handshake_e_lista :: proc(t: ^testing.T) {
 
 @(test)
 test_mcp_http_call :: proc(t: ^testing.T) {
-    PORT :: "3872"
+    PORT := free_port(t)
+    defer delete(PORT)
     p := start_fake_http(PORT)
     defer {
         kill_err := os.process_kill(p)
@@ -177,7 +190,7 @@ test_mcp_http_call :: proc(t: ^testing.T) {
     }
     time.sleep(300 * time.Millisecond)
 
-    server, ok := mcp.server_start_http("figma", "http://127.0.0.1:3872/mcp")
+    server, ok := mcp.server_start_http("figma", fmt.tprintf("http://127.0.0.1:%s/mcp", PORT))
     if !ok {
         testing.expect(t, false, "servidor HTTP falso deveria conectar")
         return
@@ -199,7 +212,8 @@ test_mcp_http_call :: proc(t: ^testing.T) {
 
 @(test)
 test_mcp_http_erro_do_servidor :: proc(t: ^testing.T) {
-    PORT :: "3873"
+    PORT := free_port(t)
+    defer delete(PORT)
     p := start_fake_http(PORT)
     defer {
         kill_err := os.process_kill(p)
@@ -210,7 +224,7 @@ test_mcp_http_erro_do_servidor :: proc(t: ^testing.T) {
     }
     time.sleep(300 * time.Millisecond)
 
-    server, ok := mcp.server_start_http("figma", "http://127.0.0.1:3873/mcp")
+    server, ok := mcp.server_start_http("figma", fmt.tprintf("http://127.0.0.1:%s/mcp", PORT))
     if !ok {
         testing.expect(t, false, "servidor HTTP falso deveria conectar")
         return
@@ -234,6 +248,9 @@ test_mcp_http_servidor_fora_do_ar :: proc(t: ^testing.T) {
 
 // Sobe o servidor OAuth falso numa porta própria.
 start_fake_oauth :: proc(port: string) -> os.Process {
+    sync.mutex_lock(&FAKE_START_LOCK)
+    defer sync.mutex_unlock(&FAKE_START_LOCK)
+
     _ = os.remove("/tmp/fake_oauth_log.json")
     desc := os.Process_Desc {
         command = []string{"python3", "tests/fake_oauth_mcp.py", port},
@@ -262,9 +279,51 @@ stop_fake :: proc(p: os.Process) {
     _ = wait_err
 }
 
+// Os testes do pacote rodam em paralelo (2 threads por padrão) e este setup
+// mexe em variáveis de ambiente globais do processo — além de disputar a mesma
+// porta de callback. Sem serializar, um teste derruba o outro e a suite falha
+// de forma intermitente (era ~30% das execuções).
+OAUTH_ENV_LOCK: sync.Mutex
+
+
+// Porta livre de verdade: o SO escolhe uma, o teste fecha e o mock a usa logo
+// em seguida. Portas fixas faziam duas execuções da suíte (ou um resíduo de
+// execução anterior) colidirem — a falha aparecia só em CI ou sob carga.
+free_port :: proc(t: ^testing.T) -> string {
+    ep, parsed := net.parse_endpoint("127.0.0.1:0")
+    if !parsed {
+        testing.expect(t, false, "não conseguiu montar endpoint para reservar porta")
+        return "0"
+    }
+
+    sock, bind_err := net.listen_tcp(ep)
+    if bind_err != nil {
+        testing.expectf(t, false, "não conseguiu reservar porta: %v", bind_err)
+        return "0"
+    }
+
+    bound, info_err := net.bound_endpoint(sock)
+    net.close(sock)
+    if info_err != nil {
+        testing.expectf(t, false, "não conseguiu ler a porta reservada: %v", info_err)
+        return "0"
+    }
+    text := net.endpoint_to_string(bound, context.temp_allocator)
+
+    idx := strings.last_index(text, ":")
+    if idx < 0 do return "0"
+    return strings.clone(text[idx + 1:])
+}
+
 // Configura o dublê de navegador (`AGNT_OAUTH_BROWSER`) e a porta do callback
 // local, para os testes não dependerem de `xdg-open` nem da porta padrão.
-oauth_test_setup :: proc(callback_port: string) {
+oauth_test_setup :: proc(callback_port: string, config_dir := "") {
+    sync.mutex_lock(&OAUTH_ENV_LOCK)
+    if len(config_dir) > 0 {
+        // `AGNT_CONFIG_DIR` também é global do processo: só pode ficar alterado
+        // enquanto o lock estiver tomado.
+        _ = os.set_env("AGNT_CONFIG_DIR", config_dir)
+    }
     _ = os.set_env("AGNT_OAUTH_BROWSER", "tests/fake_browser.sh")
     _ = os.set_env("AGNT_OAUTH_CALLBACK_PORT", callback_port)
     _ = os.set_env("AGNT_OAUTH_TIMEOUT", "20")
@@ -274,6 +333,8 @@ oauth_test_teardown :: proc() {
     _ = os.unset_env("AGNT_OAUTH_BROWSER")
     _ = os.unset_env("AGNT_OAUTH_CALLBACK_PORT")
     _ = os.unset_env("AGNT_OAUTH_TIMEOUT")
+    _ = os.unset_env("AGNT_CONFIG_DIR")
+    sync.mutex_unlock(&OAUTH_ENV_LOCK)
 }
 
 @(test)
@@ -284,13 +345,12 @@ test_oauth_fluxo_completo_e_refresh :: proc(t: ^testing.T) {
     os.remove_all(config_home) // limpa execuções anteriores
     os.make_directory_all(config_home)
     defer os.remove_all(config_home)
-    _ = os.set_env("AGNT_CONFIG_DIR", config_home)
-    defer os.unset_env("AGNT_CONFIG_DIR")
 
-    oauth_test_setup("33431")
+    oauth_test_setup(free_port(t), config_home)
     defer oauth_test_teardown()
 
-    PORT :: "3831"
+    PORT := free_port(t)
+    defer delete(PORT)
     p := start_fake_oauth(PORT)
     defer if p != {} do stop_fake(p)
     testing.expect(t, p != {}, "servidor OAuth falso deveria subir")
@@ -354,7 +414,8 @@ test_oauth_fluxo_completo_e_refresh :: proc(t: ^testing.T) {
 
 @(test)
 test_oauth_exigido_sem_flag :: proc(t: ^testing.T) {
-    PORT :: "3832"
+    PORT := free_port(t)
+    defer delete(PORT)
     p := start_fake_oauth(PORT)
     defer if p != {} do stop_fake(p)
     testing.expect(t, p != {}, "servidor OAuth falso deveria subir")
@@ -373,14 +434,13 @@ test_oauth_client_preregistrado_sem_dcr :: proc(t: ^testing.T) {
     os.remove_all(config_home)
     os.make_directory_all(config_home)
     defer os.remove_all(config_home)
-    _ = os.set_env("AGNT_CONFIG_DIR", config_home)
-    defer os.unset_env("AGNT_CONFIG_DIR")
 
-    oauth_test_setup("33432")
+    oauth_test_setup(free_port(t), config_home)
     defer oauth_test_teardown()
 
     // Servidor no modo Figma: não anuncia `registration_endpoint`.
-    PORT :: "3833"
+    PORT := free_port(t)
+    defer delete(PORT)
     p, start_err := os.process_start(os.Process_Desc {
         command = []string{"python3", "tests/fake_oauth_mcp.py", PORT, "--no-dcr"},
     })
@@ -502,4 +562,70 @@ test_mcp_stdio_servidor_morre_com_threads_esperando :: proc(t: ^testing.T) {
     testing.expect(t, !called, "chamada em servidor morto deve falhar")
     testing.expect(t, elapsed < 5 * time.Second,
         fmt.tprintf("deveria falhar rápido, levou %v", elapsed))
+}
+
+// --- Reconexão de servidor MCP morto ---
+
+@(test)
+test_mcp_reconecta_servidor_que_morreu :: proc(t: ^testing.T) {
+    sentinel := "/tmp/agnt_flaky_mcp_sentinel"
+    os.remove(sentinel)
+    defer os.remove(sentinel)
+
+    server, ok := mcp.server_start("flaky", []string{"python3", "tests/fake_flaky_mcp.py", sentinel})
+    testing.expect(t, ok, "servidor deveria subir e listar")
+    if !ok do return
+    defer mcp.server_destroy(server)
+
+    // A primeira chamada encontra o processo morto, reconecta e responde
+    // dentro da mesma tool call. Antes da correção o servidor ficava
+    // inutilizável até reiniciar o agente (e a tentativa travava por 120 s).
+    started := time.now()
+    text, is_err, first_ok := mcp.server_call_tool(server, "eco", `{"text":"depois"}`)
+    defer delete(text)
+    elapsed := time.since(started)
+
+    testing.expectf(t, elapsed < 30 * time.Second,
+        fmt.tprintf("reconexão levou %v (não pode esperar o timeout de 120 s)", elapsed))
+    testing.expect(t, first_ok, "a chamada deveria funcionar após reconectar")
+    testing.expect(t, !is_err)
+    testing.expect_value(t, text, "eco: depois")
+
+    // O servidor volta a estar saudável.
+    testing.expect(t, !server.dead, "depois de reconectar não pode seguir marcado como morto")
+    testing.expect(t, server.alive)
+
+    // E as chamadas seguintes também funcionam.
+    again, _, again_ok := mcp.server_call_tool(server, "eco", `{"text":"mais"}`)
+    defer delete(again)
+    testing.expect(t, again_ok)
+    testing.expect_value(t, again, "eco: mais")
+}
+
+@(test)
+test_mcp_servidor_morto_nao_derruba_outras_tools :: proc(t: ^testing.T) {
+    // Dois servidores: um vivo, um morto. As tools do vivo continuam.
+    alive, ok_a := mcp.server_start("vivo", []string{"python3", "tests/fake_stdio_mcp.py"})
+    testing.expect(t, ok_a)
+    if !ok_a do return
+    defer mcp.server_destroy(alive)
+
+    dead, ok_d := mcp.server_start("morre", []string{"python3", "tests/fake_dying_mcp.py"})
+    if !ok_d {
+        fmt.printf("DIAG: subir servidor 'morre' falhou; last_error=%q alive=%v dead=%v\n",
+            mcp.server_last_error(dead), dead != nil ? dead.alive : false, dead != nil ? dead.dead : false)
+    }
+    testing.expect(t, ok_d)
+    if !ok_d do return
+    defer mcp.server_destroy(dead)
+
+    _, _, dead_ok := mcp.server_call_tool(dead, "qualquer", `{}`)
+    testing.expect(t, !dead_ok, "servidor morto deveria falhar")
+
+    // O outro servidor não pode ser afetado.
+    text, is_err, alive_ok := mcp.server_call_tool(alive, "echo", `{"text":"vivo"}`)
+    defer delete(text)
+    testing.expect(t, alive_ok, "servidor vivo deveria continuar respondendo")
+    testing.expect(t, !is_err)
+    testing.expect_value(t, text, "echo: vivo")
 }

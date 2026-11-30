@@ -1,14 +1,13 @@
 package mcp
 
-import "core:encoding/json"
 import "core:fmt"
 import "core:os"
-import "core:path/filepath"
 import "core:strconv"
 import "core:strings"
 import "core:time"
 
-import "../../agnt_util"
+import agnt_util "../../agnt_util"
+
 
 // --- Transporte Streamable HTTP ---
 //
@@ -22,7 +21,8 @@ import "../../agnt_util"
 //
 // `curl` é usado como em todo o projeto: sem dependência HTTP no build.
 
-HTTP_TIMEOUT :: "60"
+HTTP_TIMEOUT      :: "60" // usado em `max_time` (string, compatível com a config antiga)
+HTTP_TIMEOUT_SECONDS :: 60
 
 // Resposta crua de uma chamada HTTP.
 Http_Response :: struct {
@@ -60,88 +60,94 @@ Http_Request :: struct {
 
 // Executa a requisição e devolve status, headers e corpo.
 //
-// `--dump-header` grava os headers em arquivo (é daí que vêm `Mcp-Session-Id`
-// e `Location`/`WWW-Authenticate`) e `-w` acrescenta o status ao final do
-// corpo, para distinguir erro HTTP de corpo vazio — mesmo padrão do provedor.
+// Antes isto rodava `curl` com dois arquivos temporários (`-D` para os headers,
+// `--data-binary @file` para o corpo). Agora a requisição inteira acontece no
+// processo: some o arquivo com o corpo (que num servidor MCP pode conter dados
+// do usuário) e some o header `Authorization` do argv.
 http_request :: proc(req: Http_Request) -> (resp: Http_Response, ok: bool) {
-    tmp_dir, dir_err := os.temp_directory(context.allocator)
-    if dir_err != nil do return {}, false
-    defer delete(tmp_dir)
+    timeout := HTTP_TIMEOUT_SECONDS
+    if len(req.max_time) > 0 {
+        if parsed, parse_ok := strconv.parse_int(req.max_time); parse_ok && parsed > 0 {
+            timeout = parsed
+        }
+    }
 
-    stamp := time.now()._nsec
-    payload_name := fmt.tprintf("agnt_mcp_%d.json", stamp)
-    headers_name := fmt.tprintf("agnt_mcp_%d.hdr", stamp)
+    headers := make([dynamic]agnt_util.Header, context.allocator)
+    defer delete(headers)
 
-    payload_path, _ := filepath.join({tmp_dir, payload_name}, context.allocator)
-    defer delete(payload_path)
-    headers_path, _ := filepath.join({tmp_dir, headers_name}, context.allocator)
-    defer delete(headers_path)
+    accept := len(req.accept) > 0 ? req.accept : "application/json, text/event-stream"
+    append(&headers, agnt_util.Header{"Accept", accept})
 
     with_body := req.method != "GET" && req.method != "HEAD"
-    // Atenção: `defer` no Odin pertence ao bloco onde aparece, não à função.
-    // Estes dois precisam viver até o fim de `http_request`.
-    defer os.remove(headers_path)
-    defer if with_body { os.remove(payload_path) }
-
     if with_body {
-        if err := os.write_entire_file(payload_path, req.body); err != nil {
-            return {}, false
-        }
+        content_type := len(req.content_type) > 0 ? req.content_type : "application/json"
+        append(&headers, agnt_util.Header{"Content-Type", content_type})
     }
-
-    timeout := len(req.max_time) > 0 ? req.max_time : HTTP_TIMEOUT
-    accept := len(req.accept) > 0 ? req.accept : "application/json, text/event-stream"
-    content_type := len(req.content_type) > 0 ? req.content_type : "application/json"
-
-    cmd := make([dynamic]string, context.allocator)
-    defer delete(cmd)
-    append(&cmd, "curl", "-sS", "--max-time", timeout, "-X", req.method, req.url,
-        "-H", fmt.tprintf("Accept: %s", accept),
-        "-D", headers_path,
-        "-w", "\n%{http_code}")
-
-    if with_body {
-        append(&cmd, "-H", fmt.tprintf("Content-Type: %s", content_type),
-            "--data-binary", fmt.tprintf("@%s", payload_path))
-    }
-    if req.follow_redirects do append(&cmd, "-L")
     if len(req.session_id) > 0 {
-        append(&cmd, "-H", fmt.aprintf("Mcp-Session-Id: %s", req.session_id))
+        append(&headers, agnt_util.Header{"Mcp-Session-Id", req.session_id})
     }
     if len(req.bearer) > 0 {
-        append(&cmd, "-H", fmt.aprintf("Authorization: Bearer %s", req.bearer))
+        append(&headers, agnt_util.Header{"Authorization",
+            strings.concatenate({"Bearer ", req.bearer}, context.temp_allocator)})
     }
     for header in req.extra_headers {
-        append(&cmd, "-H", header)
-    }
-
-    state, stdout, stderr, exec_err := os.process_exec(os.Process_Desc{command = cmd[:]}, context.allocator)
-    if exec_err != nil {
-        fmt.printf("[MCP] falha ao executar curl: %v\n", exec_err)
-        return {}, false
-    }
-    defer delete(stdout)
-    defer delete(stderr)
-
-    if state.exit_code != 0 {
-        detail := strings.trim_space(string(stderr))
-        if len(detail) > 200 do detail = detail[:200]
-        fmt.printf("[MCP] falha de rede em %s (curl %d): %s\n", req.url, state.exit_code, detail)
-        return {}, false
-    }
-
-    raw := string(stdout)
-    resp.status = 0
-    if nl := strings.last_index_byte(raw, '\n'); nl >= 0 {
-        if code, parsed := strconv.parse_int(strings.trim_space(raw[nl + 1:])); parsed {
-            resp.status = code
-            raw = raw[:nl]
+        name, value, has_colon := split_header(header)
+        if has_colon {
+            append(&headers, agnt_util.Header{name, value})
         }
     }
-    resp.body = strings.clone(raw)
-    resp.headers = read_headers(headers_path)
+
+    body := ""
+    if with_body do body = req.body
+
+    raw, http_err := agnt_util.http_do({
+        method  = req.method,
+        url     = req.url,
+        body    = body,
+        headers = headers[:],
+        timeout = time.Duration(timeout) * time.Second,
+    }, {no_redirect = !req.follow_redirects})
+    defer agnt_util.http_response_destroy(&raw)
+
+    if http_err != .None {
+        fmt.printf("[MCP] falha de rede em %s: %v\n", req.url, http_err)
+        return {}, false
+    }
+
+    resp.status = raw.status
+    resp.body = strings.clone(string(raw.body))
+    // NÃO liberar `raw.body` aqui: o `defer` acima já chama
+    // `http_response_destroy(&raw)`, que faz exatamente isso. Fazer os dois é
+    // double free — o leak detector do `odin test` acusava "bad free" em
+    // `http_client.odin:75` nas 5 suítes que passam por este caminho.
+
+    // Os headers chegam como lista; o resto do adaptador espera um map com
+    // nomes em minúsculas (é assim que `Mcp-Session-Id` e `WWW-Authenticate`
+    // são consultados).
+    resp.headers = make(map[string]string)
+    for h in raw.headers {
+        // `to_lower` sem allocator devolve o original quando não há maiúsculas;
+        // então clonar SEMPRE e liberar o clone do nome que já estava no map.
+        // Antes, a versão sem `has` mantinha o `to_lower` e o vazava na
+        // sobrescrita (o leak detector contava até 47 ocorrências de 14 B).
+        lowered := strings.to_lower(h.name)
+        name := strings.clone(lowered)
+        if lowered != h.name do delete(lowered)
+        if existing, has := resp.headers[name]; has {
+            delete(existing)
+            delete(name)
+        }
+        resp.headers[name] = strings.clone(h.value)
+    }
 
     return resp, true
+}
+
+// Separa "Nome: valor" em duas partes.
+split_header :: proc(header: string) -> (name: string, value: string, ok: bool) {
+    colon := strings.index_byte(header, ':')
+    if colon <= 0 do return "", "", false
+    return strings.trim_space(header[:colon]), strings.trim_space(header[colon + 1:]), true
 }
 
 // Token de acesso válido, renovando por refresh quando estiver expirando.
@@ -162,34 +168,6 @@ http_post :: proc(url: string, body: string, bearer: string, session_id: string,
         session_id   = session_id,
         extra_headers = extra_headers,
     })
-}
-
-// Lê o arquivo do `--dump-header`. Guarda o último valor de cada header
-// (blocos de redirect repetem nomes) e normaliza o nome para minúsculas.
-read_headers :: proc(path: string) -> map[string]string {
-    headers := make(map[string]string)
-
-    data, err := os.read_entire_file(path, context.allocator)
-    if err != nil do return headers
-    defer delete(data)
-
-    text := string(data)
-    for line in strings.split_lines_iterator(&text) {
-        colon := strings.index_byte(line, ':')
-        if colon <= 0 do continue
-
-        name := strings.to_lower(strings.trim_space(line[:colon]))
-        value := strings.trim_space(line[colon + 1:])
-        if len(name) == 0 do continue
-
-        if existing, has := headers[name]; has {
-            delete(existing)
-        } else {
-            name = strings.clone(name)
-        }
-        headers[name] = strings.clone(value)
-    }
-    return headers
 }
 
 // --- SSE da resposta ---

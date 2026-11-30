@@ -51,6 +51,9 @@ Server :: struct {
     // stdout: ela distribui cada resposta para quem espera pelo `id`.
     // Quem não é dono desses campos nunca lê nem escreve `buffer`.
     process:   os.Process,
+    // Guardados para reconectar depois de uma queda: sem eles o servidor fica
+    // morto até o processo do agente reiniciar.
+    command:   []string,
     stdin:     ^os.File, // escreve requisições
     stdout:    ^os.File, // lê respostas (só a thread leitora)
     buffer:    [dynamic]byte, // resto de linha incompleta (só a thread leitora)
@@ -69,6 +72,11 @@ Server :: struct {
     error_lock:   sync.Mutex,
     // Protege `next_id`.
     id_lock:      sync.Mutex,
+
+    // Reconexão: no máximo uma tentativa por janela, para não transformar um
+    // servidor permanentemente fora do ar em loop de reconexão.
+    reconnect_lock:    sync.Mutex,
+    last_reconnect_at: time.Time,
 
     // Handshake e `tools/list` precisam ser exclusivos: um `initialize`
     // concorrente com outra requisição confunde o servidor.
@@ -99,17 +107,46 @@ Server :: struct {
 server_start :: proc(name: string, command: []string) -> (s: ^Server, ok: bool) {
     if len(command) == 0 do return nil, false
 
+    s = new(Server)
+    s.name = strings.clone(name)
+    s.command = make([]string, len(command))
+    for c, i in command do s.command[i] = strings.clone(c)
+    s.transport = .Stdio
+    s.tools = make([dynamic]Remote_Tool)
+    s.buffer = make([dynamic]byte)
+    s.pending = make(map[i64]^Pending)
+    s.next_id = 1
+
+    // O processo já nasce apontando para `s`: a thread leitora recebe `s` e
+    // nunca um endereço temporário (foi o que travou a primeira versão da
+    // reconexão).
+    if !stdio_spawn(s) {
+        server_destroy(s)
+        return nil, false
+    }
+
+    s.alive = true
+    if !server_initialize(s) {
+        server_stop(s)
+        return nil, false
+    }
+    return s, true
+}
+
+// Abre pipes, sobe o processo e a thread leitora para `s`. Não faz handshake:
+// usado tanto pelo `server_start` quanto pela reconexão.
+stdio_spawn :: proc(s: ^Server) -> bool {
     in_r, in_w, p_err := os.pipe()
-    if p_err != nil do return nil, false
+    if p_err != nil do return false
 
     out_r, out_w, p_err2 := os.pipe()
     if p_err2 != nil {
         os.close(in_r); os.close(in_w)
-        return nil, false
+        return false
     }
 
     desc := os.Process_Desc {
-        command = command,
+        command = s.command,
         stdin   = in_r,
         stdout  = out_w,
         // stderr herda o terminal: mensagens do servidor aparecem para o
@@ -125,32 +162,21 @@ server_start :: proc(name: string, command: []string) -> (s: ^Server, ok: bool) 
     if start_err != nil {
         os.close(in_w)
         os.close(out_r)
-        return nil, false
+        return false
     }
 
-    s = new(Server)
-    s.name = strings.clone(name)
-    s.transport = .Stdio
     s.process = proc_handle
     s.stdin = in_w
     s.stdout = out_r
-    s.buffer = make([dynamic]byte)
-    s.tools = make([dynamic]Remote_Tool)
-    s.pending = make(map[i64]^Pending)
-    s.alive = true
-    s.next_id = 1
+    s.reader_stop = false
+    s.dead = false
 
     // A thread leitora precisa existir antes de qualquer requisição: é ela que
     // entrega as respostas (e libera as threads que esperam).
     s.reader = thread.create(reader_loop)
     s.reader.data = s
     thread.start(s.reader)
-
-    if !server_initialize(s) {
-        server_stop(s)
-        return nil, false
-    }
-    return s, true
+    return true
 }
 
 server_stop :: proc(s: ^Server) {
@@ -203,9 +229,11 @@ server_destroy :: proc(s: ^Server) {
         delete(t.description)
         delete(t.schema_json)
     }
+    for c in s.command do delete(c)
+    delete(s.command)
     delete(s.tools)
     if len(s.last_error) > 0 do delete(s.last_error)
-    if len(s.dead_reason) > 0 do delete(s.dead_reason)
+    // `dead_reason` NÃO é liberada: ver a nota em `mark_dead`.
     for _, pending in s.pending {
         if len(pending.line) > 0 do delete(pending.line)
     }
@@ -360,7 +388,12 @@ slice_index_byte :: proc(data: []byte, needle: byte) -> int {
 // Marca o servidor como morto e acorda todos os que esperam por resposta.
 mark_dead :: proc(s: ^Server, reason: string) {
     sync.mutex_lock(&s.error_lock)
-    if len(s.dead_reason) == 0 do s.dead_reason = strings.clone(reason)
+    // Não clonar: `mark_dead` roda na THREAD LEITORA e `server_destroy` na
+    // principal. Cada thread tem o seu heap no runtime do Odin, então uma
+    // string alocada na leitora e liberada na principal é "bad free" — era
+    // exatamente o que o leak detector acusava nas 3 suítes de morte de
+    // servidor. Os dois chamadores passam literal, cuja vida é estática.
+    if len(s.dead_reason) == 0 do s.dead_reason = reason
     s.dead = true
     s.alive = false
     sync.mutex_unlock(&s.error_lock)
@@ -462,9 +495,10 @@ server_request :: proc(s: ^Server, method: string, params: Maybe(json.Value)) ->
         return nil, false
     }
 
+    // A posse da linha continua com o `Pending`: é ele que a libera em
+    // `server_destroy` se esta requisição morrer no meio. Liberar aqui também
+    // seria double free — o `Pending` ainda referencia o buffer.
     response_line := pending.line
-    pending.line = ""
-    defer delete(response_line)
 
     msg, decoded := rpc_decode(response_line)
     if !decoded {
@@ -521,6 +555,18 @@ server_initialize :: proc(s: ^Server) -> bool {
     if !encoded do return false
     defer delete(note)
     return server_send_notification(s, note)
+}
+
+// Descarta a lista de tools e busca de novo. Usado na reconexão: o servidor
+// pode ter subido com outra versão/allowlist.
+mcp_refresh_tools :: proc(s: ^Server) -> bool {
+    for t in s.tools {
+        delete(t.name)
+        delete(t.description)
+        delete(t.schema_json)
+    }
+    clear(&s.tools)
+    return server_list_tools(s)
 }
 
 // `tools/list`, seguindo paginação por `nextCursor`.
@@ -601,6 +647,53 @@ remote_tool_from :: proc(tool: json.Value) -> (out: Remote_Tool, ok: bool) {
 }
 
 // `tools/call`: devolve o texto concatenado dos blocos de conteúdo.
+// Tenta reviver um servidor stdio morto. Retorna true se a reconexão deu certo.
+// Limitada a uma tentativa por janela de `RECONNECT_COOLDOWN`: se o servidor
+// está fora do ar de verdade, insistir a cada tool só gasta tempo.
+RECONNECT_COOLDOWN :: 30 * time.Second
+
+server_reconnect :: proc(s: ^Server) -> bool {
+    if s == nil || s.transport != .Stdio || len(s.command) == 0 do return false
+
+    sync.mutex_lock(&s.reconnect_lock)
+    defer sync.mutex_unlock(&s.reconnect_lock)
+
+    if time.diff(s.last_reconnect_at, time.now()) < RECONNECT_COOLDOWN {
+        return false
+    }
+    s.last_reconnect_at = time.now()
+
+    fmt.printf("[MCP] tentando reconectar '%s'...\n", s.name)
+
+    // Fecha o que sobrou da sessão anterior (processo, pipes, thread leitora e
+    // pendentes que ficaram esperando).
+    server_stop(s)
+
+    // Nada de struct temporária: o estado é reconstruído em `s`, para que a
+    // nova thread leitora aponte para o endereço que os chamadores já usam.
+    if !stdio_spawn(s) {
+        fmt.printf("[MCP] reconexão de '%s' falhou\n", s.name)
+        return false
+    }
+    s.alive = true
+
+    if !server_initialize(s) {
+        fmt.printf("[MCP] reconexão de '%s' falhou no handshake\n", s.name)
+        server_stop(s)
+        return false
+    }
+    s.dead = false
+
+    // Os tools remotos podem ter mudado entre as duas sessões.
+    if mcp_refresh_tools(s) {
+        fmt.printf("[MCP] '%s' reconectado\n", s.name)
+        return true
+    }
+
+    fmt.printf("[MCP] '%s' reconectado, mas tools/list falhou\n", s.name)
+    return true
+}
+
 server_call_tool :: proc(s: ^Server, tool_name: string, args_json: string) -> (text: string, is_error: bool, ok: bool) {
     // `arguments` precisa ser objeto JSON; se o modelo mandou lixo, envia {}.
     arg_object := make(json.Object)
@@ -619,6 +712,13 @@ server_call_tool :: proc(s: ^Server, tool_name: string, args_json: string) -> (t
     params[strings.clone("arguments")] = arguments
 
     result, call_ok := server_request(s, "tools/call", params)
+
+    // Servidor caiu: uma tentativa de reconexão antes de devolver erro. As
+    // outras tools do turno seguem funcionando normalmente.
+    if !call_ok && s.dead && server_reconnect(s) {
+        result, call_ok = server_request(s, "tools/call", params)
+    }
+
     if !call_ok {
         value_destroy(json.Value(params))
         return "", false, false

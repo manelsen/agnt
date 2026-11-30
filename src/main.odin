@@ -163,6 +163,9 @@ if !model_ok {
     memory := agnt_core.memory_init(workspace)
     
     persistent_mem, db_ok := agnt_core.memory_db_init(workspace)
+    if !db_ok {
+        fmt.println("[Memory] Aviso: memória persistente indisponível; o agente segue sem ela.")
+    }
 
     // Bootstrap
     is_first_run := agnt_core.bootstrap_memory(memory)

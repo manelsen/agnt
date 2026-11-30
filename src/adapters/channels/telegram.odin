@@ -2,6 +2,7 @@ package channels
 
 import "../../agnt_types"
 import "../../agnt_ports"
+import "../../agnt_util"
 import "core:fmt"
 import "core:os"
 import "core:encoding/json"
@@ -16,7 +17,15 @@ Telegram_Channel :: struct {
     chat_id:   i64,
     api_base:  string,
     state_path: string, // offset persistido entre execuções
+
+    // Backoff de rede: a API do Telegram cai e volta, e sem isto o agente
+    // martelava `getUpdates` em loop fechado enquanto o erro durasse.
+    failures:          int,
+    next_attempt_at:   time.Time,
 }
+
+// Espera mínima entre tentativas depois de uma falha: 1 s, 2 s, 4 s... até 30 s.
+TELEGRAM_BACKOFF_MAX :: 30 * time.Second
 
 // Persiste o offset já processado, evitando reprocessar mensagens antigas no boot.
 telegram_save_offset :: proc(s: ^Telegram_Channel) {
@@ -85,39 +94,27 @@ telegram_post :: proc(s: ^Telegram_Channel, url: string, text: string) -> bool {
     payload := fmt.aprintf(`{{"chat_id": %d, "text": "%s"}}`, s.chat_id, escaped_text)
     defer delete(payload)
 
-    // O payload vai por arquivo: passar como argumento estoura o limite do sistema
-    // (E2BIG) em mensagens longas e corrompe o texto.
-    tmp_dir, _ := os.temp_directory(context.allocator)
-    defer delete(tmp_dir)
-    tmp_name := fmt.tprintf("agnt_tg_%d.json", time.now()._nsec)
-    tmp_file, _ := filepath.join({tmp_dir, tmp_name}, context.allocator)
-    defer delete(tmp_file)
-    if write_err := os.write_entire_file(tmp_file, transmute([]byte)payload); write_err != nil {
-        fmt.println("[Telegram Error] Falha ao gravar payload temporário:", write_err)
+    // O corpo vai em memória. Antes era arquivo temporário porque `curl` só
+    // lia corpo de arquivo — e passar o JSON por argv estourava o E2BIG em
+    // mensagens longas.
+    resp, http_err := agnt_util.http_do({
+        method  = "POST",
+        url     = url,
+        body    = payload,
+        timeout = 30 * time.Second,
+        headers = []agnt_util.Header{{"Content-Type", "application/json"}},
+    })
+    defer agnt_util.http_response_destroy(&resp)
+
+    if http_err != .None {
+        fmt.printf("[Telegram Error] Falha de rede no sendMessage: %v\n", http_err)
         return false
     }
-    defer os.remove(tmp_file)
 
-    desc := os.Process_Desc {
-        command = []string {
-            "curl", "-s", "-X", "POST", url,
-            "-H", "Content-Type: application/json",
-            "-d", fmt.tprintf("@%s", tmp_file),
-        },
-    }
-
-    state, stdout, stderr, err := os.process_exec(desc, context.allocator)
-    if err != nil {
-        fmt.println("[Telegram Error] Failed to execute curl for sendMessage:", err)
-        return false
-    }
-    defer delete(stdout)
-    defer delete(stderr)
-
-    if state.exit_code != 0 {
-        fmt.printf("[Telegram Error] Curl sendMessage failed with code: %d\n", state.exit_code)
-        if len(stderr) > 0 {
-            fmt.printf("Stderr: %s\n", string(stderr))
+    if resp.status >= 400 {
+        fmt.printf("[Telegram Error] sendMessage falhou com HTTP %d\n", resp.status)
+        if len(resp.body) > 0 {
+            fmt.printf("Corpo: %s\n", string(resp.body))
         }
         return false
     }
@@ -132,7 +129,7 @@ telegram_post :: proc(s: ^Telegram_Channel, url: string, text: string) -> bool {
     }
 
     resp_data: SendMessage_Response
-    if json.unmarshal(stdout, &resp_data) == nil {
+    if json.unmarshal(resp.body, &resp_data) == nil {
         if resp_data.ok {
             fmt.printf("[Telegram API] Mensagem #%d enviada com sucesso.\n", resp_data.result.message_id)
             return true
@@ -182,43 +179,69 @@ telegram_send :: proc(self: rawptr, msg: agnt_types.Message) -> bool {
 telegram_poll :: proc(self: rawptr) -> (agnt_types.Message, bool) {
     s := cast(^Telegram_Channel)self
 
-    url := strings.concatenate({s.api_base, s.token, "/getUpdates"})
+    // Ainda em espera por causa de uma falha recente?
+    if s.failures > 0 && time.diff(s.next_attempt_at, time.now()) > 0 {
+        return {}, false
+    }
+
+    msg, ok := telegram_poll_once(s)
+    if ok || len(msg.content) > 0 {
+        s.failures = 0
+        return msg, ok
+    }
+
+    // Falha (ou nenhuma atualização): só conta como falha quando o poll deu
+    // errado. `poll` normal vazio não deve gerar espera artificial.
+    return msg, ok
+}
+
+// Registra uma falha e calcula quando tentar de novo.
+telegram_note_failure :: proc(s: ^Telegram_Channel) {
+    s.failures += 1
+    delay := time.Second
+    for _ in 1..<s.failures {
+        delay *= 2
+        if delay >= TELEGRAM_BACKOFF_MAX do break
+    }
+    if delay > TELEGRAM_BACKOFF_MAX do delay = TELEGRAM_BACKOFF_MAX
+
+    s.next_attempt_at = time.now()
+    s.next_attempt_at = time.time_add(s.next_attempt_at, delay)
+    fmt.printf("[Telegram] falha %d; nova tentativa em %v\n", s.failures, delay)
+}
+
+telegram_poll_once :: proc(s: ^Telegram_Channel) -> (agnt_types.Message, bool) {
+
+    url := strings.concatenate({s.api_base, s.token, "/getUpdates", fmt.tprintf("?offset=%d&timeout=30", s.offset)})
     defer delete(url)
 
-    offset_str := fmt.tprintf("%d", s.offset)
-    
-    desc := os.Process_Desc {
-        command = []string {
-            "curl", "-s", "-X", "GET", 
-            // timeout=30 no Telegram diz para ele segurar a conexão se não houver msg
-            // --max-time 35 no curl garante que o curl espere um pouco mais que o servidor
-            fmt.tprintf("%s?offset=%d&timeout=30", url, s.offset),
-            "--max-time", "35",
-        },
-    }
+    // Long polling: o Telegram segura a conexão por até 30s quando não há
+    // mensagem, então o timeout do cliente precisa ser maior que isso.
+    resp, http_err := agnt_util.http_do({
+        method  = "GET",
+        url     = url,
+        timeout = 35 * time.Second,
+    })
+    defer agnt_util.http_response_destroy(&resp)
 
-    state, stdout, stderr, err := os.process_exec(desc, context.allocator)
-    if err != nil {
-        fmt.println("[Telegram Error] Failed to execute curl for getUpdates:", err)
-        return {}, false
-    }
-    defer delete(stdout)
-    defer delete(stderr)
-
-    if state.exit_code != 0 {
-        fmt.printf("[Telegram Error] Curl getUpdates failed with code: %d\n", state.exit_code)
-        if len(stderr) > 0 {
-            fmt.printf("Stderr: %s\n", string(stderr))
-        }
+    if http_err != .None {
+        fmt.printf("[Telegram Error] Falha de rede no getUpdates: %v\n", http_err)
+        telegram_note_failure(s)
         return {}, false
     }
 
-    if len(stdout) == 0 {
+    if resp.status >= 400 {
+        fmt.printf("[Telegram Error] getUpdates falhou com HTTP %d\n", resp.status)
+        telegram_note_failure(s)
+        return {}, false
+    }
+
+    if len(resp.body) == 0 {
         return {}, false
     }
 
     resp_data: Update_Response
-    unmarshal_err := json.unmarshal(stdout, &resp_data)
+    unmarshal_err := json.unmarshal(resp.body, &resp_data)
     if unmarshal_err != nil {
         fmt.println("[Telegram Error] Failed to parse JSON from getUpdates:", unmarshal_err)
         // fmt.printf("Raw Output: %s\n", string(stdout)) // Descomente para debug pesado
@@ -226,7 +249,10 @@ telegram_poll :: proc(self: rawptr) -> (agnt_types.Message, bool) {
     }
 
     if !resp_data.ok {
-        fmt.printf("[Telegram Error] API returned ok=false (resposta: %s)\n", string(stdout)[:min(len(stdout),300)])
+        fmt.printf("[Telegram Error] API returned ok=false (resposta: %s)\n", string(resp.body)[:min(len(resp.body),300)])
+        // 409 = outro processo consumindo o mesmo bot; 401 = token inválido.
+        // Nos dois casos insistir rápido não ajuda.
+        telegram_note_failure(s)
         return {}, false
     }
 
@@ -234,13 +260,16 @@ telegram_poll :: proc(self: rawptr) -> (agnt_types.Message, bool) {
         return {}, false
     }
 
-    // Process the first available update
+    // Processa a primeira atualização disponível.
     update := resp_data.result[0]
-    s.offset = update.update_id + 1
-    telegram_save_offset(s)
     s.chat_id = update.message.chat.id
 
+    // O offset só é avançado DEPOIS de a mensagem virar `Message` válida.
+    // Antes, ele era gravado logo no início: uma atualização sem texto (ou um
+    // erro adiante) a consumia para sempre, porque o Telegram não a reenvia.
     if len(update.message.text) == 0 {
+        s.offset = update.update_id + 1
+        telegram_save_offset(s)
         return {}, false
     }
 
@@ -252,6 +281,10 @@ telegram_poll :: proc(self: rawptr) -> (agnt_types.Message, bool) {
         timestamp = time.now(),
         tool_calls = make([dynamic]agnt_types.Tool_Call),
     }
+
+    // Só consome a atualização depois de ter uma mensagem pronta.
+    s.offset = update.update_id + 1
+    telegram_save_offset(s)
 
     return msg, true
 }

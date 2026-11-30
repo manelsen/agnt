@@ -5,6 +5,8 @@ import "core:os"
 import "core:fmt"
 import "core:encoding/json"
 import "core:strings"
+import "core:time"
+import "core:strconv"
 
 // Estruturas comuns para providers que usam o padrão OpenAI/ChatCompletions
 Completion_Response :: struct {
@@ -171,4 +173,74 @@ fetch_generic_models :: proc(api_base: string, api_key: string) -> [dynamic]Prov
     }
 
     return models
+}
+
+// --- Política de retry ---
+//
+// Provedores de LLM falham de forma transitória com frequência: 429 de rate
+// limit, 502 de gateway, timeout de rede. Antes disso, qualquer uma dessas
+// derrubava o turno inteiro — o usuário perdia a mensagem e tinha de repetir.
+//
+// A regra: só retenta o que é transitório. 401/403/400 são erro de configuração
+// ou de payload; insistir só gasta tempo e polui o log.
+
+Retry_Policy :: struct {
+    max_attempts: int,           // total, incluindo a primeira
+    base_delay:   time.Duration, // 1 s
+    max_delay:    time.Duration, // 30 s
+}
+
+DEFAULT_RETRY_POLICY :: Retry_Policy {
+    max_attempts = 3,
+    base_delay   = time.Second,
+    max_delay    = 30 * time.Second,
+}
+
+// Decide se vale tentar de novo e quanto esperar.
+// `retry_after` > 0 (cabeçalho `Retry-After`, quando houver) tem precedência.
+classify_retryable :: proc(http_status: int, curl_exit: int) -> (retry: bool) {
+    switch curl_exit {
+    case 6, 7, 28, 35, 52, 56: // DNS, conexão, timeout, TLS, resposta vazia, recv
+        return true
+    case 0:
+        // Erro de HTTP.
+        return http_status == 408 || http_status == 425 || http_status == 429 || http_status >= 500
+    }
+    return false
+}
+
+// Backoff exponencial com teto. `attempt` é 1 para a primeira repetição.
+// O jitter evita que vários agentes batam no provedor no mesmo instante.
+retry_delay :: proc(policy: Retry_Policy, attempt_in: int, jitter_seed: u64) -> time.Duration {
+    attempt := attempt_in
+    if attempt < 1 do attempt = 1
+    d := policy.base_delay
+    for _ in 1..<attempt {
+        d *= 2
+        if d >= policy.max_delay do break
+    }
+    if d > policy.max_delay do d = policy.max_delay
+
+    // ±25% determinístico: o seed vem do relógio, não de estado global.
+    spread := u64(d) / 4
+    if spread > 0 {
+        offset := i64(jitter_seed % (spread * 2 + 1)) - i64(spread)
+        d = time.Duration(i64(d) + offset)
+    }
+    return d
+}
+
+// Intervalo pedido pelo servidor em `Retry-After` (só a forma em segundos).
+parse_retry_after :: proc(headers_raw: string) -> time.Duration {
+    // `curl -D` seria mais correto, mas o provider não captura headers hoje;
+    // esta função existe para quando isso mudar e já fica testada.
+    for line in strings.split_lines(headers_raw) {
+        lower := strings.to_lower(line)
+        if !strings.has_prefix(lower, "retry-after:") do continue
+        value := strings.trim_space(line[len("retry-after:"):])
+        if secs, ok := strconv.parse_int(value); ok && secs > 0 {
+            return time.Duration(secs) * time.Second
+        }
+    }
+    return 0
 }

@@ -27,8 +27,33 @@ Agent :: struct {
 // Quantas mensagens (fora do system) seguem no histórico enviado ao LLM.
 MAX_HISTORY_MESSAGES :: 40
 
+// Diretriz reinjetada a cada turno. Constante de propósito: evita uma
+// alocação por ciclo em `agent_loop`.
+MEMORY_DIRECTIVE: string : "DIRETRIZ DE MEMÓRIA: Seja proativo. Sempre que aprender um fato novo, use 'remember'. Sempre que identificar uma relação entre entidades (pessoas, lugares, conceitos), use 'connect' para mapear seu mapa mental. Não peça permissão."
+
+// Quantos ciclos de tool call um único turno pode dar. Sem teto, um modelo que
+// insiste em chamar ferramenta nunca devolve resposta final e o turno gira para
+// sempre — o usuário fica sem retorno e o processo queima CPU e tokens.
+MAX_TOOL_ITERATIONS :: 12
+
 // Descarta as mensagens mais antigas quando o histórico cresce demais,
 // evitando estourar a janela de contexto do modelo em sessões longas.
+// Libera as strings de uma mensagem que saiu do histórico. O array
+// `tool_calls` também é liberado; as strings dentro de cada `Tool_Call` foram
+// clonadas na leitura da resposta e não têm outro dono.
+free_message_strings :: proc(msg: ^agnt_types.Message) {
+    if len(msg.content) > 0 do delete(msg.content)
+    if len(msg.tool_call_id) > 0 do delete(msg.tool_call_id)
+    for tc in msg.tool_calls {
+        if len(tc.id) > 0 do delete(tc.id)
+        if len(tc.type) > 0 do delete(tc.type)
+        if len(tc.function.name) > 0 do delete(tc.function.name)
+        if len(tc.function.arguments) > 0 do delete(tc.function.arguments)
+    }
+    delete(msg.tool_calls)
+    msg^ = {}
+}
+
 trim_history :: proc(a: ^Agent) {
     msgs := a.session.messages
     if len(msgs) <= MAX_HISTORY_MESSAGES do return
@@ -44,8 +69,7 @@ trim_history :: proc(a: ^Agent) {
     for i in 0 ..< cut {
         // Todo content guardado na sessão é alocado no heap (ver comentário
         // em `agent_loop` sobre nunca guardar literais), então é seguro liberar.
-        delete(msgs[i].content)
-        delete(msgs[i].tool_calls)
+        free_message_strings(&msgs[i])
     }
     remaining := len(msgs) - cut
     copy(msgs[:remaining], msgs[cut:])
@@ -56,7 +80,10 @@ trim_history :: proc(a: ^Agent) {
 // cada iteração é preciso uma chamada explícita.
 free_extra_system :: proc(extra_system: ^[dynamic]agnt_types.Message) {
     for m in extra_system {
-        if len(m.content) > 0 do delete(m.content)
+        // `MEMORY_DIRECTIVE` é literal estático: liberar seria memória inválida.
+        if len(m.content) > 0 && raw_data(m.content) != raw_data(MEMORY_DIRECTIVE) {
+            delete(m.content)
+        }
         delete(m.tool_calls)
     }
     delete(extra_system^)
@@ -150,22 +177,34 @@ agent_loop :: proc(a: ^Agent) {
         // Adiciona a mensagem do usuário à sessão
         dbg("[Debug Agent] Adicionando msg à sessão...")
         append(&a.session.messages, msg)
+        when #config(DEBUG_MEM, false) {
+            fmt.printf("[DBG mem] antes do trim: %d msgs, RSS? (build debug)\n", len(a.session.messages))
+        }
         trim_history(a)
+        when #config(DEBUG_MEM, false) {
+            fmt.printf("[DBG mem] depois do trim: %d msgs\n", len(a.session.messages))
+        }
 
         // Loop de processamento (incluindo possíveis chamadas de ferramentas)
+        tool_rounds := 0
         for {
             // 1. Prepara mensagens de sistema temporárias
             dbg("[Debug Agent] Criando extra_system dynamic array...")
             extra_system := make([dynamic]agnt_types.Message, context.allocator)
 
             // 0. Meta-Instrução de Memória
+            //
+            // Texto constante: clonar por turno era alocação pura num laço que
+            // roda uma vez por ciclo de tool. A mensagem é liberada em
+            // `free_extra_system`, que ignora conteúdo marcado como estático.
             dbg("[Debug Agent] Adicionando memory_meta...")
             append(&extra_system, agnt_types.Message {
                 role = .System,
-                content = strings.clone("DIRETRIZ DE MEMÓRIA: Seja proativo. Sempre que aprender um fato novo, use 'remember'. Sempre que identificar uma relação entre entidades (pessoas, lugares, conceitos), use 'connect' para mapear seu mapa mental. Não peça permissão."),
+                content = MEMORY_DIRECTIVE, // estático: não liberar
                 timestamp = time.now(),
                 tool_calls = make([dynamic]agnt_types.Tool_Call),
             })
+
 
             // 1. Injeção de Instruções de Bootstrap
             if a.is_first_run {
@@ -247,6 +286,21 @@ agent_loop :: proc(a: ^Agent) {
 
             // 5. Verifica se há Tool Calls
             if len(reply.tool_calls) > 0 {
+                tool_rounds += 1
+                if tool_rounds > MAX_TOOL_ITERATIONS {
+                    fmt.printf("[Core] Limite de %d ciclos de tools atingido; encerrando o turno.\n", MAX_TOOL_ITERATIONS)
+                    a.channel.send(a.channel.data, agnt_types.Message{
+                        role = .Assistant,
+                        content = strings.clone(fmt.tprintf(
+                            "Parei após %d ciclos de ferramentas sem chegar a uma resposta final. " +
+                            "O histórico foi mantido: peça a continuação ou reformule o pedido.",
+                            MAX_TOOL_ITERATIONS)),
+                        timestamp = time.now(),
+                        tool_calls = make([dynamic]agnt_types.Tool_Call),
+                    })
+                    break
+                }
+
                 fmt.printf("[Core] IA solicitou %d tool calls.\n", len(reply.tool_calls))
                 append(&a.session.messages, reply)
 
