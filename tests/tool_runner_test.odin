@@ -81,9 +81,9 @@ test_tool_runner_preserva_ordem :: proc(t: ^testing.T) {
 	slow := Fake_Data{race = &race, sleep_ms = 120, lock = &shared}
 	mid := Fake_Data{race = &race, sleep_ms = 60, lock = &shared}
 	fast := Fake_Data{race = &race, sleep_ms = 10, lock = &shared}
-	defer { for s in slow.seen do delete(s); delete(slow.seen)
-	         for s in mid.seen do delete(s); delete(mid.seen)
-	         for s in fast.seen do delete(s); delete(fast.seen) }
+	// `seen` guarda o argumento RECEBIDO, que o teste passou como literal:
+	// não veio do alocador, então `delete` nele é bad free. Só o array é nosso.
+	defer { delete(slow.seen); delete(mid.seen); delete(fast.seen) }
 
 	tools := []agnt_ports.Tool {
 		make_fake_tool("lento", &slow),
@@ -100,10 +100,9 @@ test_tool_runner_preserva_ordem :: proc(t: ^testing.T) {
 	outcomes := agnt_core.run_tool_calls(calls, tools)
 	elapsed := time.since(start)
 	defer {
-		for o in outcomes {
-			if len(o.result.output) > 0 do delete(o.result.output)
-			if len(o.result.error) > 0 do delete(o.result.error)
-		}
+		// `output`/`error` vêm do `fake_exec` e são literais ("primeiro!"):
+		// não são alocação do runner. O que é nosso é o array `outcomes`.
+		_ = outcomes
 		delete(outcomes)
 	}
 
@@ -139,10 +138,9 @@ test_tool_runner_mesmo_recurso_serializa :: proc(t: ^testing.T) {
 
 	outcomes := agnt_core.run_tool_calls(calls, tools)
 	defer {
-		for o in outcomes {
-			if len(o.result.output) > 0 do delete(o.result.output)
-			if len(o.result.error) > 0 do delete(o.result.error)
-		}
+		// `output`/`error` vêm do `fake_exec` e são literais ("primeiro!"):
+		// não são alocação do runner. O que é nosso é o array `outcomes`.
+		_ = outcomes
 		delete(outcomes)
 	}
 
@@ -172,10 +170,9 @@ test_tool_runner_recursos_diferentes_paralelizam :: proc(t: ^testing.T) {
 	outcomes := agnt_core.run_tool_calls(calls, tools)
 	elapsed := time.since(start)
 	defer {
-		for o in outcomes {
-			if len(o.result.output) > 0 do delete(o.result.output)
-			if len(o.result.error) > 0 do delete(o.result.error)
-		}
+		// `output`/`error` vêm do `fake_exec` e são literais ("primeiro!"):
+		// não são alocação do runner. O que é nosso é o array `outcomes`.
+		_ = outcomes
 		delete(outcomes)
 	}
 
@@ -195,10 +192,9 @@ test_tool_runner_tool_inexistente :: proc(t: ^testing.T) {
 
 	outcomes := agnt_core.run_tool_calls(calls, tools)
 	defer {
-		for o in outcomes {
-			if len(o.result.output) > 0 do delete(o.result.output)
-			if len(o.result.error) > 0 do delete(o.result.error)
-		}
+		// `output`/`error` vêm do `fake_exec` e são literais ("primeiro!"):
+		// não são alocação do runner. O que é nosso é o array `outcomes`.
+		_ = outcomes
 		delete(outcomes)
 	}
 
@@ -280,10 +276,9 @@ test_runner_trunca_saida_de_tool :: proc(t: ^testing.T) {
 
 	outcomes := agnt_core.run_tool_calls(calls, tools)
 	defer {
-		for o in outcomes {
-			if len(o.result.output) > 0 do delete(o.result.output)
-			if len(o.result.error) > 0 do delete(o.result.error)
-		}
+		// `output`/`error` vêm do `fake_exec` e são literais ("primeiro!"):
+		// não são alocação do runner. O que é nosso é o array `outcomes`.
+		_ = outcomes
 		delete(outcomes)
 	}
 

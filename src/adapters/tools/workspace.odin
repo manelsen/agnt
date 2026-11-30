@@ -168,7 +168,7 @@ list_files_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_Resu
     if len(args.path) > 0 {
         resolved, resolved_ok, reason := workspace_resolve(data.workspace_path, args.path)
         if !resolved_ok {
-            return {false, "", fmt.tprintf("Erro: %s", reason)}
+            return {false, "", fmt.aprintf("Erro: %s", reason)}
         }
         target = resolved
         target_owned = true
@@ -176,7 +176,7 @@ list_files_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_Resu
 
     handle, err := os.open(target)
     if err != nil {
-        return {false, "", fmt.tprintf("Erro ao abrir workspace: %v", err)}
+        return {false, "", fmt.aprintf("Erro ao abrir workspace: %v", err)}
     }
     defer os.close(handle)
 
@@ -214,7 +214,7 @@ read_file_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_Resul
 
     full_path, resolved, reason := workspace_resolve(data.workspace_path, args.path)
     if !resolved {
-        return {false, "", fmt.tprintf("Erro: %s", reason)}
+        return {false, "", fmt.aprintf("Erro: %s", reason)}
     }
     defer delete(full_path)
 
@@ -239,7 +239,7 @@ write_file_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_Resu
 
     full_path, resolved, reason := workspace_resolve(data.workspace_path, args.path)
     if !resolved {
-        return {false, "", fmt.tprintf("Erro: %s", reason)}
+        return {false, "", fmt.aprintf("Erro: %s", reason)}
     }
     defer delete(full_path)
 
@@ -249,7 +249,7 @@ write_file_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_Resu
     }
 
     if err := os.write_entire_file(full_path, transmute([]byte)args.content); err != nil {
-        return {false, "", fmt.tprintf("Erro ao escrever arquivo: %v", err)}
+        return {false, "", fmt.aprintf("Erro ao escrever arquivo: %v", err)}
     }
 
     return {true, strings.clone(fmt.tprintf("Arquivo '%s' escrito com sucesso.", args.path)), ""}

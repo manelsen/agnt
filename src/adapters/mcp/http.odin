@@ -116,19 +116,26 @@ http_request :: proc(req: Http_Request) -> (resp: Http_Response, ok: bool) {
 
     resp.status = raw.status
     resp.body = strings.clone(string(raw.body))
-    delete(raw.body)
+    // NÃO liberar `raw.body` aqui: o `defer` acima já chama
+    // `http_response_destroy(&raw)`, que faz exatamente isso. Fazer os dois é
+    // double free — o leak detector do `odin test` acusava "bad free" em
+    // `http_client.odin:75` nas 5 suítes que passam por este caminho.
 
     // Os headers chegam como lista; o resto do adaptador espera um map com
     // nomes em minúsculas (é assim que `Mcp-Session-Id` e `WWW-Authenticate`
     // são consultados).
     resp.headers = make(map[string]string)
     for h in raw.headers {
-        name := strings.to_lower(h.name)
+        // `to_lower` sem allocator devolve o original quando não há maiúsculas;
+        // então clonar SEMPRE e liberar o clone do nome que já estava no map.
+        // Antes, a versão sem `has` mantinha o `to_lower` e o vazava na
+        // sobrescrita (o leak detector contava até 47 ocorrências de 14 B).
+        lowered := strings.to_lower(h.name)
+        name := strings.clone(lowered)
+        if lowered != h.name do delete(lowered)
         if existing, has := resp.headers[name]; has {
             delete(existing)
             delete(name)
-        } else {
-            name = strings.clone(name)
         }
         resp.headers[name] = strings.clone(h.value)
     }

@@ -117,7 +117,16 @@ save_tokens :: proc(server_name: string, tokens: ^OAuth_Tokens) -> bool {
     if servers_obj == nil do servers_obj = make(json.Object)
     defer delete(servers_obj)
 
+    // A chave e o valor de um map NÃO são liberados por `delete(entry)`:
+    // `delete` num map só devolve a tabela. Cada entrada precisa destruir a
+    // própria chave e o próprio valor — era o que o leak detector acusava
+    // nas linhas seguintes (34 a 44 bytes por campo).
     entry := make(json.Object)
+    defer delete(entry)
+    defer for k, v in entry {
+        delete(k)
+        value_destroy(v)
+    }
     entry[strings.clone("access_token")] = json.String(strings.clone(tokens.access_token))
     if len(tokens.refresh_token) > 0 do entry[strings.clone("refresh_token")] = json.String(strings.clone(tokens.refresh_token))
     if len(tokens.token_type) > 0 do entry[strings.clone("token_type")] = json.String(strings.clone(tokens.token_type))
@@ -128,11 +137,14 @@ save_tokens :: proc(server_name: string, tokens: ^OAuth_Tokens) -> bool {
     if len(tokens.resource) > 0 do entry[strings.clone("resource")] = json.String(strings.clone(tokens.resource))
     if tokens.expires_at > 0 do entry[strings.clone("expires_at")] = json.Integer(tokens.expires_at)
 
-    // Substitui a entrada anterior, se houver.
+    // Substitui a entrada anterior, se houver. A chave vem DEPOIS do valor:
+    // `value_destroy` só mexe no valor, e `take_key` libera a chave antiga.
     if previous, had := servers_obj[server_name]; had {
         value_destroy(previous)
         take_key(&servers_obj, server_name)
     }
+    // A chave nova do map é liberada só quando `servers_obj` for destruído;
+    // `delete(servers_obj)` sozinho não libera chaves nem valores.
     servers_obj[strings.clone(server_name)] = json.Value(entry)
 
     root_obj[strings.clone("servers")] = json.Value(servers_obj)
@@ -281,7 +293,11 @@ oauth_authorize :: proc(server_name: string, server_url: string, fallback_client
     append(&auth_params, ..auth_params_init)
     if len(scope) > 0 do append(&auth_params, [2]string{"scope", scope})
 
-    auth_url := fmt.tprintf("%s?%s", meta.authorization_endpoint, form_urlencode(auth_params[:]))
+    // `tprintf` usa o TEMP allocator: `delete` nele é bad free (era o que o
+    // leak detector acusava 2x nesta linha). `aprintf` devolve memória do heap.
+    encoded := form_urlencode(auth_params[:])
+    defer delete(encoded)
+    auth_url := fmt.aprintf("%s?%s", meta.authorization_endpoint, encoded)
     defer delete(auth_url)
 
     // Listener primeiro, navegador depois: o redirect chega na hora.

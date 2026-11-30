@@ -237,6 +237,8 @@ mock_stop :: proc(th: ^thread.Thread, s: ^Mock_Server) {
         thread.join(th)
         thread.destroy(th)
     }
+    // `mock_start` faz `new(Mock_Server)`; sem isto cada teste vazava 72 B.
+    if s != nil do free(s)
 }
 
 // --- requisições de verdade ---
@@ -253,11 +255,13 @@ test_http_get_simples :: proc(t: ^testing.T) {
     if s == nil do return
     defer mock_stop(th, s)
 
-    url := strings.concatenate({"http://127.0.0.1:", agnt_util.int_to_string(port), "/ok"})
+    port_str := agnt_util.int_to_string(port)
+    defer delete(port_str)
+    url := strings.concatenate({"http://127.0.0.1:", port_str, "/ok"})
     defer delete(url)
 
     resp, err := agnt_util.http_do({method = "GET", url = url})
-    defer delete(resp.body)
+    defer agnt_util.http_response_destroy(&resp)
 
     testing.expect_value(t, err, agnt_util.Http_Error.None)
     testing.expect_value(t, resp.status, 200)
@@ -280,7 +284,9 @@ test_http_post_com_corpo :: proc(t: ^testing.T) {
     if s == nil do return
     defer mock_stop(th, s)
 
-    url := strings.concatenate({"http://127.0.0.1:", agnt_util.int_to_string(port), "/v1"})
+    port_str := agnt_util.int_to_string(port)
+    defer delete(port_str)
+    url := strings.concatenate({"http://127.0.0.1:", port_str, "/v1"})
     defer delete(url)
 
     payload := `{"model":"x","messages":[{"role":"user","content":"oi"}]}`
@@ -293,7 +299,7 @@ test_http_post_com_corpo :: proc(t: ^testing.T) {
         headers = headers,
         body = payload,
     })
-    defer delete(resp.body)
+    defer agnt_util.http_response_destroy(&resp)
 
     testing.expect_value(t, err, agnt_util.Http_Error.None)
     testing.expect_value(t, resp.status, 200)
@@ -319,11 +325,13 @@ test_http_chunked :: proc(t: ^testing.T) {
     if s == nil do return
     defer mock_stop(th, s)
 
-    url := strings.concatenate({"http://127.0.0.1:", agnt_util.int_to_string(port), "/chunk"})
+    port_str := agnt_util.int_to_string(port)
+    defer delete(port_str)
+    url := strings.concatenate({"http://127.0.0.1:", port_str, "/chunk"})
     defer delete(url)
 
     resp, err := agnt_util.http_do({method = "GET", url = url})
-    defer delete(resp.body)
+    defer agnt_util.http_response_destroy(&resp)
 
     testing.expect_value(t, err, agnt_util.Http_Error.None)
     testing.expect_value(t, string(resp.body), "hello mundo")
@@ -342,11 +350,13 @@ test_http_sem_content_length :: proc(t: ^testing.T) {
     if s == nil do return
     defer mock_stop(th, s)
 
-    url := strings.concatenate({"http://127.0.0.1:", agnt_util.int_to_string(port), "/stream"})
+    port_str := agnt_util.int_to_string(port)
+    defer delete(port_str)
+    url := strings.concatenate({"http://127.0.0.1:", port_str, "/stream"})
     defer delete(url)
 
     resp, err := agnt_util.http_do({method = "GET", url = url})
-    defer delete(resp.body)
+    defer agnt_util.http_response_destroy(&resp)
 
     testing.expect_value(t, err, agnt_util.Http_Error.None)
     testing.expect_value(t, string(resp.body), "ate-o-fim")
@@ -365,11 +375,13 @@ test_http_redirect :: proc(t: ^testing.T) {
     if s == nil do return
     defer mock_stop(th, s)
 
-    url := strings.concatenate({"http://127.0.0.1:", agnt_util.int_to_string(port), "/de"})
+    port_str := agnt_util.int_to_string(port)
+    defer delete(port_str)
+    url := strings.concatenate({"http://127.0.0.1:", port_str, "/de"})
     defer delete(url)
 
     resp, err := agnt_util.http_do({method = "GET", url = url})
-    defer delete(resp.body)
+    defer agnt_util.http_response_destroy(&resp)
 
     testing.expect_value(t, err, agnt_util.Http_Error.None)
     testing.expect_value(t, resp.status, 200)
@@ -390,11 +402,13 @@ test_http_erro_do_servidor_nao_e_erro_de_rede :: proc(t: ^testing.T) {
     if s == nil do return
     defer mock_stop(th, s)
 
-    url := strings.concatenate({"http://127.0.0.1:", agnt_util.int_to_string(port), "/err"})
+    port_str := agnt_util.int_to_string(port)
+    defer delete(port_str)
+    url := strings.concatenate({"http://127.0.0.1:", port_str, "/err"})
     defer delete(url)
 
     resp, err := agnt_util.http_do({method = "GET", url = url})
-    defer delete(resp.body)
+    defer agnt_util.http_response_destroy(&resp)
 
     testing.expect_value(t, err, agnt_util.Http_Error.None)
     testing.expect_value(t, resp.status, 401)
@@ -409,7 +423,9 @@ test_http_conexao_recusada :: proc(t: ^testing.T) {
     bound, _ := net.bound_endpoint(sock)
     net.close(sock)
 
-    url := strings.concatenate({"http://127.0.0.1:", agnt_util.int_to_string(bound.port), "/x"})
+    port_str := agnt_util.int_to_string(bound.port)
+    defer delete(port_str)
+    url := strings.concatenate({"http://127.0.0.1:", port_str, "/x"})
     defer delete(url)
 
     _, err := agnt_util.http_do({method = "GET", url = url, timeout = 2 * time.Second})
@@ -438,7 +454,9 @@ test_http_streaming_nao_acumula :: proc(t: ^testing.T) {
     if s == nil do return
     defer mock_stop(th, s)
 
-    url := strings.concatenate({"http://127.0.0.1:", agnt_util.int_to_string(port), "/s"})
+    port_str := agnt_util.int_to_string(port)
+    defer delete(port_str)
+    url := strings.concatenate({"http://127.0.0.1:", port_str, "/s"})
     defer delete(url)
 
     State :: struct {

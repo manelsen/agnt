@@ -40,7 +40,9 @@ setup_ws :: proc(t: ^testing.T) -> (root: string, ok: bool) {
 
 ws_teardown :: proc(root: string) {
     _ = os.remove_all(root)
-    delete(root)
+    // `root` vem de `fmt.tprintf`, que usa o TEMP allocator: não é memória do
+    // heap e `delete` nela é "bad free" (o leak detector do `odin test`
+    // apontava as 8 ocorrências como bad free, não como vazamento).
 }
 
 @(test)
@@ -64,8 +66,10 @@ test_workspace_resolve_bloqueia_escapadas :: proc(t: ^testing.T) {
         testing.expectf(t, !ok, "deveria rejeitar %q", requested)
         testing.expectf(t, len(reason) > 0, "rejeição sem motivo: %q", requested)
         testing.expectf(t, len(path) == 0, "rejeitou mas devolveu caminho: %q", requested)
-        delete(path)
-        delete(reason)
+        // `path` é sempre "" e `reason` é literal: nenhum dos dois veio do
+        // alocador, e `delete` neles é "bad free" (era o que o leak detector
+        // acusava em 7 linhas deste laço).
+        _ = path
     }
 }
 
@@ -117,7 +121,8 @@ test_workspace_symlink_para_fora_bloqueia :: proc(t: ^testing.T) {
     path, allowed, reason := tools.workspace_resolve(root, "escape/passwd")
     testing.expectf(t, !allowed, "symlink para fora deveria ser rejeitado (motivo: %s)", reason)
     delete(path)
-    delete(reason)
+    // `reason` é literal de `workspace_resolve` quando a rejeição vem antes de
+    // qualquer alocação: não liberar.
 }
 
 @(test)
@@ -133,7 +138,8 @@ test_workspace_symlink_interno_permitido :: proc(t: ^testing.T) {
     path, allowed, reason := tools.workspace_resolve(root, "atalho/arquivo.txt")
     testing.expectf(t, allowed, "symlink interno deveria ser permitido (motivo: %s)", reason)
     delete(path)
-    delete(reason)
+    // `reason` é literal de `workspace_resolve` quando a rejeição vem antes de
+    // qualquer alocação: não liberar.
 }
 
 @(test)
@@ -144,7 +150,10 @@ test_tool_read_file_nao_escapa :: proc(t: ^testing.T) {
 
     workspace_tools := tools.make_workspace_tools(root)
     defer {
-        for tool in workspace_tools do free(tool.data)
+        // `make_workspace_tools` cria UM `Workspace_Tool_Data` e o compartilha
+        // entre todos os tools: liberar por tool é double free (o leak
+        // detector apontava 2 bad frees por teste). Libera uma vez.
+        if len(workspace_tools) > 0 do free(workspace_tools[0].data)
         delete(workspace_tools)
     }
 
@@ -179,7 +188,10 @@ test_tool_write_file_nao_escapa :: proc(t: ^testing.T) {
 
     workspace_tools := tools.make_workspace_tools(root)
     defer {
-        for tool in workspace_tools do free(tool.data)
+        // `make_workspace_tools` cria UM `Workspace_Tool_Data` e o compartilha
+        // entre todos os tools: liberar por tool é double free (o leak
+        // detector apontava 2 bad frees por teste). Libera uma vez.
+        if len(workspace_tools) > 0 do free(workspace_tools[0].data)
         delete(workspace_tools)
     }
 

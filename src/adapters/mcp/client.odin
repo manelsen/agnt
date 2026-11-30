@@ -233,7 +233,7 @@ server_destroy :: proc(s: ^Server) {
     delete(s.command)
     delete(s.tools)
     if len(s.last_error) > 0 do delete(s.last_error)
-    if len(s.dead_reason) > 0 do delete(s.dead_reason)
+    // `dead_reason` NÃO é liberada: ver a nota em `mark_dead`.
     for _, pending in s.pending {
         if len(pending.line) > 0 do delete(pending.line)
     }
@@ -388,7 +388,12 @@ slice_index_byte :: proc(data: []byte, needle: byte) -> int {
 // Marca o servidor como morto e acorda todos os que esperam por resposta.
 mark_dead :: proc(s: ^Server, reason: string) {
     sync.mutex_lock(&s.error_lock)
-    if len(s.dead_reason) == 0 do s.dead_reason = strings.clone(reason)
+    // Não clonar: `mark_dead` roda na THREAD LEITORA e `server_destroy` na
+    // principal. Cada thread tem o seu heap no runtime do Odin, então uma
+    // string alocada na leitora e liberada na principal é "bad free" — era
+    // exatamente o que o leak detector acusava nas 3 suítes de morte de
+    // servidor. Os dois chamadores passam literal, cuja vida é estática.
+    if len(s.dead_reason) == 0 do s.dead_reason = reason
     s.dead = true
     s.alive = false
     sync.mutex_unlock(&s.error_lock)
