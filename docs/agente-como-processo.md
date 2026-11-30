@@ -201,3 +201,94 @@ curl -X POST -H "X-Agnt-Token: $AGNT_HOOK_TOKEN" \
 
 Se o agente roda como serviço systemd, ponha `AGNT_HOOK_TOKEN` em
 `~/.agnt/config/.env` (`EnvironmentFile` já está no unit).
+
+---
+
+# Rodada 29 — o que a execução desmentiu
+
+A rodada 28 entregou o desenho. Ao **executar**, apareceram quatro defeitos que
+nenhum teste daquela rodada pegava — e um deles era grave: a resposta de uma
+tarefa agendada sumia.
+
+Binário: **1.264.160 B** (era 1.259.832 B). Suíte: **178 testes** (eram 170) e
+**7,6 s** (era 66 s).
+
+## 1. Resposta de tarefa agendada engolida (grave)
+
+`agnt_util.stream_displayed` é uma flag **global** com semântica de "o texto já
+saiu na tela; o canal não precisa imprimir de novo". O `send` do CLI a consumia
+(`take_stream_displayed`) sem verificar se **ele** havia exibido o streaming.
+
+Em modo daemon (sem ninguém no terminal), quem envia primeiro é a agenda. O CLI
+consumia a flag, imprimia linha em branco e a resposta do turno agendado
+desaparecia — depois de o turno ter rodado e os tokens terem sido gastos.
+
+```
+# antes da correção
+[Agenda] disparando 'r'
+                                    <- a resposta existia e não saía
+```
+
+**Correção:** `make_cli_channel(prompt, shows_streaming)`; o CLI só consome a
+flag quando é ele quem streamou. Teste de regressão:
+`test_cli_send_consumes_stream_flag_only_when_it_streamed`.
+
+## 2. `bad free` por troca de dono entre threads
+
+A thread leitora (entrada do usuário) roda com `runtime.default_context()`, ou
+seja, com **alocador diferente** do processo. Mensagem alocada nela e liberada no
+laço é o mesmo defeito que o runner pega como `bad free` — e, em produção,
+quebraria com alocador com estado (arena/`tracking_allocator`).
+
+Medido, não deduzido (`tests/allocator_thread_test.odin`):
+
+```
+[teste] alocador do teste:      proc=…0x5572E2DA3500 data=0x5572FFECE418
+[teste] alocador da thread:     proc=…0x5572E2D475A0 data=0x0
+```
+
+**Correção:** `start_inherited_thread` cria a thread com `init_context = context`,
+herdando o alocador do processo. Vale para a leitora, o log e o webhook.
+
+## 3. Filas: pressão de volta em vez de descarte
+
+A fila de entrada (16) **descartava** mensagem quando cheia, e a leitora girava
+sem dormir num canal "falante" como o Telegram (log de "Fila cheia" em rajada,
+visível na execução). Agora a leitora confere espaço **antes** de chamar `poll`
+(um produtor, um consumidor: não se perde nada), dorme 200 ms sob pressão e
+avisa uma vez só.
+
+## 4. Vazamentos e threads órfãs
+
+- `schedule_job_due` aloca o motivo do pulo para o chamador; o canal não liberava
+  — e a agenda é conferida a cada segundo.
+- `destroy` do canal fazia `free(s)` sem liberar `state_root`, fila e jobs, e
+  **não esperava as threads**: uma leitora viva seguiria chamando `poll` num canal
+  já liberado.
+- O log da resposta ganhou `flush` no encerramento (até 2 s): sem ele, a última
+  resposta da agenda se perdia ao sair.
+
+Também: `have_fallback` passou a olhar `poll != nil` (canal sem estado próprio e
+`data == nil` era tratado como "sem canal"), e o aviso de `at_hhmm` inválido
+deixou de repetir a cada gravação da agenda (`schedule_load_with(…, warn=false)`).
+
+## Provas novas com o binário
+
+| O que | Como | Resultado |
+|---|---|---|
+| R1 restart com provedor **real** | servidor HTTP local + `agent_loop` em dois "processos" (`tests/session_restart_test.odin`) | payload do 2º turno traz a conversa do 1º |
+| R2 `kill -9` no meio do turno | `kill -9` no disparo, reinício | tarefa **não** repete: `last_run_unix` já estava gravado |
+| R1 rabo inválido no boot | `session.json` com `assistant(2 tool_calls)` e só 1 resultado | `[Sessão] 2 mensagem(ns) incompleta(s) descartada(s) na carga.` |
+| R3 porta ocupada | `bind` prévio na 33419 | `não consegui abrir … (Address_In_Use); seguindo sem gatilho.` |
+| R3 header/token | `curl` com header no meio da lista, `bearer` minúsculo, 1 char errado | `202`, `202`, `401` |
+| R2 entrada inválida | `at_hhmm: "25:99"` | aviso **uma vez**, as outras entradas rodam |
+| R4 daemon | tarefa agendada sem canal de gente | `[Resposta] …` no log (antes: sumia) |
+
+## O que continua sem prova
+
+- **`kill -9` no meio da escrita do `session.json`**: a escrita atômica
+  (temporário + `rename`) é o argumento; não houve teste de interrupção no
+  instante exato.
+- **`at_hhmm` virando o minuto** com fuso de verdade: o sandbox é `Etc/UTC` e o
+  teste esperaria até 24 h.
+- **Telegram real**: a leitora e o `poll` remoto não foram exercitados com bot.

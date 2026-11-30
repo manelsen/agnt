@@ -48,18 +48,27 @@ tz_warned: bool
 
 // Mesmo dia local entre dois instantes (compara ano/mês/dia no fuso local).
 same_local_day :: proc(a_unix: i64, b_unix: i64) -> bool {
-    region, region_ok := schedule_local_region()
-    da, ok_a := time.time_to_datetime(time.unix(a_unix, 0))
-    db, ok_b := time.time_to_datetime(time.unix(b_unix, 0))
-    if !ok_a || !ok_b do return false
-    if region_ok {
-        la, ca := timezone.datetime_to_tz(da, region)
-        lb, cb := timezone.datetime_to_tz(db, region)
-        if ca && cb {
-            return la.year == lb.year && la.month == lb.month && la.day == lb.day
+    if da, ok_a := local_datetime(a_unix); ok_a {
+        if db, ok_b := local_datetime(b_unix); ok_b {
+            return da.year == db.year && da.month == db.month && da.day == db.day
         }
     }
-    return da.year == db.year && da.month == db.month && da.day == db.day
+    return false
+}
+
+// Data/hora no fuso local, ou UTC quando o fuso não está disponível.
+//
+// Três chamadas separadas a `datetime_to_tz` (dia, hora, minuto) custam três
+// conversões; uma só, devolvendo o `DateTime` convertido, custa uma.
+local_datetime :: proc(unix_seconds: i64) -> (dt: datetime.DateTime, ok: bool) {
+    base, base_ok := time.time_to_datetime(time.unix(unix_seconds, 0))
+    if !base_ok do return {}, false
+    if region, region_ok := schedule_local_region(); region_ok {
+        if local, converted := timezone.datetime_to_tz(base, region); converted {
+            return local, true
+        }
+    }
+    return base, true
 }
 
 schedule_path :: proc(state_root: string, allocator := context.allocator) -> string {
@@ -87,6 +96,13 @@ format_hhmm :: proc(minute_of_day: int) -> string {
 // **pulada com aviso**, não derruba as outras: um `at_hhmm` mal digitado não pode
 // fazer o agente subir sem agenda nenhuma.
 schedule_load :: proc(state_root: string) -> []Schedule_Job {
+    return schedule_load_with(state_root, true)
+}
+
+// `warn = false` para quem recarrega a agenda por conta própria (marcar como
+// executada grava e relê): sem isso, uma entrada inválida imprimia o mesmo aviso
+// a cada gravação, e o aviso deixava de significar "aconteceu agora".
+schedule_load_with :: proc(state_root: string, warn: bool) -> []Schedule_Job {
     jobs := make([dynamic]Schedule_Job)
     if len(state_root) == 0 do return jobs[:]
 
@@ -97,7 +113,7 @@ schedule_load :: proc(state_root: string) -> []Schedule_Job {
 
     root, parse_err := json.parse(data, json.DEFAULT_SPECIFICATION, true)
     if parse_err != nil {
-        fmt.printf("[Agenda] %s inválido (%v); agenda vazia.\n", path, parse_err)
+        if warn do fmt.printf("[Agenda] %s inválido (%v); agenda vazia.\n", path, parse_err)
         return jobs[:]
     }
     defer json.destroy_value(root)
@@ -136,7 +152,7 @@ schedule_load :: proc(state_root: string) -> []Schedule_Job {
                 if minute, ok := parse_hhmm(s); ok {
                     job.at_hhmm = minute
                 } else {
-                    fmt.printf("[Agenda] '%s': at_hhmm %q inválido (esperado HH:MM); entrada pulada.\n", job.id, s)
+                    if warn do fmt.printf("[Agenda] '%s': at_hhmm %q inválido (esperado HH:MM); entrada pulada.\n", job.id, s)
                     schedule_job_destroy(&job)
                     continue
                 }
@@ -211,17 +227,10 @@ schedule_local_region :: proc() -> (tz_region: ^datetime.TZ_Region, ok: bool) {
 // Minutos desde a meia-noite na hora LOCAL. Sem fuso disponível, devolve UTC e
 // o chamador registra uma vez (ver `minute_of_day_local_ok`).
 minute_of_day_local :: proc(now: time.Time) -> (minutes: int, ok: bool) {
-    region, region_ok := schedule_local_region()
-    if !region_ok {
-        dt, dt_ok := time.time_to_datetime(now)
-        if !dt_ok do return 0, false
-        return int(dt.hour) * 60 + int(dt.minute), false
-    }
-    dt, dt_ok := time.time_to_datetime(now)
-    if !dt_ok do return 0, false
-    local, converted := timezone.datetime_to_tz(dt, region)
+    _, region_ok := schedule_local_region()
+    local, converted := local_datetime(time.to_unix_seconds(now))
     if !converted do return 0, false
-    return int(local.hour) * 60 + int(local.minute), true
+    return int(local.hour) * 60 + int(local.minute), region_ok
 }
 
 // Decide se o job está vencido.
@@ -290,7 +299,7 @@ schedule_job_due :: proc(
 schedule_mark_ran :: proc(state_root: string, job_id: string, when_unix: i64) -> bool {
     if len(state_root) == 0 do return false
 
-    jobs := schedule_load(state_root)
+    jobs := schedule_load_with(state_root, false)
     defer schedule_destroy(jobs)
 
     for i in 0 ..< len(jobs) {
