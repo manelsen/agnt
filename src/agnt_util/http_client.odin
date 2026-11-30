@@ -18,7 +18,6 @@ package agnt_util
 // verdade e nenhum é necessário hoje.
 
 import "core:c"
-import "core:mem"
 import "core:net"
 import "core:strings"
 import "core:time"
@@ -249,6 +248,8 @@ conn_open :: proc(u: Url, timeout_in: time.Duration) -> (c: Conn, err: Http_Erro
 			net.close(sock)
 			return {}, .Tls_Unavailable
 		}
+		// Um cstring só, compartilhado entre SNI e verificação de nome.
+		host_c := strings.clone_to_cstring(u.host, context.temp_allocator)
 		lib := &ssl_state.lib
 		meth := lib.TLS_client_method()
 		ctx := lib.SSL_CTX_new(meth)
@@ -267,15 +268,29 @@ conn_open :: proc(u: Url, timeout_in: time.Duration) -> (c: Conn, err: Http_Erro
 			net.close(sock)
 			return {}, .Tls_Handshake
 		}
-		// SNI: sem isto, servidores com vários hosts no mesmo IP (a maioria dos
-		// CDNs) devolvem o certificado errado.
-		sni_arena: mem.Arena
-		mem.arena_init(&sni_arena, make([]byte, 512))
-		defer {
-			mem.arena_free_all(&sni_arena)
-			delete(sni_arena.data)
+		// --- verificação do NOME no certificado ---
+		//
+		// `SSL_VERIFY_PEER` confirma só que o certificado foi assinado por uma
+		// CA confiável e não está expirado. NÃO confirma que ele é do host
+		// pedido: qualquer CA do sistema vale para qualquer domínio. Sem esta
+		// checagem, um proxy com CA corporativa instala um certificado emitido
+		// para `outro.dominio` e a conexão passa — comprovado antes da
+		// correção (`verify_result=0` com certificado de outro nome).
+		//
+		// É obrigatória, não opcional: sem os símbolos, o handshake falha em vez
+		// de degradar para "confia em qualquer certificado".
+		param := lib.SSL_get0_param(ssl)
+		// Qualquer falha daqui em diante libera ssl, ctx e socket.
+		if param == nil || lib.X509_VERIFY_PARAM_set1_host(param, host_c, 0) != 1 {
+			lib.SSL_free(ssl)
+			lib.SSL_CTX_free(ctx)
+			net.close(sock)
+			return {}, .Tls_Handshake
 		}
-		host_c := strings.clone_to_cstring(u.host, mem.arena_allocator(&sni_arena))
+		lib.X509_VERIFY_PARAM_set_hostflags(param, X509_V_FLAG_NO_PARTIAL_WILDCARDS)
+
+		// SNI: sem isto, servidores com vários hosts no mesmo IP (a maioria dos
+		// CDNs) devolvem o certificado errado. Reusa o mesmo cstring.
 		lib.SSL_ctrl(ssl, SSL_CTRL_SET_TLSEXT_HOSTNAME, TLSEXT_NAMETYPE_host_name, rawptr(host_c))
 
 		fd := c_int(int(sock))

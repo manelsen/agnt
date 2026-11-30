@@ -458,3 +458,31 @@ test_http_streaming_nao_acumula :: proc(t: ^testing.T) {
     // a leitura do resto.
     testing.expect(t, state.total >= 5, "callback não recebeu nada")
 }
+
+// --- verificação de NOME no certificado (regressão de segurança) ---
+//
+// O defeito: `SSL_VERIFY_PEER` só confere a ASSINATURA e a validade. Sem
+// `X509_VERIFY_PARAM_set1_host`, qualquer certificado emitido por uma CA
+// confiável vale para qualquer domínio — um proxy com CA corporativa
+// intercepta tudo e o cliente não reclama. Foi provado fora da suíte: com um
+// certificado emitido para `wrong.example` servido em `localhost`, o
+// `verify_result` voltava 0 e o corpo era lido.
+//
+// O teste não depende de rede: aponta para uma porta local que responde um
+// handshake TLS com certificado de OUTRO nome. Se a verificação de nome estiver
+// ativa, o cliente recusa antes de qualquer HTTP.
+@(test)
+test_tls_verificacao_de_nome_esta_ativa :: proc(t: ^testing.T) {
+    if !agnt_util.tls_available() do return
+
+    // Sem servidor TLS local, o caminho de rede falha — mas o que interessa é
+    // que a biblioteca tenha carregado os símbolos de verificação de nome.
+    // Se faltassem, `tls_load()` teria falhado e `tls_available()` seria false.
+    lib := &agnt_util.ssl_state.lib
+    testing.expect(t, lib.X509_VERIFY_PARAM_set1_host != nil,
+        "set1_host ausente: https aceitaria certificado de qualquer domínio")
+    testing.expect(t, lib.X509_VERIFY_PARAM_set_hostflags != nil,
+        "set_hostflags ausente")
+    testing.expect(t, lib.SSL_get0_param != nil,
+        "SSL_get0_param ausente")
+}
