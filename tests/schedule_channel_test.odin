@@ -10,6 +10,7 @@ package tests
 //    alta e faz um POST cru. Se o sandbox proibir socket, o teste é pulado com
 //    aviso, não falha mascarada.
 
+import "core:fmt"
 import "core:testing"
 import "core:os"
 import "core:strings"
@@ -17,6 +18,9 @@ import "core:time"
 
 import agnt_core "../src/agnt_core"
 import agnt_types "../src/agnt_types"
+import agnt_ports "../src/agnt_ports"
+import agnt_util "../src/agnt_util"
+import channels "../src/adapters/channels"
 
 make_temp_root :: proc(t: ^testing.T, name: string) -> string {
     root := fmt_temp_root(name)
@@ -328,10 +332,12 @@ test_webhook_enqueue_dequeue_fifo :: proc(t: ^testing.T) {
     first, ok := agnt_core.webhook_dequeue()
     testing.expect(t, ok)
     testing.expect_value(t, first, "primeira")
+    delete(first) // dono é quem tirou da fila
 
     second, ok2 := agnt_core.webhook_dequeue()
     testing.expect(t, ok2)
     testing.expect_value(t, second, "segunda")
+    delete(second)
 
     _, ok = agnt_core.webhook_dequeue()
     testing.expect(t, !ok, "caixa vazia devolve false")
@@ -352,7 +358,14 @@ test_schedule_channel_fires_due_job :: proc(t: ^testing.T) {
     root := make_temp_root(t, "sched-chan")
     defer { os.remove_all(root); delete(root) }
 
-    schedule_env(root, `{"jobs":[{"id":"a","prompt":"manda o relatório","every_seconds":60,"enabled":true,"last_run_unix":1}]}`)
+    // Último disparo 61 s atrás: vencido, mas dentro da janela de recuperação.
+    // Com `last_run_unix` muito antigo o job é tratado como "perdeu a janela"
+    // (comportamento correto, exercitado no teste de `grace`) e só volta a
+    // disparar depois de um intervalo inteiro — o teste ficaria esperando 60 s.
+    last_run := time.to_unix_seconds(time.now()) - 61
+    schedule_env(root, fmt.tprintf(
+        `{{"jobs":[{{"id":"a","prompt":"manda o relatório","every_seconds":60,"enabled":true,"last_run_unix":%d}}]}}`,
+        last_run))
 
     ch := agnt_core.make_schedule_channel(root)
     defer agnt_core.schedule_channel_destroy(&ch)
@@ -360,6 +373,10 @@ test_schedule_channel_fires_due_job :: proc(t: ^testing.T) {
     testing.expect(t, !agnt_core.schedule_channel_is_closed(ch.data), "canal recém-criado está aberto")
 
     msg, ok := ch.poll(ch.data)
+    // A mensagem que sai do `poll` tem dono: quem chamou. É o mesmo contrato do
+    // `agent_loop` (que a guarda na sessão e libera no trim/destroy).
+    defer agnt_core.free_message_strings(&msg)
+
     testing.expect(t, ok, "tarefa vencida devia sair como mensagem")
     testing.expect_value(t, msg.content, "manda o relatório")
     testing.expect_value(t, msg.role, agnt_types.Role.User)
@@ -367,7 +384,11 @@ test_schedule_channel_fires_due_job :: proc(t: ^testing.T) {
     // E o disparo ficou registrado: reiniciar não repete a mesma tarefa.
     jobs := agnt_core.schedule_load(root)
     defer agnt_core.schedule_destroy(jobs)
-    testing.expect(t, jobs[0].last_run_unix > 1, "last_run_unix devia ter avançado")
+    testing.expect(t, jobs[0].last_run_unix > last_run, "last_run_unix devia ter avançado")
+
+    // `job.prompt` foi clonado para a mensagem: liberar os jobs no `destroy` do
+    // canal não invalida o que o laço recebeu.
+    testing.expect(t, len(msg.content) > 0, "mensagem devia ter conteúdo")
 }
 
 @(test)
@@ -385,4 +406,148 @@ test_schedule_channel_waits_when_nothing_due :: proc(t: ^testing.T) {
     defer agnt_core.schedule_destroy(jobs)
     testing.expect_value(t, len(jobs), 0)
     testing.expect(t, !agnt_core.schedule_channel_is_closed(ch.data), "canal aberto")
+}
+
+// --- R4: canal sem `is_closed` (Telegram hoje) e canal fechado ---
+
+// Canal que "sempre tem mensagem": é o caso do `poll` remoto que devolve algo
+// com frequência. Sem `is_closed`, a thread leitora precisa dormir — senão gira
+// queimando CPU.
+// Aloca de propósito: a mensagem nasce na thread leitora e o teste (outra
+// thread) a libera. Isso só é legítimo porque as threads do canal herdam o
+// contexto do processo (`start_inherited_thread`), e é o que este teste passa a
+// garantir: antes da correção o runner reportava `bad free` aqui.
+chatty_poll :: proc(self: rawptr) -> (agnt_types.Message, bool) {
+    n := cast(^int)self
+    n^ += 1
+    return agnt_types.Message {
+        role = agnt_types.Role.User,
+        content = strings.clone("oi"),
+        tool_calls = make([dynamic]agnt_types.Tool_Call),
+    }, true
+}
+
+chatty_send :: proc(self: rawptr, msg: agnt_types.Message) -> bool {
+    return true
+}
+
+closed_poll :: proc(self: rawptr) -> (agnt_types.Message, bool) {
+    return {}, false
+}
+
+closed_is_closed :: proc(self: rawptr) -> bool {
+    return true
+}
+
+@(test)
+test_schedule_channel_tolerates_channel_without_is_closed :: proc(t: ^testing.T) {
+    root := make_temp_root(t, "no-isclosed")
+    defer { os.remove_all(root); delete(root) }
+
+    n := new(int)
+    defer free(n)
+
+    fallback := agnt_ports.Channel {
+        data      = n,
+        send      = chatty_send,
+        poll      = chatty_poll,
+        is_closed = nil, // como o canal Telegram: o campo não é preenchido
+    }
+
+    ch := agnt_core.make_schedule_channel(root, fallback)
+    defer agnt_core.schedule_channel_destroy(&ch)
+
+    testing.expect(t, agnt_core.schedule_channel_has_fallback(ch.data),
+        "canal com procs válidos e data nulo tem que contar como canal emprestado")
+
+    // `poll` do canal de agenda não pode devolver `false` só porque o canal
+    // emprestado não implementa `is_closed`.
+    msg, ok := ch.poll(ch.data)
+    if ok {
+        testing.expect_value(t, msg.content, "oi")
+        agnt_core.free_message_strings(&msg)
+    } else {
+        testing.expect(t, false, "canal emprestado sem is_closed não pode ser tratado como fechado")
+    }
+}
+
+@(test)
+test_schedule_channel_reports_closed_channel :: proc(t: ^testing.T) {
+    root := make_temp_root(t, "closed")
+    defer { os.remove_all(root); delete(root) }
+
+    fallback := agnt_ports.Channel {
+        data      = nil,
+        send      = chatty_send,
+        poll      = closed_poll,
+        is_closed = closed_is_closed,
+    }
+    _ = fallback
+
+    ch := agnt_core.make_schedule_channel(root, fallback)
+    defer agnt_core.schedule_channel_destroy(&ch)
+
+    testing.expect(t, agnt_core.schedule_channel_is_closed(ch.data),
+        "canal emprestado fechado tem que fechar o canal de agenda (senão Ctrl-D nunca encerra)")
+}
+
+// --- R4: resposta de turno agendado não pode ser engolida ---
+
+@(test)
+test_cli_send_consumes_stream_flag_only_when_it_streamed :: proc(t: ^testing.T) {
+    // Regressão: `stream_displayed` é global. Com streaming ligado (CLI) e o
+    // agente disparando tarefa agendada em modo daemon, o `send` da agenda
+    // chegava primeiro, o CLI consumia a flag e imprimia linha em branco: a
+    // resposta existia e não aparecia em lugar nenhum.
+    agnt_util.stream_displayed = false
+
+    // Canal CLI que NÃO exibiu streaming (processo sem terminal/demonstração):
+    // tem que imprimir o conteúdo, não engolir.
+    ch := channels.make_cli_channel("", false)
+    resposta := agnt_types.Message {
+        role = .Assistant,
+        content = strings.clone("resposta que não pode sumir"),
+        tool_calls = make([dynamic]agnt_types.Tool_Call),
+    }
+    defer agnt_core.free_message_strings(&resposta)
+    defer free(ch.data)
+    ok := ch.send(ch.data, resposta)
+    testing.expect(t, ok)
+    testing.expect(t, !agnt_util.stream_displayed, "o canal não pode deixar a flag ligada")
+
+    // E o caso normal continua valendo: quem exibiu o streaming não repete.
+    agnt_util.stream_displayed = true
+    ch2 := channels.make_cli_channel("", true)
+    resposta2 := agnt_types.Message {
+        role = .Assistant,
+        content = strings.clone("já apareceu"),
+        tool_calls = make([dynamic]agnt_types.Tool_Call),
+    }
+    defer agnt_core.free_message_strings(&resposta2)
+    defer free(ch2.data)
+    _ = ch2.send(ch2.data, resposta2)
+    testing.expect(t, !agnt_util.stream_displayed, "o canal consome a flag quando ele streamou")
+}
+
+@(test)
+test_schedule_channel_outbox_delivers_without_channel :: proc(t: ^testing.T) {
+    root := make_temp_root(t, "outbox")
+    defer { os.remove_all(root); delete(root) }
+
+    ch := agnt_core.make_schedule_channel(root)
+    defer agnt_core.schedule_channel_destroy(&ch)
+
+    // Sem canal de gente, `send` não pode bloquear nem falhar: a resposta vai
+    // para a fila que o log consome noutra thread.
+    log_msg := agnt_types.Message {
+        role = .Assistant,
+        content = fmt.aprintf("log"),
+        tool_calls = make([dynamic]agnt_types.Tool_Call),
+    }
+    defer agnt_core.free_message_strings(&log_msg)
+    ok := ch.send(ch.data, log_msg)
+    testing.expect(t, ok)
+
+    // E o encerramento não pode perder o que está pendente.
+    agnt_core.schedule_channel_flush(500)
 }

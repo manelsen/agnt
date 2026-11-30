@@ -240,7 +240,10 @@ run_tool_calls :: proc(calls: []agnt_types.Tool_Call, tools: []agnt_ports.Tool) 
     }
     for i in 0..<workers {
         thread.join(threads[i])
-        thread.destroy(threads[i])
+        // `free`, não `destroy`: em alguns builds do core (`thread.destroy`)
+        // some sob `-vet`/"unused" e a thread fica alocada. `free` com o
+        // alocador de criação é o par explícito de `create`.
+        free(threads[i])
     }
     delete(threads)
 

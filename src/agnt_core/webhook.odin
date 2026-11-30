@@ -54,25 +54,28 @@ token_equals :: proc(a: string, b: string) -> bool {
 // Aceita os dois porque `Authorization` é o padrão, mas `X-Agnt-Token` é mais
 // fácil de usar em CI.
 extract_hook_token :: proc(headers: string) -> string {
-    lowered := strings.to_lower(headers, context.temp_allocator)
+    if value := header_value(headers, "x-agnt-token"); len(value) > 0 {
+        return value
+    }
+    value := header_value(headers, "authorization")
+    if len(value) == 0 do return ""
+    // Esquema é case-insensitive (RFC 7235): `bearer`, `Bearer` e `BEARER` valem.
+    if len(value) > 7 && token_equals(strings.to_lower(value[:7], context.temp_allocator), "bearer ") {
+        return strings.trim_space(value[7:])
+    }
+    return value
+}
 
-    if idx := strings.index(lowered, "\r\nx-agnt-token:"); idx >= 0 {
-        start := idx + len("\r\nx-agnt-token:")
-        rest := headers[start:]
-        end := strings.index_byte(rest, '\r')
+// Valor de um header, sem depender de estar no fim da lista.
+header_value :: proc(headers: string, name_lower: string) -> string {
+    lowered := strings.to_lower(headers, context.temp_allocator)
+    // `\r\n` na frente: casar `x-agnt-token:` no meio de outro header não pode.
+    needle := strings.concatenate({"\r\n", name_lower, ":"}, context.temp_allocator)
+    if idx := strings.index(lowered, needle); idx >= 0 {
+        rest := headers[idx + len(needle):]
+        end := strings.index(rest, "\r\n")
         if end < 0 do end = len(rest)
         return strings.trim_space(rest[:end])
-    }
-    if idx := strings.index(lowered, "\r\nauthorization:"); idx >= 0 {
-        start := idx + len("\r\nauthorization:")
-        rest := headers[start:]
-        end := strings.index_byte(rest, '\r')
-        if end < 0 do end = len(rest)
-        value := strings.trim_space(rest[:end])
-        if len(value) > 7 && token_equals(strings.to_lower(value[:7], context.temp_allocator), "bearer ") {
-            return strings.trim_space(value[7:])
-        }
-        return value
     }
     return ""
 }
@@ -221,12 +224,11 @@ webhook_start :: proc(port: int, token: string) -> bool {
         token         = strings.clone(token),
     }
 
-    t := thread.create(webhook_accept_loop)
+    t := start_inherited_thread(webhook_accept_loop)
     if t == nil {
         fmt.println("[Webhook] não consegui criar a thread de aceitação.")
         return false
     }
-    thread.start(t)
 
     fmt.printf("[Webhook] ouvindo em http://127.0.0.1:%d/hook (POST, token obrigatório)\n", port)
     return true

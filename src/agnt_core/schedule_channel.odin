@@ -42,12 +42,93 @@ Schedule_Channel :: struct {
     queue:        [MAX_INBOX]agnt_types.Message,
     queue_count:  int,
     queue_lock:   sync.Mutex,
-    reader_started: bool,
+    reader_started:  bool,
+    outbox_started:  bool,
+    // Handle das threads para `destroy` poder esperar por elas. Sem isso, a
+    // thread sobrevive ao canal e continua chamando `poll` de um canal que já
+    // foi liberado.
+    reader:          ^thread.Thread,
+    outbox:          ^thread.Thread,
+    reader_stop:     bool,
+    outbox_stop:     bool,
+}
+
+// Sobe as threads sob demanda.
+//
+// Em produção custa nada (a primeira `poll` sobe a leitora). Em teste evita
+// subir thread que ninguém vai consumir — e que o runner contaria como
+// vazamento, escondendo vazamento de verdade.
+schedule_channel_lazy_start :: proc(s: ^Schedule_Channel) {
+    if s.have_fallback && !s.reader_started {
+        active_schedule_channel = s
+        if t := start_inherited_thread(schedule_reader_loop); t != nil {
+            s.reader = t
+            s.reader_started = true
+        }
+    }
+}
+
+// Exposto para o teste: "canal com procs e `data` nulo conta como canal".
+schedule_channel_has_fallback :: proc(self: rawptr) -> bool {
+    s := cast(^Schedule_Channel)self
+    return s.have_fallback
 }
 
 // O `thread.create` do Odin só aceita `proc(^thread.Thread)`; sem closure, o
 // alvo vai por global. Só existe um canal de agenda por processo.
 active_schedule_channel: ^Schedule_Channel
+backpressure_warned: bool
+
+// Respostas geradas sem canal de gente (modo daemon): vão para o log, numa
+// thread, para o `sendMessage` do Telegram/Bot API não prender o laço por
+// segundos. Capacidade pequena de propósito: se a saída não é consumida, o
+// certo é perder a linha de log, não crescer sem limite.
+MAX_OUTBOX :: 8
+
+active_outbox_channel: ^Schedule_Channel
+outbox_stop: bool
+outbox: [MAX_OUTBOX]string
+outbox_count: int
+outbox_lock: sync.Mutex
+
+outbox_push :: proc(text: string) -> bool {
+    sync.mutex_lock(&outbox_lock)
+    defer sync.mutex_unlock(&outbox_lock)
+    if outbox_count >= MAX_OUTBOX do return false
+    outbox[outbox_count] = strings.clone(text)
+    outbox_count += 1
+    return true
+}
+
+outbox_pop :: proc() -> (string, bool) {
+    sync.mutex_lock(&outbox_lock)
+    defer sync.mutex_unlock(&outbox_lock)
+    if outbox_count == 0 do return "", false
+    text := outbox[0]
+    for i in 0 ..< outbox_count - 1 {
+        outbox[i] = outbox[i + 1]
+    }
+    outbox_count -= 1
+    outbox[outbox_count] = ""
+    return text, true
+}
+
+outbox_loop :: proc(t: ^thread.Thread) {
+    // Sai quando o canal morre: em teste, `stop_requested()` nunca é verdadeiro,
+    // e a thread viveria para sempre (o `join` do `destroy` travaria a suíte).
+    s := active_outbox_channel
+    for !stop_requested() {
+        if s != nil && s.outbox_stop do return
+        if text, has := outbox_pop(); has {
+            fmt.printf("[Resposta] %s\n", text)
+            delete(text)
+            continue
+        }
+        time.sleep(100 * time.Millisecond)
+    }
+}
+
+
 
 queue_push :: proc(s: ^Schedule_Channel, msg: agnt_types.Message) -> bool {
     sync.mutex_lock(&s.queue_lock)
@@ -56,6 +137,12 @@ queue_push :: proc(s: ^Schedule_Channel, msg: agnt_types.Message) -> bool {
     s.queue[s.queue_count] = msg
     s.queue_count += 1
     return true
+}
+
+queue_is_full :: proc(s: ^Schedule_Channel) -> bool {
+    sync.mutex_lock(&s.queue_lock)
+    defer sync.mutex_unlock(&s.queue_lock)
+    return s.queue_count >= MAX_INBOX
 }
 
 queue_pop :: proc(s: ^Schedule_Channel) -> (agnt_types.Message, bool) {
@@ -72,10 +159,42 @@ queue_pop :: proc(s: ^Schedule_Channel) -> (agnt_types.Message, bool) {
 }
 
 // Lê o canal emprestado (stdin, Telegram) numa thread e enfileira.
+// Cria a thread herdando o contexto do processo.
+//
+// Sem `init_context`, `core:thread` dá à thread `runtime.default_context()`, ou
+// seja, outro alocador. Aí uma mensagem alocada pela leitora e liberada pelo laço
+// troca de dono — no runner de teste isso aparece como `bad free`, e é o tipo de
+// erro que só explode quando alguém usa alocador com estado (`arena`, `tracking`).
+// Herdando, alocar numa thread e liberar na outra é seguro por construção; o core
+// cuida de dar um temp allocator seguro à thread nesse caso.
+start_inherited_thread :: proc(procedure: proc(t: ^thread.Thread)) -> ^thread.Thread {
+    t := thread.create(procedure)
+    if t == nil do return nil
+    t.init_context = context
+    thread.start(t)
+    return t
+}
+
+// Uma única thread lê o canal emprestado e outra única consome (`agent_loop`),
+// então "ver espaço antes de ler" não perde mensagem: enquanto o leitor está
+// parado, a fila só pode esvaziar. Isso permite pressão de volta sem descartar
+// nada — e, principalmente, sem liberar na thread uma mensagem que ela alocou.
+// Alocar numa thread e liberar na outra é dono trocado: no runner de teste os
+// alocadores diferem (`tests/allocator_thread_test.odin` mede isso), e o
+// resultado é `bad free`.
 schedule_reader_loop :: proc(t: ^thread.Thread) {
     s := active_schedule_channel
     if s == nil do return
-    for !stop_requested() {
+    for !stop_requested() && !s.reader_stop {
+        if queue_is_full(s) {
+            if !backpressure_warned {
+                backpressure_warned = true
+                fmt.println("[Agenda] Fila de entrada cheia; segurando a leitura até o turno atual terminar.")
+            }
+            time.sleep(200 * time.Millisecond)
+            continue
+        }
+
         msg, ok := s.fallback.poll(s.fallback.data)
         if !ok {
             if s.fallback.is_closed != nil && s.fallback.is_closed(s.fallback.data) do return
@@ -83,10 +202,17 @@ schedule_reader_loop :: proc(t: ^thread.Thread) {
             continue
         }
         if !queue_push(s, msg) {
-            fmt.println("[Agenda] Fila cheia; mensagem do canal descartada.")
+            // Inalcançável com um produtor e um consumidor; se acontecer, a
+            // mensagem fica órfã na fila em vez de liberada pelo dono errado.
+            fmt.println("[Agenda] Fila cheia inesperadamente; mensagem não entregue.")
+            continue
         }
+        // Canal "falante" (backlog no Telegram) não pode monopolizar a thread.
+        time.sleep(10 * time.Millisecond)
     }
 }
+
+
 
 SCHEDULE_POLL_INTERVAL :: 1 * time.Second
 
@@ -111,6 +237,7 @@ schedule_channel_reload :: proc(s: ^Schedule_Channel) {
 
 schedule_channel_poll :: proc(self: rawptr) -> (agnt_types.Message, bool) {
     s := cast(^Schedule_Channel)self
+    schedule_channel_lazy_start(s)
 
     for {
         if stop_requested() do return {}, false
@@ -136,6 +263,10 @@ schedule_channel_poll :: proc(self: rawptr) -> (agnt_types.Message, bool) {
             due, reason := schedule_job_due(job, now_unix, monotonic_seconds(s), s.grace)
             if len(reason) > 0 {
                 fmt.printf("[Agenda] '%s' não disparou: %s\n", job.id, reason)
+                // `schedule_job_due` aloca o motivo para o chamador decidir o que
+                // fazer com ele; sem esta liberação, cada conferida vazava a
+                // string (a agenda é conferida a cada segundo).
+                delete(reason)
                 // Marca como executada para não repetir o aviso a cada segundo.
                 job.last_run_unix = now_unix
                 _ = schedule_mark_ran(s.state_root, job.id, now_unix)
@@ -200,9 +331,17 @@ monotonic_seconds :: proc(s: ^Schedule_Channel) -> i64 {
 schedule_channel_send :: proc(self: rawptr, msg: agnt_types.Message) -> bool {
     s := cast(^Schedule_Channel)self
     if s.have_fallback do return s.fallback.send(s.fallback.data, msg)
+    if !s.outbox_started {
+        s.outbox_started = true
+        active_outbox_channel = s
+        if t := start_inherited_thread(outbox_loop); t != nil {
+            s.outbox = t
+        }
+    }
     // Sem canal de gente (modo daemon): a resposta vai para o log, com marcador
-    // para ser greppável.
-    fmt.printf("[Resposta] %s\n", msg.content)
+    // para ser greppável — e fora desta thread, para um `sendMessage` lento não
+    // segurar o laço.
+    if !outbox_push(msg.content) do fmt.println("[Agenda] fila de respostas cheia; linha descartada.")
     return true
 }
 
@@ -225,15 +364,11 @@ make_schedule_channel :: proc(
     data.grace = grace_seconds
     data.jobs = schedule_load(state_root)
     data.loaded_mtime = schedule_mtime(state_root)
-    if fallback.data != nil {
+    // `data == nil` não significa "sem canal": um canal pode não ter estado
+    // próprio e ainda assim implementar poll/send. O que decide é a função.
+    if fallback.poll != nil {
         data.fallback = fallback
         data.have_fallback = true
-        active_schedule_channel = data
-        t := thread.create(schedule_reader_loop)
-        if t != nil {
-            thread.start(t)
-            data.reader_started = true
-        }
     }
     if len(data.jobs) > 0 {
         fmt.printf("[Agenda] %d tarefa(s) carregada(s).\n", len(data.jobs))
@@ -247,11 +382,52 @@ make_schedule_channel :: proc(
     }
 }
 
+// Dá um instante para as threads entregarem o que está pendente antes de o canal
+// ser liberado. Sem isso, uma resposta gerada e enfileirada segundos antes do
+// encerramento some: o processo sai, e "a tarefa rodou" fica sem saída visível.
+schedule_channel_flush :: proc(ms: int) {
+    if ms <= 0 do return
+    for _ in 0 ..< ms / 20 {
+        sync.mutex_lock(&outbox_lock)
+        pending := outbox_count
+        sync.mutex_unlock(&outbox_lock)
+        if pending == 0 do return
+        time.sleep(20 * time.Millisecond)
+    }
+}
+
 schedule_channel_destroy :: proc(c: ^agnt_ports.Channel) {
     if c.data == nil do return
     s := cast(^Schedule_Channel)c.data
+
+    // Jobs: `schedule_destroy` já libera id/prompt de cada um.
     schedule_destroy(s.jobs)
     delete(s.state_root)
+
+    // Filas: o que sobrou é dono deste canal (o laço pode ter saído no meio de
+    // um turno, com mensagem na fila). Liberar aqui evita vazar por canal.
+    // Destruir o canal só depois que as threads pararam — o `shutdown` é quem
+    // garante isso.
+    for i in 0 ..< s.queue_count {
+        free_message_strings(&s.queue[i])
+    }
+    s.queue_count = 0
+
+    // Para as threads antes de liberar: uma leitora viva continuaria chamando
+    // `poll` num canal já liberado.
+    s.reader_stop = true
+    s.outbox_stop = true
+    if s.reader != nil {
+        thread.join(s.reader)
+        thread.destroy(s.reader)
+        s.reader = nil
+    }
+    if s.outbox != nil {
+        thread.join(s.outbox)
+        thread.destroy(s.outbox)
+        s.outbox = nil
+    }
+
     free(s)
     c.data = nil
 }

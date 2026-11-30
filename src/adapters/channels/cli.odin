@@ -11,14 +11,24 @@ CLI_Channel :: struct {
     prompt: string,
     closed: bool,
     prompt_shown: bool,
+    // Verdadeiro quando o streaming está ligado para este processo: só então a
+    // saída em pedaços já apareceu no terminal.
+    shows_streaming: bool,
 }
 
 cli_send :: proc(self: rawptr, msg: agnt_types.Message) -> bool {
-    // Se o texto já foi impresso durante o streaming, não repete.
-    if agnt_util.take_stream_displayed() {
+    s := cast(^CLI_Channel)self
+    // `stream_displayed` é uma flag GLOBAL consumida por quem chega primeiro. Em
+    // modo daemon (sem gente no CLI) quem envia primeiro é a agenda, e o CLI
+    // consumia a flag e engolia a resposta — a tarefa agendada "rodava" e não
+    // saía nada. Só o CLI, e só quando ele mesmo exibiu o streaming, pode
+    // consumir a flag.
+    if agnt_util.stream_displayed && s.shows_streaming {
+        _ = agnt_util.take_stream_displayed()
         fmt.println()
         return true
     }
+    _ = agnt_util.take_stream_displayed()
     fmt.printf("\n[Assistant]: %s\n\n", msg.content)
     return true
 }
@@ -61,9 +71,10 @@ cli_is_closed :: proc(self: rawptr) -> bool {
     return s.closed
 }
 
-make_cli_channel :: proc(prompt: string = "> ") -> agnt_ports.Channel {
+make_cli_channel :: proc(prompt: string = "> ", shows_streaming: bool = true) -> agnt_ports.Channel {
     data := new(CLI_Channel)
     data.prompt = prompt
+    data.shows_streaming = shows_streaming
     return agnt_ports.Channel {
         data = data,
         send = cli_send,
