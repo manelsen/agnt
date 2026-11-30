@@ -24,6 +24,21 @@ Agent :: struct {
     is_first_run:      bool,
     // Prazo de um turno inteiro. 0 = sem limite (AGNT_TURN_DEADLINE=0).
     turn_deadline:     time.Duration,
+    // Onde `session.json` mora. Vazio = não persistir (usado nos testes).
+    state_root:        string,
+}
+
+// Grava a sessão ao fim do turno.
+//
+// Guardo o histórico enquanto houver `assistant(tool_calls)` sem os `tool`
+// correspondentes? Não: o ponto de gravação é depois do laço interno, quando
+// todo tool_call já tem resultado (RFC 005 §2.2).
+persist_session :: proc(a: ^Agent) {
+    if len(a.state_root) == 0 do return
+    if len(a.session.messages) == 0 do return
+    if !session_save(a.session, a.state_root) {
+        fmt.println("[Sessão] falha ao gravar; o turno segue.")
+    }
 }
 
 // Quantas mensagens (fora do system) seguem no histórico enviado ao LLM.
@@ -395,5 +410,10 @@ agent_loop :: proc(a: ^Agent) {
             a.channel.send(a.channel.data, reply)
             break
         }
+
+        // Fim do turno, qualquer que tenha sido o caminho de saída (resposta
+        // final, prazo estourado, erro do provedor, sinal de parada). Um único
+        // ponto de gravação evita o histórico meio-escrito.
+        persist_session(a)
     }
 }

@@ -2,6 +2,7 @@ package main
 
 import "core:fmt"
 import "core:os"
+import "core:strconv"
 import "core:strings"
 import "agnt_types"
 import "agnt_core" 
@@ -117,11 +118,26 @@ Workspace:    ~/.agnt/workspace`)
         }
     }
 
-    // Aloca Session no Heap
+    // Aloca Session no Heap. A conversa anterior é retomada de `session.json`
+    // (RFC 005 §2.1): reiniciar o processo não é mais sinônimo de esquecer.
+    state_root := config.get_state_root()
     session := new(agnt_types.Session)
-    session.id = "default-cli-session"
-    session.messages = make([dynamic]agnt_types.Message)
-    session.metadata = make(map[string]string)
+    restored, restored_ok := agnt_core.session_load(state_root)
+    session^ = restored
+    if restored_ok && len(session.messages) > 0 {
+        valid := agnt_core.session_valid_prefix(session.messages[:])
+        if valid < len(session.messages) {
+            fmt.printf("[Sessão] %d mensagem(ns) de um turno interrompido descartada(s).\n",
+                len(session.messages) - valid)
+            // O rabo inválido é liberado: `assistant(tool_calls)` sem resultado
+            // é exatamente o que a API recusa (RFC 005 §2.1).
+            for i in valid ..< len(session.messages) {
+                agnt_core.free_message_strings(&session.messages[i])
+            }
+            resize(&session.messages, valid)
+        }
+        fmt.printf("[Sessão] retomando conversa anterior (%d mensagens).\n", len(session.messages))
+    }
 
     // Parada limpa: instalar ANTES do loop, para um `systemctl stop` durante a
     // inicialização também ser tratado (RFC 002 §2.2).
@@ -266,9 +282,37 @@ if !model_ok {
         fmt.println("        Instale bubblewrap, ou use AGNT_SHELL_SANDBOX=off para rodar sem isolamento.")
     }
 
+    // Sessão e agenda vivem no diretório de estado; o laço grava ao fim do
+    // turno e o canal consulta a agenda.
+    agnt.state_root = state_root
+
+    // Webhook de gatilho: só sobe com token (RFC 005 §2.6).
+    hook_token, hook_ok := config.get_env("AGNT_HOOK_TOKEN")
+    hook_port := agnt_core.HTTP_HOOK_PORT_DEFAULT
+    if port_str, port_ok := config.get_env("AGNT_HOOK_PORT"); port_ok {
+        if parsed, parse_ok := strconv.parse_int(port_str); parse_ok && parsed > 0 && parsed < 65536 {
+            hook_port = parsed
+        }
+    }
+    if hook_ok do _ = agnt_core.webhook_start(hook_port, hook_token)
+    agnt_core.shutdown_register(agnt_core.webhook_stop)
+
+    // O MESMO laço: o canal de agenda envolve o canal escolhido acima e devolve
+    // o que vencer primeiro — digitado, agendado ou recebido pelo webhook.
+    grace := i64(agnt_core.DEFAULT_SCHEDULE_GRACE)
+    if grace_str, grace_ok := config.get_env("AGNT_SCHEDULE_GRACE"); grace_ok {
+        if parsed, parse_ok := strconv.parse_int(grace_str); parse_ok && parsed >= 0 {
+            grace = i64(parsed)
+        }
+    }
+    schedule_channel := agnt_core.make_schedule_channel(state_root, channel, grace)
+    agnt.channel = schedule_channel
+
     fmt.println("[Init] Agente pronto. Digite algo para começar.")
 
     agnt_core.agent_loop(agnt)
+
+    agnt_core.schedule_channel_destroy(&schedule_channel)
 
     // Saída normal (EOF no CLI, /exit, canal fechado) também passa pela limpeza:
     // fechar o banco sem checkpoint era exatamente o estado sujo que a RFC 002
