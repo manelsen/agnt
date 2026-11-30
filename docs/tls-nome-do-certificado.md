@@ -1,6 +1,7 @@
 # Verificação do nome no certificado TLS
 
-Documento de medição. Tudo aqui foi **executado**, não deduzido. Data: 2026-11-28.
+Documento de medição. Tudo aqui foi **executado** — e a partir desta rodada,
+**em Odin**, com o código real de `src/agnt_util/http_client.odin`. Data: 2026-11-28.
 
 ## O problema
 
@@ -15,21 +16,51 @@ o param do `SSL` antes do handshake.
 
 ## Como foi medido
 
-O alvo (o binário em Odin) não pôde ser executado neste ambiente: não há
-`odin` instalado e a toolchain não é reinstalável (sem LLVM, `apt` bloqueado).
-O substituto foi um programa em C (`.scratch`, descartável, não versionado) que
-carrega `libssl`/`libcrypto` por `dlopen` e faz **exatamente a mesma sequência
-de chamadas** do `tls.odin` + `http_client.odin`, contra servidores TLS locais
-reais com certificados emitidos por uma CA de teste:
+Toolchain montada do zero (ver `docs/toolchain-odin.md`). Um programa Odin
+importa `agnt_util` — **o pacote do projeto, sem cópia** — e chama
+`http_do` contra quatro servidores TLS locais reais, com certificados
+assinados por uma CA de teste instalada no bundle do sistema:
 
-- `cert api.exemplo.com` / `outro.dominio` / `*.exemplo.com` / `*.a.exemplo.com`
-- servidores em `127.0.0.1:4444..4447`, OpenSSL 3.0.20.
+- `api.exemplo.com` → 127.0.0.1:4444
+- `outro.dominio` → 4445
+- `*.a.exemplo.com` → 4446
+- `*.exemplo.com` → 4447
+- `/etc/hosts` aponta os cinco nomes para 127.0.0.1.
 
-O que fica **sem prova**: o binário Odin em si (a tradução das chamadas para
-as assinaturas do `bind`). O que fica provado: a sequência de chamadas e a
-semântica do OpenSSL que ela usa.
+O "antes" foi medido com a mesma árvore, trocando uma única condição
+(`set1_host` desligado) e recompilando; a árvore foi restaurada em seguida
+(`git diff` vazio).
 
-## Resultado (matriz final)
+> **A armadilha que custou uma rodada:** `api.exemplo.com` **resolve de
+> verdade** na internet (104.247.81.99). Sem `/etc/hosts`, o teste falava com
+> um servidor remoto e reportava "Tls_Handshake" para todos os casos, o que
+> parecia falha fechada e era DNS.
+
+## Resultado
+
+```
+$ odin build . -out:prova && ./prova
+TLS disponível: true
+verificação de nome carregada: true
+
+cert api.exemplo.com <- pedindo api.exemplo.com  -> ACEITO   (err=None) OK
+cert outro.dominio   <- pedindo api.exemplo.com  -> RECUSADO (err=Tls_Handshake) OK
+cert *.exemplo.com   <- pedindo api.exemplo.com  -> ACEITO   (err=None) OK
+cert *.exemplo.com   <- pedindo a.b.exemplo.com  -> RECUSADO (err=Tls_Handshake) OK
+cert *.exemplo.com   <- pedindo exemplo.com      -> RECUSADO (err=Tls_Handshake) OK
+cert *.a.exemplo.com <- pedindo b.a.exemplo.com  -> ACEITO   (err=None) OK
+
+6/6
+```
+
+O "antes", com `set1_host` desligado:
+
+```
+cert outro.dominio   <- pedindo api.exemplo.com  -> ACEITO   <<< ERRADO
+cert *.exemplo.com   <- pedindo a.b.exemplo.com  -> ACEITO   <<< ERRADO
+cert *.exemplo.com   <- pedindo exemplo.com      -> ACEITO   <<< ERRADO
+3/6
+```
 
 | certificado apresentado | nome pedido | sem `set1_host` | com `set1_host` |
 |---|---|---|---|
@@ -39,9 +70,6 @@ semântica do OpenSSL que ela usa.
 | `*.exemplo.com` | `a.b.exemplo.com` | aceito | **recusado** ✅ |
 | `*.exemplo.com` | `exemplo.com` | aceito | **recusado** ✅ |
 | `*.a.exemplo.com` | `b.a.exemplo.com` | aceito | aceito (correto) ✅ |
-
-6/6. A primeira coluna "sem" mostra o buraco: qualquer certificado de CA
-confiável era aceito, inclusive para um domínio completamente diferente.
 
 ## O defeito que a execução revelou (na própria correção)
 
@@ -66,38 +94,36 @@ Duas lições registradas:
 
 ### Sobre `*.a.exemplo.com` aceitar `b.a.exemplo.com`
 
-Parece errado à primeira vista, mas é o comportamento especificado pelo
-OpenSSL: com curinga habilitado, ele compara a **parte fixa** do padrão
-(o prefixo antes do `*` e o sufixo depois), sem exigir que o `*` cubra
-exatamente uma etiqueta. Confirmado pelo próprio utilitário:
+Parece errado à primeira vista, mas é o comportamento do OpenSSL: com curinga
+habilitado, ele compara a **parte fixa** do padrão (prefixo antes do `*`,
+sufixo depois), sem exigir que o `*` cubra exatamente uma etiqueta.
+Confirmado pelo próprio utilitário:
 
 ```
-$ openssl verify -CAfile ca.pem -verify_hostname b.a.exemplo.com q.pem
-q.pem: OK                     # cert para *.a.exemplo.com
+$ openssl verify -CAfile ca.pem -verify_hostname b.a.exemplo.com w2.pem
+w2.pem: OK
 ```
 
-`*.exemplo.com` aceitando `a.b.exemplo.com` **seria** errado (o OpenSSL
-recusa: o `*` casaria duas etiquetas). A expectativa do teste original estava
-errada, não o OpenSSL. Se algum dia isso for considerado inaceitável, a
-ferramenta certa é validar o padrão SAN por conta própria — não uma flag.
+`*.exemplo.com` aceitando `a.b.exemplo.com` **seria** errado, e o OpenSSL
+recusa (o `*` casaria duas etiquetas). A expectativa do teste original estava
+errada, não o OpenSSL.
 
 ## Falha fechada
 
-O carregamento (`tls_load`) exige `SSL_get0_param` **e**
-`X509_VERIFY_PARAM_set1_host`; se qualquer um faltar, carrega-se nada e
-`https` fica indisponível com a mensagem explícita ("libcrypto não encontrada
-(necessária para verificar o nome do certificado)"). **Não** existe caminho em
-que o cliente continue funcionando sem verificar o nome. O custo: uma libssl
-antiga (sem `set1_host`, < 1.0.2) derruba todo `https` — é uma degradação
-visível, não silenciosa.
+`tls_load` exige `SSL_get0_param` **e** `X509_VERIFY_PARAM_set1_host`; se
+qualquer um faltar, `https` fica indisponível com mensagem explícita. **Não**
+existe caminho em que o cliente continue funcionando sem verificar o nome. O
+custo: uma libssl anterior a 1.0.2 derruba todo `https` — degradação visível,
+não silenciosa.
 
 ## Reproduzir
 
-O código de prova é descartável e não está versionado. A receita:
+Ver `docs/toolchain-odin.md` para a toolchain. Depois:
 
-1. CA de teste: `openssl req -x509 -newkey rsa:2048 -nodes -keyout ca.key -out ca.pem -subj /CN=teste`
-2. Certificados com `subjectAltName=DNS:<nome>` assinados por ela.
-3. Servidor: `python3 -m http.server` com socket embrulhado em `ssl.SSLContext` (`ThreadingHTTPServer`, senão trava).
-4. Cliente: `dlopen("libssl.so.3")`, `SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, nil)`,
-   `SSL_CTX_set_default_verify_paths`, `SSL_get0_param` + `set1_host`, `SSL_connect`.
-5. Rodar com `SSL_CERT_FILE=/caminho/ca.pem`.
+1. CA de teste com `basicConstraints=critical,CA:TRUE`; instalar em
+   `/usr/local/share/ca-certificates/` e rodar `update-ca-certificates`.
+2. Certs com `subjectAltName=DNS:<nome>`, assinados por ela.
+3. Servidor: `ThreadingHTTPServer` com socket embrulhado em `ssl.SSLContext`
+   (single-thread trava o segundo caso).
+4. `/etc/hosts` com os nomes → `127.0.0.1`.
+5. Programa Odin importando `agnt_util`, chamando `http_do` com cada URL.
