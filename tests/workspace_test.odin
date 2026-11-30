@@ -2,6 +2,7 @@ package tests
 
 import "core:fmt"
 import "core:os"
+import "core:sync"
 import "core:testing"
 
 import tools "../src/adapters/tools"
@@ -13,26 +14,40 @@ import agnt_util "../src/agnt_util"
 // Regressão: `read_file("../../../../../etc/hostname")` lia fora do workspace e
 // `write_file` criava arquivo fora dele. Ambos comprovados antes da correção.
 
-WS_ROOT :: "/tmp/agnt_ws_test"
+// Cada teste recebe o SEU diretório. Com um `root` fixo, os cinco testes de
+// workspace (que o runner roda em paralelo) apagavam o diretório um do outro:
+// a falha migrava de teste para teste entre execuções — chegou a derrubar
+// também o teste de symlink. O contador é atômico; o resto é por teste.
+WS_SEQ: i32
 
-// Monta um workspace limpo. Devolve o caminho (literal estático).
-setup_ws :: proc(t: ^testing.T) -> bool {
-    _ = os.remove_all(WS_ROOT)
-    if err := os.make_directory_all(fmt.tprintf("%s/sub", WS_ROOT)); err != nil && err != .Exist {
+// Monta um workspace limpo, exclusivo deste teste. O chamador libera com
+// `ws_teardown`.
+setup_ws :: proc(t: ^testing.T) -> (root: string, ok: bool) {
+    n := sync.atomic_add(&WS_SEQ, 1)
+    root = fmt.tprintf("/tmp/agnt_ws_test_%d", n)
+    _ = os.remove_all(root)
+    if err := os.make_directory_all(fmt.tprintf("%s/sub", root)); err != nil && err != .Exist {
         testing.expectf(t, false, "não criou workspace: %v", err)
-        return false
+        return "", false
     }
     conteudo := "conteudo"
-    if err := os.write_entire_file(fmt.tprintf("%s/sub/arquivo.txt", WS_ROOT), transmute([]byte)conteudo); err != nil {
+    if err := os.write_entire_file(fmt.tprintf("%s/sub/arquivo.txt", root), transmute([]byte)conteudo); err != nil {
         testing.expectf(t, false, "não escreveu arquivo: %v", err)
-        return false
+        return "", false
     }
-    return true
+    return root, true
+}
+
+ws_teardown :: proc(root: string) {
+    _ = os.remove_all(root)
+    delete(root)
 }
 
 @(test)
 test_workspace_resolve_bloqueia_escapadas :: proc(t: ^testing.T) {
-    R :: WS_ROOT
+    R, ok := setup_ws(t)
+    defer ws_teardown(R)
+    _ = ok
 
     // Casos que precisam ser rejeitados.
     rejected := []string {
@@ -56,14 +71,18 @@ test_workspace_resolve_bloqueia_escapadas :: proc(t: ^testing.T) {
 
 @(test)
 test_workspace_resolve_aceita_casos_legitimos :: proc(t: ^testing.T) {
-    R :: WS_ROOT
+    R, ok := setup_ws(t)
+    defer ws_teardown(R)
+    _ = ok
 
+    // Os caminhos esperados são montados a partir da raiz DESTE teste: a raiz
+    // é única por teste, então não dá para escrever o literal.
     cases := []struct { requested, expected: string } {
-        {".", "/tmp/agnt_ws_test/"},
-        {"./sub/./arquivo.txt", "/tmp/agnt_ws_test/sub/arquivo.txt"},
-        {"sub/../sub/arquivo.txt", "/tmp/agnt_ws_test/sub/arquivo.txt"},
-        {"sub//arquivo.txt", "/tmp/agnt_ws_test/sub/arquivo.txt"},
-        {"novo/arquivo.md", "/tmp/agnt_ws_test/novo/arquivo.md"},
+        {".", fmt.tprintf("%s/", R)},
+        {"./sub/./arquivo.txt", fmt.tprintf("%s/sub/arquivo.txt", R)},
+        {"sub/../sub/arquivo.txt", fmt.tprintf("%s/sub/arquivo.txt", R)},
+        {"sub//arquivo.txt", fmt.tprintf("%s/sub/arquivo.txt", R)},
+        {"novo/arquivo.md", fmt.tprintf("%s/novo/arquivo.md", R)},
     }
     for c in cases {
         path, ok, reason := tools.workspace_resolve(R, c.requested)
@@ -84,43 +103,46 @@ test_workspace_resolve_prefixo_parecido_nao_confunde :: proc(t: ^testing.T) {
 
 @(test)
 test_workspace_symlink_para_fora_bloqueia :: proc(t: ^testing.T) {
-    if !setup_ws(t) do return
-    defer _ = os.remove_all(WS_ROOT)
+    root, ok := setup_ws(t)
+    if !ok do return
+    defer ws_teardown(root)
 
     // Link dentro do workspace apontando para /etc.
-    link_path := fmt.tprintf("%s/escape", WS_ROOT)
+    link_path := fmt.tprintf("%s/escape", root)
     if err := os.symlink("/etc", link_path); err != nil {
         // Plataforma sem symlink: não falha o teste, apenas não cobre.
         return
     }
 
-    path, ok, reason := tools.workspace_resolve(WS_ROOT, "escape/passwd")
-    testing.expectf(t, !ok, "symlink para fora deveria ser rejeitado (motivo: %s)", reason)
+    path, allowed, reason := tools.workspace_resolve(root, "escape/passwd")
+    testing.expectf(t, !allowed, "symlink para fora deveria ser rejeitado (motivo: %s)", reason)
     delete(path)
     delete(reason)
 }
 
 @(test)
 test_workspace_symlink_interno_permitido :: proc(t: ^testing.T) {
-    if !setup_ws(t) do return
-    defer _ = os.remove_all(WS_ROOT)
+    root, ok := setup_ws(t)
+    if !ok do return
+    defer ws_teardown(root)
 
-    if err := os.symlink(fmt.tprintf("%s/sub", WS_ROOT), fmt.tprintf("%s/atalho", WS_ROOT)); err != nil {
+    if err := os.symlink(fmt.tprintf("%s/sub", root), fmt.tprintf("%s/atalho", root)); err != nil {
         return
     }
 
-    path, ok, reason := tools.workspace_resolve(WS_ROOT, "atalho/arquivo.txt")
-    testing.expectf(t, ok, "symlink interno deveria ser permitido (motivo: %s)", reason)
+    path, allowed, reason := tools.workspace_resolve(root, "atalho/arquivo.txt")
+    testing.expectf(t, allowed, "symlink interno deveria ser permitido (motivo: %s)", reason)
     delete(path)
     delete(reason)
 }
 
 @(test)
 test_tool_read_file_nao_escapa :: proc(t: ^testing.T) {
-    if !setup_ws(t) do return
-    defer _ = os.remove_all(WS_ROOT)
+    root, ok := setup_ws(t)
+    if !ok do return
+    defer ws_teardown(root)
 
-    workspace_tools := tools.make_workspace_tools(WS_ROOT)
+    workspace_tools := tools.make_workspace_tools(root)
     defer {
         for tool in workspace_tools do free(tool.data)
         delete(workspace_tools)
@@ -148,13 +170,14 @@ test_tool_read_file_nao_escapa :: proc(t: ^testing.T) {
 
 @(test)
 test_tool_write_file_nao_escapa :: proc(t: ^testing.T) {
-    if !setup_ws(t) do return
-    defer _ = os.remove_all(WS_ROOT)
+    root, ok := setup_ws(t)
+    if !ok do return
+    defer ws_teardown(root)
 
     outside := "/tmp/agnt_escreveu_fora.txt"
     _ = os.remove(outside)
 
-    workspace_tools := tools.make_workspace_tools(WS_ROOT)
+    workspace_tools := tools.make_workspace_tools(root)
     defer {
         for tool in workspace_tools do free(tool.data)
         delete(workspace_tools)

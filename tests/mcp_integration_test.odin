@@ -13,6 +13,9 @@ import mcp "../src/adapters/mcp"
 
 FAKE_CMD := []string{"python3", "tests/fake_stdio_mcp.py"}
 
+// Ver `start_fake_http`: serializa a subida dos processos de teste.
+FAKE_START_LOCK: sync.Mutex
+
 fake_server_available :: proc() -> bool {
     return true // o comando é verificado no próprio start
 }
@@ -111,6 +114,13 @@ test_mcp_integration_comando_inexistente :: proc(t: ^testing.T) {
 // na mesma porta fariam o segundo falhar com EADDRINUSE.
 // Sobe o servidor falso em background e espera a porta aceitar conexão.
 start_fake_http :: proc(port: string) -> os.Process {
+    // Serializa a SUBIDA dos `python3` da suíte: com 8 threads de teste
+    // subindo intérpretes ao mesmo tempo, o handshake de um deles estoura o
+    // tempo de espera e o teste falha por disputa de recurso, não por defeito.
+    // O lock cobre só a subida (até a porta/prompt responder).
+    sync.mutex_lock(&FAKE_START_LOCK)
+    defer sync.mutex_unlock(&FAKE_START_LOCK)
+
     desc := os.Process_Desc {
         command = []string{"python3", "tests/fake_http_mcp.py", port},
     }
@@ -238,6 +248,9 @@ test_mcp_http_servidor_fora_do_ar :: proc(t: ^testing.T) {
 
 // Sobe o servidor OAuth falso numa porta própria.
 start_fake_oauth :: proc(port: string) -> os.Process {
+    sync.mutex_lock(&FAKE_START_LOCK)
+    defer sync.mutex_unlock(&FAKE_START_LOCK)
+
     _ = os.remove("/tmp/fake_oauth_log.json")
     desc := os.Process_Desc {
         command = []string{"python3", "tests/fake_oauth_mcp.py", port},

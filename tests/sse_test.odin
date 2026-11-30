@@ -91,3 +91,34 @@ data: not-json
     testing.expect_value(t, text, "")
     testing.expect(t, !done)
 }
+
+@(test)
+test_sse_unicode_escape :: proc(t: ^testing.T) {
+    // Regressão: provedores serializam acentos como \uXXXX. Sem decodificar,
+    // "Olá" aparecia na tela como "Ol\u00e1" — verificado nos binários antes e
+    // depois da correção.
+    c, ok := util.sse_extract_content(`{"delta":{"content":"Ol\u00e1, mundo"}}`)
+    defer delete(c)
+    testing.expect(t, ok)
+    testing.expect_value(t, c, "Olá, mundo")
+
+    // Acento agudo, cedilha, til.
+    c2, _ := util.sse_extract_content(`{"delta":{"content":"a\u00e7\u00e3o"}}`)
+    defer delete(c2)
+    testing.expect_value(t, c2, "ação")
+
+    // Par substituto (emoji fora do BMP): \uD83D\uDE00 é 😀
+    c3, _ := util.sse_extract_content(`{"delta":{"content":"fim \ud83d\ude00!"}}`)
+    defer delete(c3)
+    testing.expect_value(t, c3, "fim 😀!")
+
+    // Metade de par sozinha não pode virar byte inválido: fica como estava.
+    c4, _ := util.sse_extract_content(`{"delta":{"content":"x\ud83dy"}}`)
+    defer delete(c4)
+    testing.expect(t, len(c4) > 0, "não devia falhar")
+
+    // Escapes normais continuam funcionando.
+    c5, _ := util.sse_extract_content(`{"delta":{"content":"a\"b\\c\/d"}}`)
+    defer delete(c5)
+    testing.expect_value(t, c5, "a\"b\\c/d")
+}

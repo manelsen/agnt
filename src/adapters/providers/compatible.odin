@@ -7,7 +7,6 @@ import "core:time"
 import "core:os"
 import "core:encoding/json"
 import "core:strings"
-import "core:strconv"
 import "../../agnt_util"
 
 // Recebe cada pedaço de texto da resposta conforme chega do provedor.
@@ -188,116 +187,49 @@ compatible_complete :: proc(self: rawptr, session: ^agnt_types.Session, tools: [
             len(final_payload), len(session.messages) + len(extra_system), len(session.messages))
     }
     
-    // Payload vai por arquivo temporário. `curl` só sabe ler de arquivo via `@`.
-    // `temp_file_write_once` usa mkstemp: nome aleatório, O_EXCL e modo 0600 —
-    // o histórico da conversa não fica legível em /tmp compartilhado.
-    tmp_file, wrote := agnt_util.temp_file_write_once("agnt_req", transmute([]byte)final_payload)
-    if !wrote {
-        compatible_set_error(s, "falha ao gravar payload temporário")
-        fmt.println("[Compat Error] Falha ao escrever o payload temporário")
-        return {}, false
-    }
-    defer {
-        os.remove(tmp_file)
-        delete(tmp_file)
-    }
-
-    // --- EXECUÇÃO CURL ---
-    auth_header := strings.concatenate({"Authorization: Bearer ", s.api_key})
-    defer delete(auth_header)
-
-    // O token NÃO vai em argv: qualquer usuário da máquina lê
-    // /proc/<pid>/cmdline e capturaria a chave. `curl --config` lê o header de
-    // um arquivo 0600 que some no fim da requisição.
-    curl_cfg, cfg_ok := curl_auth_config(auth_header)
-    if !cfg_ok {
-        compatible_set_error(s, "falha ao preparar credencial temporária")
-        return {}, false
-    }
-    defer {
-        os.remove(curl_cfg)
-        delete(curl_cfg)
-    }
+    // O header de autorização é montado aqui e vive só nesta função: não vai
+    // para argv, não vai para arquivo e não fica em variável global.
+    auth_header := strings.concatenate({"Bearer ", s.api_key}, context.temp_allocator)
 
     fmt.printf("[Compat Provider] Solicitando completamento em %s (%s)...\n", s.api_base, s.model)
 
-    curl_data := fmt.tprintf("@%s", tmp_file)
-    cmd := []string {
-        "curl", "-s", "-X", "POST", s.api_base,
-        "--config", curl_cfg,
-        "-H", "Content-Type: application/json",
-        "-d", curl_data,
-        // Timeout evita travar para sempre se o provedor não responder.
-        "--max-time", "180",
-        // Acrescenta o status HTTP ao final, para distinguir erro de API
-        // (401, 404, 429...) de falha de rede.
-        "-w", "\n%{http_code}",
+    // O payload vai no corpo da requisição em memória. Antes ele precisava de
+    // arquivo temporário porque `curl` só lia corpo de arquivo (`-d @path`).
+    req := agnt_util.Http_Request {
+        method  = "POST",
+        url     = s.api_base,
+        body    = final_payload,
+        timeout = 180 * time.Second,
+        headers = []agnt_util.Header {
+            // O token nunca sai do processo: sem argv, sem arquivo, sem env.
+            {"Authorization", auth_header},
+            {"Content-Type", "application/json"},
+        },
     }
 
-    desc := os.Process_Desc {
-        command = cmd,
-    }
-
-    // --- STREAMING ---
     if s.on_content_chunk != nil {
-        return compatible_streaming_with_retry(s, desc, auth_header)
+        return compatible_streaming_with_retry(s, req)
     }
-
-    return compatible_complete_with_retry(s, desc)
+    return compatible_complete_with_retry(s, req)
 }
 
-
-// Prepara um arquivo de configuração do curl com o header de autorização.
-//
-// Existe porque `-H "Authorization: Bearer ..."` põe o segredo em argv, visível
-// em `ps` e em `/proc/<pid>/cmdline` para qualquer usuário da máquina. O arquivo
-// é criado por mkstemp (0600) e apagado pelo chamador.
-curl_auth_config :: proc(auth_header: string) -> (path: string, ok: bool) {
-    // Formato do --config: uma opção por linha, valores entre aspas.
-    body := strings.concatenate({"header = \"", auth_header, "\"\n"})
-    defer delete(body)
-    return agnt_util.temp_file_write_once("agnt_auth", transmute([]byte)body)
-}
 
 // Uma tentativa. Devolve também se o erro é retentável, para o wrapper decidir.
-compatible_complete_once :: proc(s: ^Compatible_Provider, desc: os.Process_Desc) -> (msg: agnt_types.Message, ok: bool, retryable: bool) {
-    state, stdout, stderr, err := os.process_exec(desc, context.allocator)
-    if err != nil {
-        compatible_set_error(s, fmt.tprintf("falha ao executar curl: %v (o curl está instalado?)", err))
-        fmt.println("[Compat Error] Falha ao executar curl:", err)
-        return {}, false, false
-    }
-    defer delete(stdout)
-    defer delete(stderr)
+compatible_complete_once :: proc(s: ^Compatible_Provider, req: agnt_util.Http_Request) -> (msg: agnt_types.Message, ok: bool, retryable: bool) {
+    resp, http_err := agnt_util.http_do(req)
+    defer agnt_util.http_response_destroy(&resp)
 
-    if state.exit_code != 0 {
-        // curl: 6 = DNS, 7 = conexão recusada, 28 = timeout, 35 = TLS
-        hint := ""
-        switch state.exit_code {
-        case 6:  hint = " (não foi possível resolver o host)"
-        case 7:  hint = " (conexão recusada — o servidor está no ar?)"
-        case 28: hint = " (timeout aguardando resposta)"
-        case 35: hint = " (falha de TLS)"
-        }
-        compatible_set_error(s, fmt.tprintf("falha de rede ao chamar %s (curl %d)%s", s.api_base, state.exit_code, hint))
-        fmt.printf("[Compat Error] Falha de rede (curl %d)%s.\n", state.exit_code, hint)
-        if len(stderr) > 0 do fmt.printf("[Compat Error] %s\n", strings.trim_space(string(stderr)))
-        return {}, false, classify_retryable(0, state.exit_code)
+    if http_err != .None {
+        hint, can_retry := describe_network_error(http_err)
+        compatible_set_error(s, fmt.tprintf("falha de rede ao chamar %s%s", s.api_base, hint))
+        fmt.printf("[Compat Error] Falha de rede ao chamar %s%s.\n", s.api_base, hint)
+        return {}, false, can_retry
     }
 
-    // Separa o corpo da resposta do status HTTP que o curl anexou.
-    body := string(stdout)
-    http_status := 0
-    if nl := strings.last_index_byte(body, '\n'); nl >= 0 {
-        if v, parsed := strconv.parse_int(strings.trim_space(body[nl + 1:])); parsed {
-            http_status = v
-            body = body[:nl]
-        }
-    }
-
-    if http_status >= 400 {
-        classify_http_error(s, http_status, body)
-        return {}, false, classify_retryable(http_status, 0)
+    body := string(resp.body)
+    if resp.status >= 400 {
+        classify_http_error(s, resp.status, body)
+        return {}, false, classify_retryable(resp.status, 0)
     }
 
     reply, parse_ok := parse_completion_body(s, body)
@@ -306,13 +238,13 @@ compatible_complete_once :: proc(s: ^Compatible_Provider, desc: os.Process_Desc)
 }
 
 // Repete enquanto o erro for transitório, respeitando o número de tentativas.
-compatible_complete_with_retry :: proc(s: ^Compatible_Provider, desc: os.Process_Desc) -> (agnt_types.Message, bool) {
+compatible_complete_with_retry :: proc(s: ^Compatible_Provider, req: agnt_util.Http_Request) -> (agnt_types.Message, bool) {
     policy := s.retry
     if policy.max_attempts <= 0 do policy = DEFAULT_RETRY_POLICY
 
     attempt := 1
     for attempt <= policy.max_attempts {
-        msg, ok, retryable := compatible_complete_once(s, desc)
+        msg, ok, retryable := compatible_complete_once(s, req)
         if ok do return msg, true
         if !retryable || attempt == policy.max_attempts do return {}, false
 
@@ -323,6 +255,28 @@ compatible_complete_with_retry :: proc(s: ^Compatible_Provider, desc: os.Process
         attempt += 1
     }
     return {}, false
+}
+
+// Traduz um erro de rede em dica acionável e diz se vale repetir.
+//
+// Substitui a tabela de `exit_code` do curl: antes a distinção vinha do código
+// de saída (6 = DNS, 28 = timeout...), agora vem do erro tipado do cliente.
+describe_network_error :: proc(e: agnt_util.Http_Error) -> (hint: string, retryable: bool) {
+    switch e {
+    case .Bad_Url:            return " (URL inválida — confira api_base)", false
+    case .Unsupported_Scheme: return " (só http:// e https:// são suportados)", false
+    case .Tls_Unavailable:    return " (libssl não encontrada nesta máquina)", false
+    case .Dns:                return " (não foi possível resolver o host)", true
+    case .Connect:            return " (conexão recusada — o servidor está no ar?)", true
+    case .Tls_Handshake:      return " (falha de TLS — certificado ou protocolo)", false
+    case .Timeout:            return " (timeout aguardando resposta)", true
+    case .Protocol:           return " (resposta HTTP malformada)", true
+    case .Too_Large:          return " (resposta grande demais)", false
+    case .Too_Many_Redirects: return " (redirects em excesso)", false
+    case .Closed:             return " (conexão fechada antes da resposta)", true
+    case .None:               return "", false
+    }
+    return "", false
 }
 
 
@@ -448,13 +402,13 @@ json_escape_utf8 :: proc(s: string, allocator := context.allocator) -> string {
 // Retry para o caminho de streaming. Cuidado especial: se o texto já começou a
 // aparecer para o usuário, repetir duplicaria o conteúdo na tela — nesse caso,
 // não retenta mesmo que o erro seja transitório.
-compatible_streaming_with_retry :: proc(s: ^Compatible_Provider, desc: os.Process_Desc, auth_header: string) -> (agnt_types.Message, bool) {
+compatible_streaming_with_retry :: proc(s: ^Compatible_Provider, req: agnt_util.Http_Request) -> (agnt_types.Message, bool) {
     policy := s.retry
     if policy.max_attempts <= 0 do policy = DEFAULT_RETRY_POLICY
 
     attempt := 1
     for attempt <= policy.max_attempts {
-        msg, ok, retryable, emitted := compatible_streaming_once(s, desc, auth_header)
+        msg, ok, retryable, emitted := compatible_streaming_once(s, req)
         if ok do return msg, true
         if !retryable || emitted || attempt == policy.max_attempts do return {}, false
 
@@ -482,33 +436,35 @@ message_destroy :: proc(msg: ^agnt_types.Message) {
     msg^ = {}
 }
 
-compatible_streaming_once :: proc(s: ^Compatible_Provider, desc_in: os.Process_Desc, auth_header: string) -> (msg_out: agnt_types.Message, ok: bool, retryable: bool, emitted_any: bool) {
-    desc := desc_in
-    // `-N` desliga o buffer do curl; sem isso os eventos chegam todos no fim.
-    cmd := make([dynamic]string, context.allocator)
-    defer delete(cmd)
-    for arg in desc.command {
-        // `-N` desliga o buffer do curl. O `-w "\n%{http_code}"` continua:
-        // é por ele que erros HTTP (401, 429...) são distinguidos aqui também.
-        append(&cmd, arg == "-s" ? "-sN" : arg)
-    }
-    desc.command = cmd[:]
+// Estado compartilhado entre o cliente HTTP e o acumulador SSE durante o
+// streaming: cada pedaço de corpo vai para o acumulador, para o buffer bruto
+// (fallback de JSON completo) e, se virou texto, para o hook do canal.
+Stream_State :: struct {
+    s:         ^Compatible_Provider,
+    acc:       ^agnt_util.SSE_Accumulator,
+    collected: ^strings.Builder,
+    raw:       ^strings.Builder,
+    emitted:   bool,
+}
 
-    stdout_r, stdout_w, pipe_err := os.pipe()
-    if pipe_err != nil {
-        compatible_set_error(s, fmt.tprintf("falha ao criar pipe: %v", pipe_err))
-        return {}, false, false, false
-    }
-    defer os.close(stdout_r)
+stream_chunk_cb :: proc(user: rawptr, chunk: []byte) -> bool {
+    state := cast(^Stream_State)user
+    strings.write_bytes(state.raw, chunk)
 
-    desc.stdout = stdout_w
-    proc_handle, err := os.process_start(desc)
-    os.close(stdout_w) // o filho já tem a sua cópia
-    if err != nil {
-        compatible_set_error(s, fmt.tprintf("falha ao executar curl: %v (o curl está instalado?)", err))
-        fmt.println("[Compat Error] Falha ao executar curl:", err)
-        return {}, false, false, false
+    text, _ := agnt_util.sse_feed(state.acc, chunk)
+    if len(text) > 0 {
+        strings.write_string(state.collected, text)
+        if state.s.on_content_chunk != nil {
+            state.s.on_content_chunk(state.s.chunk_user_data, text)
+            state.emitted = true
+        }
+        delete(text)
     }
+    return true
+}
+
+compatible_streaming_once :: proc(s: ^Compatible_Provider, req_in: agnt_util.Http_Request) -> (msg_out: agnt_types.Message, ok: bool, retryable: bool, emitted_any: bool) {
+    req := req_in
 
     reply := agnt_types.Message {
         role = .Assistant,
@@ -525,51 +481,30 @@ compatible_streaming_once :: proc(s: ^Compatible_Provider, desc_in: os.Process_D
     acc: agnt_util.SSE_Accumulator
     defer agnt_util.sse_destroy(&acc)
 
-    emitted := false
-    buf: [4096]byte
-    for {
-        n, read_err := os.read(stdout_r, buf[:])
-        if n > 0 {
-            strings.write_bytes(&raw_body, buf[:n])
-            text, _ := agnt_util.sse_feed(&acc, buf[:n])
-            if len(text) > 0 {
-                strings.write_string(&collected, text)
-                if s.on_content_chunk != nil {
-                    s.on_content_chunk(s.chunk_user_data, text)
-                    emitted = true
-                }
-                delete(text)
-            }
-        }
-        if read_err != nil || n == 0 do break
+    // Estado do callback: alimenta o acumulador SSE e o buffer bruto, e repassa
+    // cada pedaço de texto ao hook do canal.
+    state := Stream_State {
+        s       = s,
+        acc     = &acc,
+        collected = &collected,
+        raw     = &raw_body,
     }
 
-    state, wait_err := os.process_wait(proc_handle)
-    if wait_err != nil {
-        compatible_set_error(s, fmt.tprintf("falha ao aguardar curl: %v", wait_err))
-    } else if state.exit_code != 0 {
-        hint := ""
-        switch state.exit_code {
-        case 6:  hint = " (não foi possível resolver o host)"
-        case 7:  hint = " (conexão recusada — o servidor está no ar?)"
-        case 28: hint = " (timeout aguardando resposta)"
-        case 35: hint = " (falha de TLS)"
-        }
-        compatible_set_error(s, fmt.tprintf("falha de rede ao chamar %s (curl %d)%s", s.api_base, state.exit_code, hint))
-        fmt.printf("[Compat Error] Falha de rede (curl %d)%s.\n", state.exit_code, hint)
+    resp, http_err := agnt_util.http_do_stream(req, {}, &state, stream_chunk_cb)
+    defer agnt_util.http_response_destroy(&resp)
+
+    emitted := state.emitted
+
+    if http_err != .None {
+        hint, can_retry := describe_network_error(http_err)
+        compatible_set_error(s, fmt.tprintf("falha de rede ao chamar %s%s", s.api_base, hint))
+        fmt.printf("[Compat Error] Falha de rede ao chamar %s%s.\n", s.api_base, hint)
         strings.builder_destroy(&collected)
-        return {}, false, classify_retryable(0, state.exit_code), emitted
+        return {}, false, can_retry, emitted
     }
 
-    // Separa o status HTTP que o `-w` anexou ao final do corpo.
+    http_status := resp.status
     raw := strings.to_string(raw_body)
-    http_status := 0
-    if nl := strings.last_index_byte(raw, '\n'); nl >= 0 {
-        if v, parsed := strconv.parse_int(strings.trim_space(raw[nl + 1:])); parsed {
-            http_status = v
-            raw = raw[:nl]
-        }
-    }
 
     if http_status >= 400 {
         classify_http_error(s, http_status, raw)

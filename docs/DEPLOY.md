@@ -229,3 +229,63 @@ Testes de regressão em `tests/workspace_test.odin`
 Nada aqui fecha os itens **2.x** (isolamento) e **3.x** (vida longa) — em
 especial `run_shell_command` sem sandbox, SIGTERM sem limpeza e o turno sem
 deadline. Ver a seção de prioridade acima.
+
+---
+
+## HTTP em processo: `curl` sai do caminho das credenciais
+
+O que 1.2 fazia era paliativo. O token não ia mais em `argv`, mas continuava
+indo para um arquivo em disco (0600, efêmero) e o corpo da requisição — a
+conversa inteira — continuava virando arquivo temporário só porque `curl` exige
+`-d @arquivo`.
+
+Agora as requisições HTTP saem do processo. `curl` não é mais executado em
+nenhum caminho do agente.
+
+| | antes | depois |
+|---|---|---|
+| credencial | arquivo `--config` 0600 | só em memória |
+| corpo do provider | arquivo temporário | buffer em memória |
+| corpo do MCP | arquivo temporário | buffer em memória |
+| corpo do Telegram | arquivo temporário | buffer em memória |
+| subprocesso por requisição | 1 `curl` | 0 |
+| erro de rede | `exit_code` do curl | enum `Http_Error` |
+| status HTTP | `-w "%{http_code}"` colado no corpo | campo `status` |
+
+Arquivos novos:
+
+- `src/agnt_util/http_client.odin` — HTTP/1.1 sobre socket, com leitura
+  incremental (o streaming SSE continua pedaço a pedaço), `Content-Length`,
+  `Transfer-Encoding: chunked`, redirects e limites de tamanho.
+- `src/agnt_util/http_url.odin` — parser de URL (recusa credenciais embutidas,
+  esquemas que não sejam http/https, portas inválidas).
+- `src/agnt_util/tls.odin` — TLS via `dlopen` de `libssl`. **Não** é `foreign
+  import`: o binário continua compilando sem headers de OpenSSL e roda em
+  máquina sem OpenSSL (só `https` deixa de funcionar, com mensagem clara).
+  `ldd agnt` não mostra `libssl` — confirmado.
+
+### Verificação
+
+```
+HTTPS real (api.github.com)               200, corpo correto
+30 requisições seguidas                  30/30, LeakSanitizer limpo
+certificado auto-assinado / expirado /
+host errado                              Tls_Handshake nos três
+cliente sem --config (curl antigo)       não se aplica mais
+token em /proc/*/cmdline                 0 ocorrências
+arquivos em /tmp                         nenhum
+```
+
+### Bug encontrado no caminho (pré-existente, visível ao usuário)
+
+O acumulador de SSE não decodificava `\uXXXX`. Todo acento vindo de provedor
+que serializa assim aparecia literal: `Olá` em vez de `Olá`. Confirmado no
+binário antigo (que usava curl), então não foi introduzido aqui — só foi
+encontrado porque o caminho ficou observável. Corrigido com suporte a
+`\uXXXX` e a pares substitutos (emoji), com teste de regressão.
+
+### O que isso NÃO resolve
+
+- `run_shell_command` continua sem sandbox (item 2.1 do mapa).
+- Só HTTP/1.1: sem proxy, sem HTTP/2, sem compressão. Para um agente, ok.
+- IPv6 no TLS funciona (SNI é passado como está), mas `dial_tcp` prefere IPv4.

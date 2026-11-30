@@ -89,6 +89,18 @@ sse_extract_content :: proc(payload: string, allocator := context.allocator) -> 
             case 'r':  strings.write_byte(&sb, '\r')
             case 'b':  strings.write_byte(&sb, '\b')
             case 'f':  strings.write_byte(&sb, '\f')
+            case '/':  strings.write_byte(&sb, '/')
+            case 'u': {
+                // `\uXXXX`: provedores (OpenAI, Groq, vLLM) serializam acentos
+                // assim. Sem decodificar, "Olá" virava "Ol\u00e1" na tela.
+                if cp, size, read_ok := read_unicode_escape(rest[i:]); read_ok {
+                    utf8_encode(&sb, cp)
+                    i += size
+                    continue
+                }
+                strings.write_byte(&sb, '\\')
+                strings.write_byte(&sb, esc)
+            }
             case:      strings.write_byte(&sb, '\\'); strings.write_byte(&sb, esc)
             }
             i += 2
@@ -105,4 +117,66 @@ sse_extract_content :: proc(payload: string, allocator := context.allocator) -> 
 
     strings.builder_destroy(&sb)
     return "", false
+}
+
+
+// Lê `\uXXXX` (ou um par substituto `\uD83D\uDE00`) a partir de `text`, que
+// começa na barra invertida. Devolve o code point, quantos bytes consumir e se
+// deu certo.
+read_unicode_escape :: proc(text: string) -> (cp: rune, size: int, ok: bool) {
+    if len(text) < 6 || text[0] != '\\' || text[1] != 'u' do return 0, 0, false
+    hi, hi_ok := hex4(text[2:6])
+    if !hi_ok do return 0, 0, false
+
+    // Par substituto UTF-16: duas unidades de 4 dígitos.
+    if hi >= 0xD800 && hi <= 0xDBFF {
+        if len(text) >= 12 && text[6] == '\\' && text[7] == 'u' {
+            if lo, lo_ok := hex4(text[8:12]); lo_ok && lo >= 0xDC00 && lo <= 0xDFFF {
+                cp = rune(0x10000 + (hi - 0xD800) * 0x400 + (lo - 0xDC00))
+                return cp, 12, true
+            }
+        }
+        // Metade de par sozinha: não há como representar; deixa como está.
+        return 0, 0, false
+    }
+    if hi >= 0xDC00 && hi <= 0xDFFF do return 0, 0, false
+    return rune(hi), 6, true
+}
+
+hex4 :: proc(text: string) -> (value: int, ok: bool) {
+    if len(text) < 4 do return 0, false
+    v := 0
+    for i in 0..<4 {
+        c := text[i]
+        d := -1
+        switch {
+        case c >= '0' && c <= '9': d = int(c - '0')
+        case c >= 'a' && c <= 'f': d = int(c - 'a') + 10
+        case c >= 'A' && c <= 'F': d = int(c - 'A') + 10
+        case: return 0, false
+        }
+        v = v * 16 + d
+    }
+    return v, true
+}
+
+// Codifica um code point em UTF-8 no builder.
+utf8_encode :: proc(sb: ^strings.Builder, cp: rune) {
+    v := u32(cp)
+    switch {
+    case v < 0x80:
+        strings.write_byte(sb, byte(v))
+    case v < 0x800:
+        strings.write_byte(sb, byte(0xC0 | (v >> 6)))
+        strings.write_byte(sb, byte(0x80 | (v & 0x3F)))
+    case v < 0x10000:
+        strings.write_byte(sb, byte(0xE0 | (v >> 12)))
+        strings.write_byte(sb, byte(0x80 | ((v >> 6) & 0x3F)))
+        strings.write_byte(sb, byte(0x80 | (v & 0x3F)))
+    case:
+        strings.write_byte(sb, byte(0xF0 | (v >> 18)))
+        strings.write_byte(sb, byte(0x80 | ((v >> 12) & 0x3F)))
+        strings.write_byte(sb, byte(0x80 | ((v >> 6) & 0x3F)))
+        strings.write_byte(sb, byte(0x80 | (v & 0x3F)))
+    }
 }
