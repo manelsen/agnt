@@ -1,0 +1,146 @@
+package mcp
+
+import "core:os"
+import "core:thread"
+import "core:strings"
+
+// Ciclo de vida do servidor MCP: subir processo, handshake, parar, destruir.
+// Um `Server` nasce em `server_start` e morre em `server_destroy`.
+
+// Sobe o processo (transporte stdio) e faz o handshake.
+// `command` é o argv completo.
+server_start :: proc(name: string, command: []string) -> (s: ^Server, ok: bool) {
+    if len(command) == 0 do return nil, false
+
+    s = new(Server)
+    s.name = strings.clone(name)
+    s.command = make([]string, len(command))
+    for c, i in command do s.command[i] = strings.clone(c)
+    s.transport = .Stdio
+    s.tools = make([dynamic]Remote_Tool)
+    s.buffer = make([dynamic]byte)
+    s.pending = make(map[i64]^Pending)
+    s.next_id = 1
+
+    // O processo já nasce apontando para `s`: a thread leitora recebe `s` e
+    // nunca um endereço temporário (foi o que travou a primeira versão da
+    // reconexão).
+    if !stdio_spawn(s) {
+        server_destroy(s)
+        return nil, false
+    }
+
+    s.alive = true
+    if !server_initialize(s) {
+        server_stop(s)
+        return nil, false
+    }
+    return s, true
+}
+// Abre pipes, sobe o processo e a thread leitora para `s`. Não faz handshake:
+// usado tanto pelo `server_start` quanto pela reconexão.
+@(private)
+stdio_spawn :: proc(s: ^Server) -> bool {
+    in_r, in_w, p_err := os.pipe()
+    if p_err != nil do return false
+
+    out_r, out_w, p_err2 := os.pipe()
+    if p_err2 != nil {
+        os.close(in_r); os.close(in_w)
+        return false
+    }
+
+    desc := os.Process_Desc {
+        command = s.command,
+        stdin   = in_r,
+        stdout  = out_w,
+        // stderr herda o terminal: mensagens do servidor aparecem para o
+        // usuário e nunca corrompem o canal JSON-RPC.
+        stderr  = nil,
+    }
+
+    proc_handle, start_err := os.process_start(desc)
+    // O filho ficou com as suas cópias; o pai fecha as pontas que não usa.
+    os.close(in_r)
+    os.close(out_w)
+
+    if start_err != nil {
+        os.close(in_w)
+        os.close(out_r)
+        return false
+    }
+
+    s.process = proc_handle
+    s.stdin = in_w
+    s.stdout = out_r
+    s.reader_stop = false
+    s.dead = false
+
+    // A thread leitora precisa existir antes de qualquer requisição: é ela que
+    // entrega as respostas (e libera as threads que esperam).
+    s.reader = thread.create(reader_loop)
+    s.reader.data = s
+    thread.start(s.reader)
+    return true
+}
+@(private)
+server_stop :: proc(s: ^Server) {
+    if s == nil do return
+    s.alive = false
+
+    // Encerra a thread leitora (só existe no transporte stdio). Fechar o
+    // stdout a acorda se ela estiver dormindo esperando dados.
+    if s.reader != nil {
+        s.reader_stop = true
+        if s.stdout != nil {
+            os.close(s.stdout)
+            s.stdout = nil
+        }
+        thread.join(s.reader)
+        thread.destroy(s.reader)
+        s.reader = nil
+    }
+
+    if s.transport == .Streamable_HTTP {
+        http_end_session(s)
+        return
+    }
+
+    // Fechar o stdin sinaliza EOF: servidores bem comportados saem sozinhos.
+    if s.stdin != nil {
+        os.close(s.stdin)
+        s.stdin = nil
+    }
+    if s.process.pid != 0 {
+        _ = os.process_kill(s.process)
+        _, _ = os.process_wait(s.process)
+        s.process = {}
+    }
+}
+server_destroy :: proc(s: ^Server) {
+    if s == nil do return
+    server_stop(s)
+    delete(s.name)
+    delete(s.buffer)
+    if len(s.url) > 0 do delete(s.url)
+    oauth_tokens_destroy(&s.oauth_tokens)
+    if len(s.session_id) > 0 do delete(s.session_id)
+    if len(s.bearer) > 0 do delete(s.bearer)
+    if len(s.oauth_client_id) > 0 do delete(s.oauth_client_id)
+    if len(s.oauth_client_secret) > 0 do delete(s.oauth_client_secret)
+    for t in s.tools {
+        delete(t.name)
+        delete(t.description)
+        delete(t.schema_json)
+    }
+    for c in s.command do delete(c)
+    delete(s.command)
+    delete(s.tools)
+    if len(s.last_error) > 0 do delete(s.last_error)
+    // `dead_reason` NÃO é liberada: ver a nota em `mark_dead`.
+    for _, pending in s.pending {
+        if len(pending.line) > 0 do delete(pending.line)
+    }
+    delete(s.pending)
+    free(s)
+}
