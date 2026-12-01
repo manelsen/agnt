@@ -71,21 +71,26 @@ free_message_strings :: proc(msg: ^agnt_types.Message) {
     msg^ = {}
 }
 
+// Poda o histórico para caber no orçamento de contexto.
+//
+// Antes isto era um laço local que andava o corte enquanto a mensagem fosse
+// `.Tool` ou tivesse `tool_calls`. Duas regras de "fronteira de turno" moraram em
+// arquivos diferentes (`trim_history` aqui, `session_valid_prefix` na carga),
+// com implementações distintas da mesma ideia — e é exatamente essa fronteira
+// que, quando erra, produz histórico recusado pela API (400) ou, pior, um
+// `tool` sem o `assistant` que o declarou.
+//
+// Agora a fronteira é uma só, `session_cut_frontier`, usada pelos dois.
 trim_history :: proc(a: ^Agent) {
     msgs := a.session.messages
     if len(msgs) <= MAX_HISTORY_MESSAGES do return
 
-    // Nunca cortar no meio de um turno de tool: a API exige que todo
-    // tool_calls tenha os respectivos resultados e vice-versa.
-    cut := len(msgs) - MAX_HISTORY_MESSAGES
-    for cut < len(msgs) && (msgs[cut].role == .Tool || len(msgs[cut].tool_calls) > 0) {
-        cut += 1
-    }
+    cut := session_cut_frontier(msgs[:], len(msgs) - MAX_HISTORY_MESSAGES)
     if cut >= len(msgs) do return
 
     for i in 0 ..< cut {
-        // Todo content guardado na sessão é alocado no heap (ver comentário
-        // em `agent_loop` sobre nunca guardar literais), então é seguro liberar.
+        // Todo content guardado na sessão é alocado no heap (ver comentário em
+        // `agent_loop` sobre nunca guardar literais), então é seguro liberar.
         free_message_strings(&msgs[i])
     }
     remaining := len(msgs) - cut

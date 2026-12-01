@@ -61,32 +61,10 @@ Update_Response :: struct {
 }
 
 // Auxiliar para escapar strings JSON mantendo UTF-8 (emojis/acentos) brutos
-json_escape_utf8 :: proc(s: string, allocator := context.allocator) -> string {
-    b := strings.builder_make(allocator)
-    for r in s {
-        switch r {
-        case '"':  strings.write_string(&b, "\\\"")
-        case '\\': strings.write_string(&b, "\\\\")
-        case '\b': strings.write_string(&b, "\\b")
-        case '\f': strings.write_string(&b, "\\f")
-        case '\n': strings.write_string(&b, "\\n")
-        case '\r': strings.write_string(&b, "\\r")
-        case '\t': strings.write_string(&b, "\\t")
-        case:
-            // JSON exige que todos os caracteres de controle (< 0x20) sejam escapados
-            if r < 0x20 || r == 0x7F {
-                fmt.sbprintf(&b, "\\u%04x", u32(r))
-            } else {
-                strings.write_rune(&b, r)
-            }
-        }
-    }
-    return strings.to_string(b)
-}
 
 // Envia um pedaço de texto (já sem risco de estourar o limite do Telegram).
 telegram_post :: proc(s: ^Telegram_Channel, url: string, text: string) -> bool {
-    escaped_text := json_escape_utf8(text)
+    escaped_text := agnt_util.json_escape(text)
     defer delete(escaped_text)
 
     // Sem parse_mode: Markdown do Telegram quebra com texto comum

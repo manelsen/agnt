@@ -9,6 +9,8 @@ import "core:time"
 import "core:time/datetime"
 import "core:time/timezone"
 
+import "../agnt_util"
+
 // Agenda persistida.
 //
 // Sem isto, "me mande o resumo toda segunda às 9h" não existe: o agente só sabe
@@ -321,11 +323,11 @@ schedule_write :: proc(state_root: string, jobs: []Schedule_Job) -> bool {
     for job, i in jobs {
         if i > 0 do strings.write_string(&sb, ",")
         strings.write_string(&sb, `{"id":"`)
-        escaped_id := json_escape_session(job.id)
+        escaped_id := agnt_util.json_escape(job.id)
         strings.write_string(&sb, escaped_id)
         delete(escaped_id)
         strings.write_string(&sb, `","prompt":"`)
-        escaped_prompt := json_escape_session(job.prompt)
+        escaped_prompt := agnt_util.json_escape(job.prompt)
         strings.write_string(&sb, escaped_prompt)
         delete(escaped_prompt)
         strings.write_string(&sb, `","enabled":`)
