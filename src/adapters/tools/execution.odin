@@ -44,12 +44,16 @@ run_shell_command_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.To
     // sandbox, roda como antes. Com `data`, o plano é o do boot — e um plano
     // zerado, sem `bwrap`, RECUSA (falha fechada), que é o comportamento certo.
     plan := Sandbox_Plan{ mode = .Off }
+    // Tetos de recurso: lidos uma vez no boot e guardados no plano de sandbox.
+    // Zero = sem teto. Ausente `prlimit`, não entram no argv.
+    limits := Resource_Limits{}
     if self != nil {
         data := cast(^Workspace_Tool_Data)self
         if data != nil {
             workspace = data.workspace_path
             state_root = data.state_root
             plan = data.sandbox
+            limits = data.limits
         }
     }
 
@@ -83,6 +87,7 @@ run_shell_command_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.To
             workspace  = workspace,
             state_root = state_root,
             network    = args.network,
+            limits     = limits,
         }
         inner := sandbox_build_argv(plan, args.command, profile)
         defer delete(inner)
@@ -94,7 +99,22 @@ run_shell_command_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.To
         argv[0] = "setsid"
         copy(argv[1:], inner)
     } else {
-        argv = []string{"sh", "-c", `exec setsid bash -c "$1"`, "agnt-shell", args.command}
+        // Sem bwrap o comando ainda pode ter teto: `prlimit` não precisa de
+        // isolamento, só do binário. Ordem: prlimit ... -- sh -c "exec setsid ...".
+        limits_argv := sandbox_limits_argv(plan, limits)
+        if len(limits_argv) > 0 {
+            n := len(limits_argv)
+            argv = make([]string, n + 5, context.allocator)
+            copy(argv, limits_argv)
+            argv[n + 0] = "sh"
+            argv[n + 1] = "-c"
+            argv[n + 2] = `exec setsid bash -c "$1"`
+            argv[n + 3] = "agnt-shell"
+            argv[n + 4] = args.command   // último argumento de `sh -c`
+            defer delete(limits_argv)
+        } else {
+            argv = []string{"sh", "-c", `exec setsid bash -c "$1"`, "agnt-shell", args.command}
+        }
     }
     defer if plan.mode != .Off && plan.available do delete(argv)
 
@@ -232,6 +252,7 @@ make_execution_tools :: proc(workspace_path := "", state_root := "") -> [dynamic
     // comandos por sessão e um `which` em cada um seria fork desnecessário.
     mode := sandbox_mode_from_env()
     shell_data.sandbox = sandbox_detect(mode)
+    shell_data.limits = sandbox_limits_from_env()
     shell_data.state_root = strings.clone(state_root)
 
     append(&tools, agnt_ports.Tool{

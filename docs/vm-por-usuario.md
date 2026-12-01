@@ -144,11 +144,49 @@ Rejeitada por três motivos medidos:
 - **Cofre de credenciais**: não desenhado; a parte medível (cripto) não foi
   atacada ainda.
 
-## 6. Próximo passo concreto
+## 6. Degrau 1,5 — entregue, e com o desenho corrigido pela medição
 
-`cgroup v2` para sessão de shell: teto de memória e CPU por comando, medindo
-consumo antes/depois. É o único pedaço do caminho para "VM por usuário" que este
-ambiente consegue provar com número — e resolve a metade do degrau 2 que o
-usuário sente (um agente não derruba o vizinho).
+O plano era cgroup v2. **A medição derrubou o plano:**
 
-O resto espera máquina com `/dev/kvm`.
+| tentativa | resultado |
+|---|---|
+| `mkdir /sys/fs/cgroup/agnt` | `Permission denied` |
+| `unshare --cgroup --mount` | `Operation not permitted` |
+| `systemd-run --user --scope` | `Failed to connect to bus: No medium found` |
+| `cgroup.subtree_control` gravável | nenhum |
+| `sudo mkdir` + `memory.max=20M` | **funciona** — OOM, `memory.peak` 19.996.672 |
+
+Ou seja: cgroup funciona aqui **só como root**. Um agente que precisa de root
+para se limitar é um agente que já perdeu — e o produto roda como usuário.
+
+**Entregue em vez disso:** `prlimit` por comando, sem privilégio nenhum.
+
+```
+prlimit --as=<bytes> --data=<bytes> --cpu=<secs> -- <sandbox>
+```
+
+Medido, sem root:
+
+| limite | efeito |
+|---|---|
+| `--as=20000000` (20 MB), alocar 100 MB | `MemoryError` limpo, exit 1 |
+| `--cpu=1`, laço infinito | morre em **1,00 s** |
+
+O que isso não pega: um `fork` que gera filhos (RLIMIT é por processo). Para
+multi-tenant de verdade, cgroup — e root — continuam sendo o caminho.
+
+### O bug que a prova com o binário encontrou
+
+`--as=64M` **não é 64 megabytes**: o `prlimit` do util-linux 2.38 lê o sufixo
+como bytes e o processo morre com SIGSEGV no carregamento do interpretador.
+Um limite de 64 bytes mata até o `/bin/true`.
+
+O sintoma é cruel: parece falta de memória da máquina, não unidade errada. O
+argv estava "bem formado" e o teste do argv passava. Só executar pegou. Por
+isso a unidade agora é bytes explícitos (`--as=67108864`), com o motivo no
+código.
+
+## 7. O que continua esperando máquina com `/dev/kvm`
+
+Kernel separado. Tudo o mais do caminho para multi-tenant que este ambiente
+consegue provar está provado.
