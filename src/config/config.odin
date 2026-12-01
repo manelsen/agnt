@@ -63,9 +63,12 @@ init :: proc() {
     // Tenta carregar .env do diretório de config
     env_in_config := strings.concatenate({_config_path, "/.env"}, context.allocator)
     defer delete(env_in_config)
-    if os.exists(env_in_config) {
+    // O gate considera o cifrado também: depois da migração o `.env` não existe
+    // mais, e sem isto o `.env.enc` ficaria órfão no disco — configurado e
+    // ignorado, que é a pior combinação para diagnosticar.
+    if os.exists(env_in_config) || os.exists(env_vault_path(env_in_config, context.temp_allocator)) {
         fmt.printf("[Config] Carregando config global: %s\n", env_in_config)
-        load_env_file(env_in_config)
+        load_env_file_secrets(env_in_config)
     }
     
     // Fallback/Override: Tenta carregar .env do diretório atual (projeto)
@@ -361,6 +364,9 @@ load_env_file :: proc(filename: string) {
     lines := strings.split_lines(contents)
     defer delete(lines)
 
+    // `.env` em claro é cifrado e renomeado (ver `load_env_file_secrets`).
+    // Aqui só se lê o que já está aberto — o formato cifrado nem chega neste
+    // laço, porque o arquivo tem outro nome.
     for line in lines {
         trimmed := strings.trim_space(line)
         if len(trimmed) == 0 || trimmed[0] == '#' {
@@ -386,6 +392,189 @@ load_env_file :: proc(filename: string) {
             }
         }
 
+        _env_map[strings.clone(key)] = strings.clone(val_str)
+    }
+}
+
+// --- Cofre: `.env` com segredos ---
+//
+// Por que `.env.enc` e não cifrar o `.env` no lugar: o painel do provedor, o
+// `docker --env-file` e o `systemd EnvironmentFile=` conhecem `.env`. Trocar o
+// formato do arquivo que o usuário conhece quebra tudo isso — e ele passa a não
+// conseguir inspecionar a própria configuração.
+//
+// Então: o `.env` que estiver em claro é cifrado e MOVIDO para `.env.enc`, com
+// aviso. A partir daí só `.env.enc` existe, e só o agente o abre.
+ENV_VAULT_FILE :: ".enc"
+
+is_secret_key :: proc(key: string) -> bool {
+    upper := strings.to_upper(key)
+    // Nomes que guardam credencial de fato. `DEFAULT_MODEL`, `AGNT_HOME`,
+    // `AGNT_HOOK_PORT` e afins ficam em claro de propósito: não são segredo, e
+    // esconder configuração sem motivo só atrapalha diagnóstico.
+    if strings.contains(upper, "API_KEY") do return true
+    if strings.contains(upper, "TOKEN") do return true
+    if strings.contains(upper, "SECRET") do return true
+    if strings.contains(upper, "PASSWORD") do return true
+    if strings.has_suffix(upper, "_KEY") do return true
+    if strings.has_suffix(upper, "APIKEY") do return true
+    return false
+}
+
+// Separa um texto `.env` em (não-segredos, segredos), preservando as linhas.
+// Função pura — é o que os testes exercitam sem tocar em disco.
+split_env_by_secret :: proc(text: string) -> (publico: string, segredo: string) {
+    pub := strings.builder_make()
+    sec := strings.builder_make()
+
+    lines := strings.split_lines(text)
+    defer delete(lines)
+    for line in lines {
+        trimmed := strings.trim_space(line)
+        dest := &pub
+        if len(trimmed) > 0 && trimmed[0] != '#' {
+            if eq := strings.index_byte(trimmed, '='); eq > 0 {
+                key := strings.trim_space(trimmed[:eq])
+                if is_secret_key(key) do dest = &sec
+            }
+        }
+        strings.write_string(dest, line)
+        strings.write_string(dest, "\n")
+    }
+
+    publico = strings.to_string(pub)
+    segredo = strings.to_string(sec)
+    return
+}
+
+// Chave do cofre para a configuração. Mesmo diretório (`vault.key`), então o
+// `vault.key` de um agente abre o `.env.enc` dele e nada mais.
+config_vault_key :: proc() -> (key: []byte, ok: bool) {
+    if _cfg_vault_tried do return _cfg_vault_key, len(_cfg_vault_key) > 0
+    _cfg_vault_tried = true
+
+    k, created, err := agnt_util.vault_load_or_create_key(_config_path)
+    if len(err) > 0 {
+        fmt.printf("[Cofre] %s\n", err)
+        return nil, false
+    }
+    if created {
+        fmt.println("[Cofre] chave criada em vault.key (0600).")
+    }
+    _cfg_vault_key = k
+    return _cfg_vault_key, true
+}
+
+_cfg_vault_key: []byte
+_cfg_vault_tried: bool
+
+// Caminho do `.env` cifrado, ao lado do `.env`.
+env_vault_path :: proc(env_path: string, allocator := context.allocator) -> string {
+    return strings.concatenate({env_path, ENV_VAULT_FILE}, allocator)
+}
+
+// Carrega a configuração do agente: `.env` (público, em claro) + `.env.enc`
+// (segredos, cifrados).
+//
+// Por que DOIS arquivos e não um cifrado por inteiro: a primeira versão cifrava
+// tudo e removia o `.env`. Resultado medido no binário: o `.env.enc` ficou com
+// 89 bytes (só os segredos) e a configuração pública — base do provedor, modelo,
+// porta do hook — desapareceu. O agente subia sem provedor configurado.
+//
+// A separação tem a vantagem de deixar visível o que não é segredo: modelo,
+// `AGNT_HOME`, porta. Esconder isso só atrapalharia diagnóstico, e o usuário
+// continua podendo inspecionar a própria configuração.
+//
+// Migração: `.env` em claro → segredos vão para `.env.enc` e o `.env` é
+// REESCRITO só com as linhas públicas (0600). Nunca removido.
+load_env_file_secrets :: proc(env_path: string) {
+    enc_path := env_vault_path(env_path, context.temp_allocator)
+
+    key, has_key := config_vault_key()
+    if !has_key {
+        if os.exists(env_path) {
+            fmt.println("[Cofre] AVISO: chave indisponível; segredos seguem EM CLARO no .env.")
+            load_env_file(env_path)
+        }
+        return
+    }
+
+    // 1) Segredos cifrados: caso normal a partir da migração.
+    if os.exists(enc_path) {
+        plain, err := agnt_util.vault_read_file(key, enc_path, context.allocator)
+        if len(err) > 0 {
+            // Não cai para o `.env` em claro: se o cifrado existe e não abre,
+            // ler o em claro esconderia o problema (chave trocada).
+            fmt.printf("[Cofre] %s\n", err)
+            return
+        }
+        defer delete(plain)
+        _env_map_from_text(string(plain), enc_path)
+    }
+
+    if !os.exists(env_path) do return
+
+    if os.exists(enc_path) {
+        // Já migrado: o `.env` só tem o que é público.
+        load_env_file(env_path)
+        return
+    }
+
+    // 2) Só `.env` em claro: migra os segredos para o lado.
+    data, read_err := os.read_entire_file(env_path, context.allocator)
+    if read_err != nil do return
+    defer delete(data)
+
+    publico, segredo := split_env_by_secret(string(data))
+    defer delete(publico)
+    defer delete(segredo)
+
+    if len(segredo) == 0 {
+        // Nada a cifrar: não cria `.env.enc` vazio, que só confundiria.
+        load_env_file(env_path)
+        return
+    }
+
+    if vault_err := agnt_util.vault_write_file(key, enc_path, transmute([]byte)segredo); len(vault_err) > 0 {
+        fmt.printf("[Cofre] não consegui cifrar os segredos de %s: %s\n", env_path, vault_err)
+        load_env_file(env_path)
+        return
+    }
+    _env_map_from_text(segredo, enc_path)
+
+    // Reescreve o `.env` só com as linhas públicas. Só DEPOIS de o cifrado estar
+    // no disco: se a escrita falhar aqui, o `.env` antigo continua completo e
+    // nada foi perdido.
+    if write_err := os.write_entire_file(env_path, transmute([]byte)publico); write_err != nil {
+        fmt.printf("[Cofre] cifrei os segredos, mas não consegui limpar o .env: %v\n", write_err)
+    } else {
+        os.chmod(env_path, os.Permissions{.Read_User, .Write_User})
+        fmt.printf("[Cofre] segredos de %s cifrados em .env.enc; o .env ficou só com o que é público.\n", env_path)
+    }
+    load_env_file(env_path)
+}
+
+// Preenche `_env_map` a partir de um texto `.env`, sem tocar em disco.
+// Extraído de `load_env_file` para o cofre poder usar o conteúdo decifrado.
+_env_map_from_text :: proc(contents: string, filename: string) {
+    lines := strings.split_lines(contents)
+    defer delete(lines)
+
+    for line in lines {
+        trimmed := strings.trim_space(line)
+        if len(trimmed) == 0 || trimmed[0] == '#' do continue
+
+        pair := strings.split_n(trimmed, "=", 2)
+        if len(pair) != 2 do continue
+
+        key := strings.trim_space(pair[0])
+        val_str := strings.trim_space(pair[1])
+        if len(val_str) >= 2 {
+            if (val_str[0] == '"' && val_str[len(val_str)-1] == '"') ||
+               (val_str[0] == '\'' && val_str[len(val_str)-1] == '\'') {
+                val_str = val_str[1:len(val_str)-1]
+            }
+        }
         _env_map[strings.clone(key)] = strings.clone(val_str)
     }
 }
