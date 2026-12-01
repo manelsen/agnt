@@ -135,6 +135,7 @@ server_start :: proc(name: string, command: []string) -> (s: ^Server, ok: bool) 
 
 // Abre pipes, sobe o processo e a thread leitora para `s`. Não faz handshake:
 // usado tanto pelo `server_start` quanto pela reconexão.
+@(private="file")
 stdio_spawn :: proc(s: ^Server) -> bool {
     in_r, in_w, p_err := os.pipe()
     if p_err != nil do return false
@@ -179,6 +180,7 @@ stdio_spawn :: proc(s: ^Server) -> bool {
     return true
 }
 
+@(private)
 server_stop :: proc(s: ^Server) {
     if s == nil do return
     s.alive = false
@@ -243,6 +245,7 @@ server_destroy :: proc(s: ^Server) {
 
 // Registra o motivo da última falha, com exclusão mútua: em tools paralelas
 // várias threads leem e escrevem este campo.
+@(private="file")
 set_error :: proc(s: ^Server, msg: string) {
     sync.mutex_lock(&s.error_lock)
     if len(s.last_error) > 0 do delete(s.last_error)
@@ -251,6 +254,7 @@ set_error :: proc(s: ^Server, msg: string) {
 }
 
 // Compat com o nome antigo.
+@(private)
 server_set_error :: proc(s: ^Server, msg: string) {
     set_error(s, msg)
 }
@@ -269,6 +273,7 @@ READER_WAIT :: 200 // ms
 // Espera o pipe ter dados (ou EOF) sem gastar CPU. `timeout_ms` limita a
 // espera para que `reader_stop` seja observado. Faz polling porque o core:os
 // não expõe leitura com timeout; o custo é zero quando há dados.
+@(private="file")
 wait_readable :: proc(s: ^Server, timeout_ms: i32) -> (ready: bool, err: os.Error) {
     if s.stdout == nil do return false, nil
     fd := linux.Fd(os.fd(s.stdout))
@@ -291,6 +296,7 @@ wait_readable :: proc(s: ^Server, timeout_ms: i32) -> (ready: bool, err: os.Erro
 // e acorda a thread que espera. Notificações e requisições do servidor são
 // tratadas aqui mesmo.
 
+@(private="file")
 reader_loop :: proc(t: ^thread.Thread) {
     s := cast(^Server)t.data
 
@@ -378,6 +384,7 @@ reader_loop :: proc(t: ^thread.Thread) {
 }
 
 // Índice do primeiro `needle` em `data` (-1 se não houver).
+@(private="file")
 slice_index_byte :: proc(data: []byte, needle: byte) -> int {
     for b, i in data {
         if b == needle do return i
@@ -386,6 +393,7 @@ slice_index_byte :: proc(data: []byte, needle: byte) -> int {
 }
 
 // Marca o servidor como morto e acorda todos os que esperam por resposta.
+@(private="file")
 mark_dead :: proc(s: ^Server, reason: string) {
     sync.mutex_lock(&s.error_lock)
     // Não clonar: `mark_dead` roda na THREAD LEITORA e `server_destroy` na
@@ -407,6 +415,7 @@ mark_dead :: proc(s: ^Server, reason: string) {
 }
 
 // Escreve uma linha no stdin com exclusão mútua (linhas não podem intercalar).
+@(private="file")
 write_raw :: proc(s: ^Server, line: string) -> bool {
     if s == nil || s.stdin == nil do return false
     sync.mutex_lock(&s.write_lock)
@@ -430,6 +439,7 @@ write_raw :: proc(s: ^Server, line: string) -> bool {
 // Seguro para várias threads no transporte stdio: a requisição é registrada
 // numa tabela de pendentes e a thread leitora entrega a resposta do `id`
 // correspondente. No transporte HTTP cada chamada já é independente.
+@(private="file")
 server_request :: proc(s: ^Server, method: string, params: Maybe(json.Value)) -> (result: json.Value, ok: bool) {
     if s == nil || !s.alive do return nil, false
 
@@ -509,6 +519,7 @@ server_request :: proc(s: ^Server, method: string, params: Maybe(json.Value)) ->
 }
 
 // Converte uma mensagem de resposta em `result`, registrando erros do servidor.
+@(private="file")
 finish_response :: proc(s: ^Server, msg: ^RPC_Message) -> (result: json.Value, ok: bool) {
     if err_value, has_error := msg.error.?; has_error {
         set_error(s, fmt.tprintf("erro do servidor: %s (código %d)", err_value.message, err_value.code))
@@ -524,6 +535,7 @@ finish_response :: proc(s: ^Server, msg: ^RPC_Message) -> (result: json.Value, o
 }
 
 // Envia uma notificação (sem `id`), por qualquer transporte.
+@(private="file")
 server_send_notification :: proc(s: ^Server, line: string) -> bool {
     if s == nil || !s.alive do return false
     if s.transport == .Streamable_HTTP do return http_notify(s, line)
@@ -531,6 +543,7 @@ server_send_notification :: proc(s: ^Server, line: string) -> bool {
 }
 
 // Handshake: `initialize` + `notifications/initialized`.
+@(private)
 server_initialize :: proc(s: ^Server) -> bool {
     // Toda string aqui é clonada: o map é destruído depois e `delete` em
     // literal de string derruba o processo.
@@ -559,6 +572,7 @@ server_initialize :: proc(s: ^Server) -> bool {
 
 // Descarta a lista de tools e busca de novo. Usado na reconexão: o servidor
 // pode ter subido com outra versão/allowlist.
+@(private="file")
 mcp_refresh_tools :: proc(s: ^Server) -> bool {
     for t in s.tools {
         delete(t.name)
@@ -613,6 +627,7 @@ server_list_tools :: proc(s: ^Server) -> bool {
 }
 
 // Converte um item de `tools/list` em `Remote_Tool` (tudo clonado).
+@(private="file")
 remote_tool_from :: proc(tool: json.Value) -> (out: Remote_Tool, ok: bool) {
     obj, is_obj := tool.(json.Object)
     if !is_obj do return {}, false
@@ -652,6 +667,7 @@ remote_tool_from :: proc(tool: json.Value) -> (out: Remote_Tool, ok: bool) {
 // está fora do ar de verdade, insistir a cada tool só gasta tempo.
 RECONNECT_COOLDOWN :: 30 * time.Second
 
+@(private="file")
 server_reconnect :: proc(s: ^Server) -> bool {
     if s == nil || s.transport != .Stdio || len(s.command) == 0 do return false
 
