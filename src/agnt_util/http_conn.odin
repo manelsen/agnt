@@ -184,6 +184,10 @@ conn_read :: proc(c: ^Conn, buf: []byte) -> (n: int, err: Http_Error) {
 
 // Escreve a requisição e lê a resposta. Devolve status e `Location` (clonado,
 // quando há redirect).
+//
+// Era uma função de 241 linhas com quatro seções e 13 `return` repetindo a mesma
+// tupla de quatro valores. Cada seção virou uma função com contrato próprio;
+// esta ficou sendo o que sempre foi: a ordem das quatro.
 @(private)
 conn_exchange :: proc(
 	c: ^Conn,
@@ -194,11 +198,37 @@ conn_exchange :: proc(
 	on_chunk: Http_Chunk_Cb,
 	out_headers: ^[dynamic]Header,
 ) -> (status: int, location: string, location_owned: string, err: Http_Error) {
-	// --- montagem da requisição ---
-	// Alocador próprio, liberado no fim: usar `context.temp_allocator` aqui e
-	// limpá-lo com `free_all` invalidaria strings que o CHAMADOR guardou nessa
-	// arena (o fluxo OAuth monta o `redirect_uri` com `tprintf` e continua
-	// usando depois desta chamada — virou 31 bytes NUL quando eu limpava).
+	if werr := conn_write_request(c, u, req); werr != .None {
+		return 0, "", "", werr
+	}
+
+	reader: Response_Reader
+	reader_init(&reader, c, user, on_chunk)
+
+	status_num, serr := conn_read_status(&reader)
+	if serr != .None {
+		return 0, "", "", serr
+	}
+
+	loc, loc_owned, content_length, chunked, connection_close, herr :=
+		conn_read_headers(&reader, want_location, status_num, out_headers)
+	if herr != .None {
+		return 0, "", "", herr
+	}
+
+	if berr := conn_read_body(&reader, req.method, status_num, content_length, chunked, connection_close, user, on_chunk); berr != .None {
+		return status_num, loc, loc_owned, berr
+	}
+	return status_num, loc, loc_owned, .None
+}
+
+// Monta e envia a requisição. Só a escrita: quem chama já tem a conexão aberta.
+//
+// O buffer usa alocador próprio (não `context.temp_allocator`): o chamador pode
+// ter strings vivas na arena dele — o fluxo OAuth monta o `redirect_uri` com
+// `tprintf` e continua usando depois desta chamada.
+@(private)
+conn_write_request :: proc(c: ^Conn, u: Url, req: Http_Request) -> Http_Error {
 	sb := strings.builder_make(context.allocator)
 	defer strings.builder_destroy(&sb)
 
@@ -249,17 +279,21 @@ conn_exchange :: proc(
 
 	// O buffer já está montado; o token só existe aqui e no socket.
 	if werr := conn_write(c, transmute([]byte)strings.to_string(sb)); werr != .None {
-		return 0, "", "", werr
+		return werr
 	}
+	return .None
+}
 
-	// --- leitura ---
-	reader: Response_Reader
-	reader_init(&reader, c, user, on_chunk)
-
-	line, line_err := reader_read_until(&reader, '\n')
+// Lê a linha de status (`HTTP/1.1 200 OK`) e devolve só o código.
+//
+// HTTP/1.0 é aceito: `http.server` do Python responde 1.0 por padrão, e um
+// cliente que só falasse 1.1 trataria servidor válido como protocolo inválido.
+@(private)
+conn_read_status :: proc(r: ^Response_Reader) -> (status: int, err: Http_Error) {
+	line, line_err := reader_read_until(r, '\n')
 	if line_err != .None {
 		delete(line)
-		return 0, "", "", line_err
+		return 0, line_err
 	}
 	defer delete(line)
 	status_line := strings.trim_right_space(string(line))
@@ -268,11 +302,11 @@ conn_exchange :: proc(
 	// HTTP/1.0 é aceito: `http.server` do Python responde 1.0 por padrão, e um
 	// cliente que só fala 1.1 tratava servidor válido como protocolo inválido.
 	if !strings.has_prefix(status_line, "HTTP/1.") && !strings.has_prefix(status_line, "HTTP/1") {
-		return 0, "", "", .Protocol
+		return 0, .Protocol
 	}
 	sp := strings.index_byte(status_line, ' ')
 	if sp < 0 || len(status_line) < sp + 4 {
-		return 0, "", "", .Protocol
+		return 0, .Protocol
 	}
 	code_str := status_line[sp + 1:]
 	if sp2 := strings.index_byte(code_str, ' '); sp2 > 0 {
@@ -280,27 +314,49 @@ conn_exchange :: proc(
 	}
 	status_num := 0
 	for ch in code_str {
-		if ch < '0' || ch > '9' do return 0, "", "", .Protocol
+		if ch < '0' || ch > '9' do return 0, .Protocol
 		status_num = status_num * 10 + int(ch - '0')
 	}
 	if status_num < 100 || status_num > 599 {
-		return 0, "", "", .Protocol
+		return 0, .Protocol
 	}
 
-	// --- headers de resposta ---
-	content_length := -1
-	chunked := false
-	connection_close := false
+	return status_num, .None
+}
+
+// Lê os headers de resposta até a linha em branco.
+//
+// Devolve o que a leitura do corpo precisa (tamanho declarado, chunked,
+// `Connection: close`) e o `Location` clonado quando é redirect que interessa.
+// Todos os headers vão para `out_headers`: o MCP depende de `Mcp-Session-Id` e
+// `WWW-Authenticate`.
+@(private)
+conn_read_headers :: proc(
+	r: ^Response_Reader,
+	want_location: bool,
+	status_num: int,
+	out_headers: ^[dynamic]Header,
+) -> (
+	location: string,
+	location_owned: string,
+	content_length: int,
+	chunked: bool,
+	connection_close: bool,
+	err: Http_Error,
+) {
+	content_length = -1
+	chunked = false
+	connection_close = false
 	seen_bytes := 0
 	for {
-			hline, herr := reader_read_until(&reader, '\n')
-			if herr != .None {
+		hline, herr := reader_read_until(r, '\n')
+		if herr != .None {
 			delete(hline)
-			return 0, "", "", herr
+			return "", "", -1, false, false, herr
 		}
 		defer delete(hline)
 		seen_bytes += len(hline)
-		if seen_bytes > Http_Max_Header do return 0, "", "", .Protocol
+		if seen_bytes > Http_Max_Header do return "", "", -1, false, false, .Protocol
 
 		text := strings.trim_right_space(string(hline))
 		if len(text) == 0 do break // fim dos headers
@@ -321,7 +377,7 @@ conn_exchange :: proc(
 				}
 				length = length * 10 + int(ch - '0')
 				if length > Http_Max_Body {
-					return 0, "", "", .Too_Large
+					return "", "", -1, false, false, .Too_Large
 				}
 			}
 			if valid do content_length = length
@@ -350,19 +406,33 @@ conn_exchange :: proc(
 		})
 	}
 
-	// --- corpo ---
+	return location, location_owned, content_length, chunked, connection_close, .None
+}
+
+// Lê e entrega o corpo ao callback, conforme a delimitação que veio nos headers.
+@(private)
+conn_read_body :: proc(
+	r: ^Response_Reader,
+	method: string,
+	status_num: int,
+	content_length: int,
+	chunked: bool,
+	connection_close: bool,
+	user: rawptr,
+	on_chunk: Http_Chunk_Cb,
+) -> Http_Error {
 	// Sem corpo por definição. Não levar em conta Content-Length aqui: um
 	// `Keep-Alive: timeout=...` junto de `Connection: close` deixa o servidor
 	// segurando a conexão até o timeout dele, e ler os bytes "prometidos" trava.
-	if status_num == 204 || status_num == 304 || req.method == "HEAD" {
-		return status_num, location, location_owned, .None
+	if status_num == 204 || status_num == 304 || method == "HEAD" {
+		return .None
 	}
 
 	if chunked {
-		if cerr := read_chunked(&reader); cerr != .None {
-			return status_num, location, location_owned, cerr
+		if cerr := read_chunked(r); cerr != .None {
+			return cerr
 		}
-		return status_num, location, location_owned, .None
+		return .None
 	}
 
 	if content_length < 0 || connection_close {
@@ -371,19 +441,19 @@ conn_exchange :: proc(
 		// (ou maior que o corpo real) sem que o cliente tenha como saber antes.
 		buf: [16 * 1024]byte
 		for {
-				n, rerr := reader_read(&reader, buf[:])
+				n, rerr := reader_read(r, buf[:])
 			if n > 0 {
 				if !on_chunk(user, buf[:n]) {
-					return status_num, location, location_owned, .None
+					return .None
 				}
 			}
 			if rerr == .Closed do break
 			if rerr != .None {
-				return status_num, location, location_owned, rerr
+				return rerr
 			}
 			if n == 0 do break
 		}
-		return status_num, location, location_owned, .None
+		return .None
 	}
 
 	if content_length >= 0 {
@@ -391,40 +461,41 @@ conn_exchange :: proc(
 		buf: [16 * 1024]byte
 		for remaining > 0 {
 			want := min(len(buf), remaining)
-			n, rerr := reader_read(&reader, buf[:want])
+			n, rerr := reader_read(r, buf[:want])
 			if n > 0 {
 				if !on_chunk(user, buf[:n]) {
-					return status_num, location, location_owned, .None
+					return .None
 				}
 				remaining -= n
 			}
 			if rerr != .None {
-				return status_num, location, location_owned, rerr
+				return rerr
 			}
 			if n == 0 {
-				return status_num, location, location_owned, .Closed
+				return .Closed
 			}
 		}
-		return status_num, location, location_owned, .None
+		return .None
 	}
 
 	// Sem Content-Length e sem chunked: lê até o servidor fechar.
 	buf: [16 * 1024]byte
 	for {
-		n, rerr := reader_read(&reader, buf[:])
+		n, rerr := reader_read(r, buf[:])
 		if n > 0 {
 			if !on_chunk(user, buf[:n]) {
-				return status_num, location, location_owned, .None
+				return .None
 			}
 		}
 		if rerr == .Closed do break
 		if rerr != .None {
-			return status_num, location, location_owned, rerr
+			return rerr
 		}
 		if n == 0 do break
 	}
-	return status_num, location, location_owned, .None
+	return .None
 }
+
 
 // então `c.int(...)` não compila.
 @(private)
