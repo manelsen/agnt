@@ -91,7 +91,7 @@ compatible_complete :: proc(self: rawptr, session: ^agnt_types.Session, tools: [
         first_msg = false
         
         strings.write_string(&buf, `{"role":"system","content":"`)
-        escaped := json_escape_utf8(msg.content)
+        escaped := agnt_util.json_escape(msg.content)
         strings.write_string(&buf, escaped)
         delete(escaped)
         strings.write_string(&buf, `"}`)
@@ -130,7 +130,7 @@ compatible_complete :: proc(self: rawptr, session: ^agnt_types.Session, tools: [
                 strings.write_string(&buf, `","type":"function","function":{"name":"`)
                 strings.write_string(&buf, tc.function.name)
                 strings.write_string(&buf, `","arguments":"`)
-                esc_args := json_escape_utf8(tc.function.arguments)
+                esc_args := agnt_util.json_escape(tc.function.arguments)
                 strings.write_string(&buf, esc_args)
                 delete(esc_args)
                 strings.write_string(&buf, `"}}`)
@@ -138,7 +138,7 @@ compatible_complete :: proc(self: rawptr, session: ^agnt_types.Session, tools: [
             strings.write_string(&buf, "]")
         } else {
             strings.write_string(&buf, `,"content":"`)
-            escaped := json_escape_utf8(msg.content)
+            escaped := agnt_util.json_escape(msg.content)
             strings.write_string(&buf, escaped)
             delete(escaped)
             strings.write_string(&buf, `"`)
@@ -163,7 +163,7 @@ compatible_complete :: proc(self: rawptr, session: ^agnt_types.Session, tools: [
             strings.write_string(&buf, `{"type":"function","function":{"name":"`)
             strings.write_string(&buf, t.name)
             strings.write_string(&buf, `","description":"`)
-            desc_esc := json_escape_utf8(t.description)
+            desc_esc := agnt_util.json_escape(t.description)
             strings.write_string(&buf, desc_esc)
             delete(desc_esc)
             strings.write_string(&buf, `","parameters":`)
@@ -370,28 +370,6 @@ free_completion_response :: proc(r: ^Completion_Response) {
 }
 
 // Auxiliar para escapar strings JSON mantendo UTF-8
-json_escape_utf8 :: proc(s: string, allocator := context.allocator) -> string {
-    b := strings.builder_make(allocator)
-    for r in s {
-        switch r {
-        case '"':  strings.write_string(&b, "\\\"")
-        case '\\': strings.write_string(&b, "\\\\")
-        case '\b': strings.write_string(&b, "\\b")
-        case '\f': strings.write_string(&b, "\\f")
-        case '\n': strings.write_string(&b, "\\n")
-        case '\r': strings.write_string(&b, "\\r")
-        case '\t': strings.write_string(&b, "\\t")
-        case:
-            // JSON exige que todos os caracteres de controle (< 0x20) sejam escapados
-            if r < 0x20 || r == 0x7F {
-                fmt.sbprintf(&b, "\\u%04x", u32(r))
-            } else {
-                strings.write_rune(&b, r)
-            }
-        }
-    }
-    return strings.to_string(b)
-}
 
 
 // Executa o curl em modo streaming e entrega cada pedaço de texto ao hook.

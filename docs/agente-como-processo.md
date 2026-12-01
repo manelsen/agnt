@@ -292,3 +292,57 @@ deixou de repetir a cada gravação da agenda (`schedule_load_with(…, warn=fal
 - **`at_hhmm` virando o minuto** com fuso de verdade: o sandbox é `Etc/UTC` e o
   teste esperaria até 24 h.
 - **Telegram real**: a leitora e o `poll` remoto não foram exercitados com bot.
+
+---
+
+# Rodada 30 — refatoração das duplicações que a rodada 29 expôs
+
+Sem mudança de comportamento pretendida; duas consolidações e um bug pequeno que
+a consolidação **revelou**.
+
+| Antes | Depois |
+|---|---|
+| `json_escape_utf8` em `channels/telegram.odin`, `json_escape_utf8` em `providers/compatible.odin`, `json_escape_session` em `agnt_core/session_store.odin`, e uma cópia em `agnt_core/schedule.odin` | uma função, `agnt_util.json_escape` |
+| "fronteira de turno" implementada duas vezes (`trim_history` no agente, `session_valid_prefix` na carga) | `session_cut_frontier`, uma só |
+
+## Por que essas duas
+
+Não é estética. As quatro cópias do escape já tinham **divergido nos
+comentários** — o primeiro passo da divergência de comportamento. A próxima
+divergência seria num caso de escape (barra invertida, controle), onde o
+resultado não é "feio": é JSON inválido e requisição recusada pelo provedor.
+
+A fronteira de turno é a regra que, quando erra, produz histórico inválido para a
+API (400) ou um `tool` sem o `assistant` que o declarou. Ter duas implementações
+da mesma regra é ter duas chances de errar de formas diferentes.
+
+## Bug encontrado pela consolidação
+
+`session_cut_frontier` devolvia o **índice de entrada** quando ele passava do fim
+do array. O `trim_history` nunca chamava assim (só com `start < len`), mas a
+função é pública e o resultado era usado para fatiar: índice 99 num array de 4
+mensagens. Agora entra com `clamp(start, 0, len(msgs))` — o teste que falhou está
+em `tests/refactor_test.odin`.
+
+## Testes (6 novos, 184 no total)
+
+- tabela de casos do escape (aspas, barra, `\n \t \r \b \f`, controle `\x01`,
+  DEL, UTF-8 intacto);
+- **ida e volta pelo parser**: o texto escapado, embutido numa string JSON, tem
+  que ser aceito por `json.parse` e voltar idêntico — é o teste que pega escape
+  esquecido;
+- sessão com aspas/barra/quebra de linha grava e volta;
+- `session_cut_frontier` avançando sobre turno de tool, parando em fronteira
+  limpa, pulando `.Tool` órfã e tratando índice fora do array;
+- `trim_history` deixa um histórico que começa em fronteira válida e preserva o
+  fim.
+
+## Números
+
+- `-o:speed`: 1.264.160 → **1.259.888 B** (−4.272 B)
+- `src.bin` (`-vet`): 1.876.304 → **1.871.528 B** (−4.776 B)
+- suíte: 184 testes em 6,5 s; zero `bad free`, zero vazamento nos arquivos novos.
+
+Prova com o binário: agenda com `prompt` contendo `"aspas"` e `\ barra` dispara e
+regrava o arquivo com os escapes certos, e a mensagem chega ao laço com o texto
+original.

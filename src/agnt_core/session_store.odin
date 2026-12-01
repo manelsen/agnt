@@ -7,6 +7,7 @@ import "core:strings"
 import "core:time"
 
 import "../agnt_types"
+import "../agnt_util"
 
 // Persistência da sessão.
 //
@@ -59,7 +60,7 @@ session_to_json :: proc(s: ^agnt_types.Session) -> string {
     defer strings.builder_destroy(&sb)
 
     strings.write_string(&sb, `{"id":"`)
-    escaped_id := json_escape_session(s.id)
+    escaped_id := agnt_util.json_escape(s.id)
     defer delete(escaped_id)
     strings.write_string(&sb, escaped_id)
     strings.write_string(&sb, `","messages":[`)
@@ -69,14 +70,14 @@ session_to_json :: proc(s: ^agnt_types.Session) -> string {
         strings.write_string(&sb, `{"role":"`)
         strings.write_string(&sb, role_to_name(msg.role))
         strings.write_string(&sb, `","content":"`)
-        escaped_content := json_escape_session(msg.content)
+        escaped_content := agnt_util.json_escape(msg.content)
         strings.write_string(&sb, escaped_content)
         delete(escaped_content)
         strings.write_string(&sb, `","timestamp":`)
         fmt.sbprintf(&sb, "%d", time.to_unix_seconds(msg.timestamp))
 
         if len(msg.tool_call_id) > 0 {
-            escaped_tcid := json_escape_session(msg.tool_call_id)
+            escaped_tcid := agnt_util.json_escape(msg.tool_call_id)
             strings.write_string(&sb, `,"tool_call_id":"`)
             strings.write_string(&sb, escaped_tcid)
             delete(escaped_tcid)
@@ -88,15 +89,15 @@ session_to_json :: proc(s: ^agnt_types.Session) -> string {
             for tc, j in msg.tool_calls {
                 if j > 0 do strings.write_string(&sb, ",")
                 strings.write_string(&sb, `{"id":"`)
-                e_id := json_escape_session(tc.id)
+                e_id := agnt_util.json_escape(tc.id)
                 strings.write_string(&sb, e_id)
                 delete(e_id)
                 strings.write_string(&sb, `","name":"`)
-                e_name := json_escape_session(tc.function.name)
+                e_name := agnt_util.json_escape(tc.function.name)
                 strings.write_string(&sb, e_name)
                 delete(e_name)
                 strings.write_string(&sb, `","arguments":"`)
-                e_args := json_escape_session(tc.function.arguments)
+                e_args := agnt_util.json_escape(tc.function.arguments)
                 strings.write_string(&sb, e_args)
                 delete(e_args)
                 strings.write_string(&sb, `"}`)
@@ -114,28 +115,6 @@ session_to_json :: proc(s: ^agnt_types.Session) -> string {
 // adapter (`compatible.odin`, `telegram.odin`) e `agnt_core` não deve depender
 // deles — o núcleo não conhece transporte. A duplicação é pequena e é a mesma
 // regra: controle (< 0x20) e DEL viram `\uXXXX`.
-json_escape_session :: proc(text: string, allocator := context.allocator) -> string {
-    b := strings.builder_make(allocator)
-    defer strings.builder_destroy(&b)
-    for r in text {
-        switch r {
-        case '"':  strings.write_string(&b, "\\\"")
-        case '\\': strings.write_string(&b, "\\\\")
-        case '\b': strings.write_string(&b, "\\b")
-        case '\f': strings.write_string(&b, "\\f")
-        case '\n': strings.write_string(&b, "\\n")
-        case '\r': strings.write_string(&b, "\\r")
-        case '\t': strings.write_string(&b, "\\t")
-        case:
-            if r < 0x20 || r == 0x7F {
-                fmt.sbprintf(&b, "\\u%04x", u32(r))
-            } else {
-                strings.write_rune(&b, r)
-            }
-        }
-    }
-    return strings.clone(strings.to_string(b), allocator)
-}
 
 // Grava a sessão de forma atômica: temporário `0600` no mesmo diretório, `sync`,
 // e `rename` por cima. Um `kill -9` no meio da escrita deixa o temporário para
@@ -165,6 +144,25 @@ session_save :: proc(s: ^agnt_types.Session, state_root: string) -> bool {
 }
 
 // --- carga ---
+
+// Avança `start` até uma fronteira de turno.
+//
+// Fronteira = ponto onde o histórico continua aceitável pela API, isto é: a
+// mensagem em `start` não é `.Tool` (resultado órfão) e não é `assistant` com
+// `tool_calls` (que precisaria dos resultados seguintes). Quem poda o começo
+// (`trim_history`) e quem procura o rabo inválido (`session_valid_prefix`) usam
+// esta mesma função — a regra do que é "meio de um turno" tem um dono.
+session_cut_frontier :: proc(msgs: []agnt_types.Message, start: int) -> int {
+    // `start` fora do array é normal (histórico curto, orçamento folgado): o
+    // índice devolvido tem que ser utilizável para fatiar, não o valor de entrada.
+    // Antes de unificar, o `trim_history` só chamava com `start < len`, então o
+    // caso nunca aparecia; a função pública aceita qualquer `start`.
+    cut := clamp(start, 0, len(msgs))
+    for cut < len(msgs) && (msgs[cut].role == .Tool || len(msgs[cut].tool_calls) > 0) {
+        cut += 1
+    }
+    return cut
+}
 
 // Normaliza uma lista de mensagens para o formato que a API aceita:
 //
