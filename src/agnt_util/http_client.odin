@@ -128,6 +128,7 @@ Collect_State :: struct {
 	over:    bool,
 }
 
+@(private="file")
 http_collect_chunk :: proc(user: rawptr, chunk: []byte) -> bool {
 	state := cast(^Collect_State)user
 	if strings.builder_len(state.builder^) + len(chunk) > state.limit {
@@ -221,6 +222,7 @@ Conn :: struct {
 	secure: bool,
 }
 
+@(private="file")
 conn_open :: proc(u: Url, timeout_in: time.Duration) -> (c: Conn, err: Http_Error) {
 	timeout := timeout_in
 	if timeout <= 0 do timeout = 120 * time.Second
@@ -328,6 +330,7 @@ conn_open :: proc(u: Url, timeout_in: time.Duration) -> (c: Conn, err: Http_Erro
 	return c, .None
 }
 
+@(private="file")
 conn_close :: proc(c: ^Conn) {
 	if !c.using_ do return
 	if c.secure && c.tls != nil {
@@ -340,6 +343,7 @@ conn_close :: proc(c: ^Conn) {
 	c.using_ = false
 }
 
+@(private="file")
 conn_write :: proc(c: ^Conn, data: []byte) -> Http_Error {
 	offset := 0
 	for offset < len(data) {
@@ -358,6 +362,7 @@ conn_write :: proc(c: ^Conn, data: []byte) -> Http_Error {
 	return .None
 }
 
+@(private="file")
 conn_read :: proc(c: ^Conn, buf: []byte) -> (n: int, err: Http_Error) {
 	if c.secure {
 		got := ssl_state.lib.SSL_read(c.tls, rawptr(raw_data(buf)), c_int(len(buf)))
@@ -380,6 +385,7 @@ conn_read :: proc(c: ^Conn, buf: []byte) -> (n: int, err: Http_Error) {
 
 // Escreve a requisição e lê a resposta. Devolve status e `Location` (clonado,
 // quando há redirect).
+@(private="file")
 conn_exchange :: proc(
 	c: ^Conn,
 	u: Url,
@@ -633,6 +639,7 @@ Response_Reader :: struct {
 	eof:        bool,
 }
 
+@(private="file")
 reader_init :: proc(r: ^Response_Reader, c: ^Conn, user: rawptr, on_chunk: Http_Chunk_Cb) {
 	r.conn = c
 	r.user = user
@@ -640,6 +647,7 @@ reader_init :: proc(r: ^Response_Reader, c: ^Conn, user: rawptr, on_chunk: Http_
 }
 
 // Próximo byte, ou -1 no fim.
+@(private="file")
 reader_byte :: proc(r: ^Response_Reader) -> (b: byte, ok: bool) {
 	if r.start >= r.end {
 		if r.eof do return 0, false
@@ -662,6 +670,7 @@ reader_byte :: proc(r: ^Response_Reader) -> (b: byte, ok: bool) {
 // haver `defer delete(acc)` aqui: devolver `acc[:]` depois de liberar entrega
 // memória reciclada — foi assim que o status line virava `\x00\x00\f$...` e o
 // `session_id` chegava corrompido no servidor.
+@(private="file")
 reader_read_until :: proc(r: ^Response_Reader, delim: byte) -> (line: []byte, err: Http_Error) {
 	acc := make([dynamic]byte, context.allocator)
 	for {
@@ -682,6 +691,7 @@ reader_read_until :: proc(r: ^Response_Reader, delim: byte) -> (line: []byte, er
 	}
 }
 
+@(private="file")
 reader_read :: proc(r: ^Response_Reader, out: []byte) -> (n: int, err: Http_Error) {
 	if len(out) == 0 do return 0, .None
 	if r.start >= r.end {
@@ -701,6 +711,7 @@ reader_read :: proc(r: ^Response_Reader, out: []byte) -> (n: int, err: Http_Erro
 }
 
 // Lê corpo em `Transfer-Encoding: chunked`.
+@(private="file")
 read_chunked :: proc(r: ^Response_Reader) -> Http_Error {
 	buf: [16 * 1024]byte
 	for {
@@ -824,6 +835,7 @@ url_resolve :: proc(base: Url, location: string) -> (out: string, ok: bool) {
 
 // Alias local: `c` é o nome do receiver em metade das funções deste arquivo,
 // então `c.int(...)` não compila.
+@(private="file")
 c_int :: proc(v: int) -> c.int {
 	return c.int(v)
 }
