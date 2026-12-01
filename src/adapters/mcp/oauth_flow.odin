@@ -8,6 +8,8 @@ import "core:net"
 import "core:strings"
 import "core:time"
 
+import agnt_util "../../agnt_util"
+
 // --- Fluxo completo + persistência de tokens ---
 //
 // `~/.agnt/config/oauth.json` guarda as credenciais por servidor:
@@ -51,11 +53,65 @@ oauth_store_path :: proc(allocator := context.allocator) -> string {
     return path
 }
 
+// Lê um arquivo de segredo, decifrando se ele for cofre.
+//
+// Sem chave (falha ao criar/ler), cai para leitura direta: um agente que não
+// consegue abrir o cofre continua funcionando, mas avisa. Recusar tudo seria
+// pior — e o arquivo, se já estiver cifrado, simplesmente não vai parsear.
+read_secret_file :: proc(path: string) -> (content: []byte, err: string) {
+    key, has_key := oauth_vault_key()
+    if !has_key {
+        data, read_err := os.read_entire_file(path, context.allocator)
+        if read_err != nil do return nil, "sem chave do cofre e leitura falhou"
+        return data, ""
+    }
+    return agnt_util.vault_read_file(key, path, context.allocator)
+}
+
+// Chave do cofre, carregada na primeira leitura/escrita de segredo.
+//
+// Preguiçosa porque `config_dir` depende de ambiente (`AGNT_HOME`) e de o
+// diretório existir; resolver no carregamento do pacote capturaria o ambiente
+// errado. Criada aqui se não existir — o cofre nasce no primeiro segredo, não
+// num comando de setup que o usuário pode esquecer de rodar.
+_vault_key: []byte
+_vault_key_tried: bool
+
+oauth_vault_key :: proc() -> (key: []byte, ok: bool) {
+    if _vault_key_tried do return _vault_key, len(_vault_key) > 0
+    _vault_key_tried = true
+
+    dir := config_dir(context.temp_allocator)
+    k, created, err := agnt_util.vault_load_or_create_key(dir)
+    if len(err) > 0 {
+        // Falhar alto: seguir sem cofre gravaria segredo em claro depois de o
+        // usuário ter pedido cifra.
+        fmt.printf("[Cofre] %s\n", err)
+        return nil, false
+    }
+    if created {
+        fmt.println("[Cofre] chave criada em vault.key (0600). Segredos passam a ser cifrados.")
+    }
+    _vault_key = k
+    return _vault_key, true
+}
+
 // Carrega as credenciais salvas para um servidor (zero se não houver).
+//
+// O arquivo pode estar em claro (versão anterior) ou cifrado. `vault_read_file`
+// resolve os dois e cifra no caminho quando ainda está em claro — migração
+// preguiçosa, sem passo separado e sem dois formatos convivendo para sempre.
 load_tokens :: proc(server_name: string) -> (tokens: OAuth_Tokens, ok: bool) {
     path := oauth_store_path(context.temp_allocator)
-    data, read_err := os.read_entire_file(path, context.allocator)
-    if read_err != nil do return {}, false
+
+    data, read_err := read_secret_file(path)
+    if len(read_err) > 0 {
+        // Mensagem do cofre já diz o que fazer (chave errada? arquivo
+        // alterado?). Engolir isso devolveria "sem credenciais" e o usuário
+        // refaria o OAuth à toa.
+        fmt.printf("[OAuth] %s\n", read_err)
+        return {}, false
+    }
     defer delete(data)
 
     root, parse_err := json.parse(data, json.DEFAULT_SPECIFICATION, true)
@@ -164,6 +220,18 @@ save_tokens :: proc(server_name: string, tokens: ^OAuth_Tokens) -> bool {
 
     dir := filepath.dir(path)
     os.make_directory(dir)
+
+    // Cifra ao gravar. Sem chave, grava em claro com aviso — mas isso é a
+    // degradação, não o caminho: `oauth_vault_key` já reclamou alto.
+    if key, has_key := oauth_vault_key(); has_key {
+        if vault_err := agnt_util.vault_write_file(key, path, transmute([]byte)string(body)); len(vault_err) > 0 {
+            fmt.printf("[OAuth] falha ao salvar tokens em %s: %s\n", path, vault_err)
+            return false
+        }
+        return true
+    }
+
+    fmt.println("[Cofre] AVISO: salvando tokens EM CLARO (chave do cofre indisponível).")
     if write_err := os.write_entire_file(path, body); write_err != nil {
         fmt.printf("[OAuth] falha ao salvar tokens em %s: %v\n", path, write_err)
         return false
