@@ -11,6 +11,8 @@ Workspace_Tool_Data :: struct {
     // Usados só por `run_shell_command` (sandbox). Os outros tools ignoram.
     state_root: string,
     sandbox:    Sandbox_Plan,
+    // Tetos de recurso do `run_shell_command`. Zero = sem teto.
+    limits:     Resource_Limits,
 }
 
 

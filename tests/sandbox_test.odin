@@ -260,3 +260,182 @@ test_sandbox_argv_nao_tem_argumento_vazio :: proc(t: ^testing.T) {
 	// O último argumento é o comando do usuário, não lixo.
 	testing.expect_value(t, argv[len(argv) - 1], "echo oi")
 }
+
+// --- Tetos de recurso por comando (degrau 1,5) ---
+//
+// Contexto medido neste ambiente: criar cgroup exige root (`mkdir
+// /sys/fs/cgroup/x` → EACCES, `systemd-run --user` → "Failed to connect to
+// bus"). `prlimit` faz o mesmo por processo sem privilégio nenhum. A decisão
+// está em docs/vm-por-usuario.md.
+//
+// O argv é provado como dado puro; um teste abaixo executa `prlimit` de
+// verdade, porque um prefixo bem montado que não limita nada seria pior que
+// nenhum prefixo.
+
+plan_com_prlimit :: proc() -> agnt_tools.Sandbox_Plan {
+	p := make_plan()
+	p.prlimit = "/usr/bin/prlimit"
+	p.prlimit_found = true
+	return p
+}
+
+profile_com_limites :: proc(ws, state: string, mem_mb, cpu_secs: int) -> agnt_tools.Sandbox_Profile {
+	p := profile_para(ws, state)
+	p.limits = agnt_tools.Resource_Limits{ memory_mb = mem_mb, cpu_secs = cpu_secs }
+	return p
+}
+
+@(test)
+test_limites_argv_tem_teto_de_memoria_e_cpu :: proc(t: ^testing.T) {
+	argv := agnt_tools.sandbox_limits_argv(plan_com_prlimit(), {memory_mb = 512, cpu_secs = 60})
+	defer delete(argv)
+
+	testing.expect_value(t, len(argv), 5)
+	testing.expect_value(t, argv[0], "/usr/bin/prlimit")
+	// Bytes, não `512M`: o `prlimit` do util-linux 2.38 lê `--as=512M` como 512
+	// bytes e o processo morre no carregamento. Ver o comentário em sandbox.odin.
+	testing.expect_value(t, argv[1], "--as=536870912")
+	testing.expect_value(t, argv[2], "--data=536870912")
+	testing.expect_value(t, argv[3], "--cpu=60")
+	testing.expect_value(t, argv[4], "--")
+}
+
+@(test)
+test_limites_argv_sem_memoria_omite_as_e_data :: proc(t: ^testing.T) {
+	// `0` significa "sem teto", não "teto de zero byte" — que mataria qualquer
+	// comando na primeira alocação.
+	argv := agnt_tools.sandbox_limits_argv(plan_com_prlimit(), {memory_mb = 0, cpu_secs = 30})
+	defer delete(argv)
+
+	testing.expect_value(t, len(argv), 3)
+	testing.expect_value(t, argv[0], "/usr/bin/prlimit")
+	testing.expect_value(t, argv[1], "--cpu=30")
+	testing.expect_value(t, argv[2], "--")
+}
+
+@(test)
+test_limites_argv_vazio_sem_prlimit :: proc(t: ^testing.T) {
+	// Sem `prlimit` no PATH a lista é vazia: o comando roda sem teto, e o boot
+	// já avisou. Fingir limite aqui seria pior que não ter.
+	p := make_plan()
+	p.prlimit_found = false
+	argv := agnt_tools.sandbox_limits_argv(p, {memory_mb = 512, cpu_secs = 60})
+	testing.expect_value(t, len(argv), 0)
+}
+
+@(test)
+test_limites_argv_vazio_sem_teto_configurado :: proc(t: ^testing.T) {
+	argv := agnt_tools.sandbox_limits_argv(plan_com_prlimit(), {memory_mb = 0, cpu_secs = 0})
+	testing.expect_value(t, len(argv), 0)
+}
+
+@(test)
+test_limites_prefixo_entra_no_argv_do_sandbox :: proc(t: ^testing.T) {
+	dir := "/tmp/agnt_sb_lim"
+	_ = os.make_directory(dir)
+	defer os.remove_all(dir)
+
+	argv := agnt_tools.sandbox_build_argv(
+		plan_com_prlimit(),
+		"echo oi",
+		profile_com_limites(dir, "", 256, 10),
+	)
+	defer delete(argv)
+
+	// prlimit vem ANTES do bwrap: o limite vale para o sandbox inteiro,
+	// incluindo o próprio bwrap.
+	testing.expect_value(t, argv[0], "/usr/bin/prlimit")
+	testing.expect_value(t, argv[1], "--as=268435456")
+	testing.expect_value(t, argv[2], "--data=268435456")
+	testing.expect_value(t, argv[3], "--cpu=10")
+	testing.expect_value(t, argv[4], "--")
+	testing.expect_value(t, argv[5], "/usr/bin/bwrap")
+}
+
+@(test)
+test_limites_lidos_do_ambiente :: proc(t: ^testing.T) {
+	// `parse_positive_int` é o que separa "300" de "abc" e de "-5": um valor
+	// ruim não pode virar teto zero nem derrubar o comando.
+	table := []struct {
+		raw:      string,
+		esperado: int,
+		ok:       bool,
+	}{
+		{"512", 512, true},
+		{"  60  ", 60, true},
+		{"0", 0, false},
+		{"-5", 0, false},
+		{"abc", 0, false},
+		{"", 0, false},
+		{"12x", 0, false},
+		{"999999999999", 0, false},
+	}
+	for caso in table {
+		v, ok := agnt_tools.parse_positive_int(caso.raw)
+		testing.expectf(t, ok == caso.ok, "parse_positive_int(%q) ok: obtive %v", caso.raw, ok)
+		if caso.ok {
+			testing.expectf(t, v == caso.esperado, "parse_positive_int(%q): obtive %d", caso.raw, v)
+		}
+	}
+}
+
+@(test)
+test_limites_prlimit_limita_de_verdade :: proc(t: ^testing.T) {
+	// O teste que importa: um argv bem formado que não limita nada seria pior
+	// que nenhum limite, porque dá falsa segurança.
+	//
+	// Prova: sob `--as=64M`, alocar 100 MB falha. Sem o prefixo, o mesmo
+	// programa aloca. As duas metades são testadas — o negativo é o que prova
+	// que a falha vem do limite, não de falta de memória da máquina.
+	prlimit, achou := agnt_tools.find_in_path("prlimit")
+	if !achou {
+		testing.expect(t, true, "prlimit ausente: nada a provar aqui")
+		return
+	}
+	defer delete(prlimit)
+
+	programa := `import sys
+try:
+    b = bytearray(100*1024*1024)
+    print("alocou")
+except MemoryError:
+    print("MemoryError")
+    sys.exit(7)
+`
+
+	// Com limite: exit 7.
+	{
+		argv := []string{
+			prlimit, "--as=67108864", "--data=67108864", "--",
+			"python3", "-c", programa,
+		}
+		desc := os.Process_Desc{ command = argv, stdout = os.stdout, stderr = os.stderr }
+		// `os.process_start` + wait: o exit code é o sinal.
+		p, err := os.process_start(desc)
+		testing.expect(t, err == nil, "processo com prlimit deveria iniciar")
+		if err == nil {
+			state, werr := os.process_wait(p)
+			testing.expect(t, werr == nil, "wait deveria funcionar")
+			if werr == nil {
+				testing.expectf(t, state.exit_code == 7,
+					"limite de 64MiB deveria dar MemoryError (exit 7); exit obtido: %d", state.exit_code)
+			}
+		}
+	}
+
+	// Sem limite: aloca (exit 0). Prova que o exit 7 acima veio do prlimit.
+	{
+		argv := []string{"python3", "-c", programa}
+		desc := os.Process_Desc{ command = argv, stdout = os.stdout, stderr = os.stderr }
+		p, err := os.process_start(desc)
+		testing.expect(t, err == nil, "processo sem prlimit deveria iniciar")
+		if err == nil {
+			state, werr := os.process_wait(p)
+			testing.expect(t, werr == nil, "wait deveria funcionar")
+			if werr == nil {
+				testing.expectf(t, state.exit_code == 0,
+					"sem limite o programa deveria alocar e sair 0; exit obtido: %d", state.exit_code)
+			}
+		}
+	}
+}

@@ -32,12 +32,35 @@ Sandbox_Plan :: struct {
     bwrap:     string, // caminho resolvido; "" quando ausente
     available: bool,
     reason:    string, // preenchido quando `available == false`
+    prlimit:   string, // caminho de `prlimit`; "" = sem tetos de recurso
+    prlimit_found: bool,
+}
+
+// Teto de recursos por comando. Zero significa "sem teto".
+//
+// Por que `prlimit` e não cgroup: medido neste ambiente, criar cgroup exige
+// root (`mkdir /sys/fs/cgroup/x` → EACCES; `systemd-run --user` → "Failed to
+// connect to bus"; nenhum `cgroup.subtree_control` gravável). `prlimit` faz a
+// mesma coisa que o kernel já garante por processo, sem privilégio nenhum:
+//
+//   prlimit --as=20M python3 -c 'bytearray(100*1024*1024)'  → MemoryError
+//   prlimit --data=20M (mesmo teste, tocando a memória)      → MemoryError
+//   prlimit --cpu=1  (laço infinito)                         → morre em 1,00 s
+//
+// A diferença que importa: RLIMIT por processo não pega um `fork` que gera
+// filhos. Para o caso real (um comando de shell que estoura), pega. Para
+// multi-tenant de verdade, cgroup continua sendo o caminho — e continua
+// exigindo root.
+Resource_Limits :: struct {
+    memory_mb: int, // RLIMIT_AS e RLIMIT_DATA — teto de espaço de endereço
+    cpu_secs:  int, // RLIMIT_CPU — segundos de CPU, não de relógio
 }
 
 Sandbox_Profile :: struct {
     workspace:  string,
     state_root: string,
     network:    bool,
+    limits:     Resource_Limits,
     // Diretórios do sistema montados somente-leitura. A lista final é filtrada
     // por `os.exists`: montar caminho inexistente faz o `bwrap` falhar com
     // erro obscuro (Alpine não tem /lib64, sistemas 32-bit também não).
@@ -63,6 +86,49 @@ sandbox_mode_from_env :: proc() -> Sandbox_Mode {
     return .Auto
 }
 
+// Teto de CPU padrão de um comando de shell. Memória fica sem teto por padrão
+// (`0`): o agente já roda sob `--die-with-parent`, e um teto de memória baixo
+// demais quebraria builds legítimos sem aviso. Quem quer teto pede.
+DEFAULT_CPU_LIMIT_SECS :: 300
+
+// Lê `AGNT_SHELL_MEMORY_MB` e `AGNT_SHELL_CPU_SECS`. Valores inválidos ou
+// negativos viram "sem teto" com aviso — não vale recusar o comando por causa
+// de uma variável de ambiente mal digitada.
+sandbox_limits_from_env :: proc() -> Resource_Limits {
+    limits := Resource_Limits{ cpu_secs = DEFAULT_CPU_LIMIT_SECS }
+
+    if raw, ok := os.lookup_env("AGNT_SHELL_MEMORY_MB", context.temp_allocator); ok {
+        if mb, parsed := parse_positive_int(raw); parsed {
+            limits.memory_mb = mb
+        } else {
+            fmt.printf("[Sandbox] AGNT_SHELL_MEMORY_MB=%q inválido; memória sem teto.\n", raw)
+        }
+    }
+    if raw, ok := os.lookup_env("AGNT_SHELL_CPU_SECS", context.temp_allocator); ok {
+        if secs, parsed := parse_positive_int(raw); parsed {
+            limits.cpu_secs = secs
+        } else {
+            fmt.printf("[Sandbox] AGNT_SHELL_CPU_SECS=%q inválido; usando %d.\n", raw, DEFAULT_CPU_LIMIT_SECS)
+        }
+    }
+    return limits
+}
+
+// Aceita só dígitos. `strconv` existe no core, mas o caso aqui é trivial e a
+// função fica testável sem depender de comportamento de wrapper.
+parse_positive_int :: proc(raw: string) -> (value: int, ok: bool) {
+    text := strings.trim_space(raw)
+    if len(text) == 0 do return 0, false
+    n := 0
+    for ch in text {
+        if ch < '0' || ch > '9' do return 0, false
+        n = n * 10 + int(ch - '0')
+        if n > 1_000_000 do return 0, false // teto absurdo: rejeita em vez de aceitar
+    }
+    if n <= 0 do return 0, false
+    return n, true
+}
+
 sandbox_mode_name :: proc(mode: Sandbox_Mode) -> string {
     switch mode {
     case .Auto:     return "auto"
@@ -76,6 +142,13 @@ sandbox_mode_name :: proc(mode: Sandbox_Mode) -> string {
 // sessão, e um `which` por comando é fork desnecessário.
 sandbox_detect :: proc(mode: Sandbox_Mode) -> Sandbox_Plan {
     plan := Sandbox_Plan{ mode = mode }
+
+    // Resolvido uma vez no boot, como o `bwrap`: um `which` por comando é fork
+    // desnecessário. Ausente, os tetos simplesmente não entram no argv.
+    if path, found := find_in_path("prlimit"); found {
+        plan.prlimit = path
+        plan.prlimit_found = true
+    }
 
     if path, found := find_in_path("bwrap"); found {
         plan.bwrap = path
@@ -130,6 +203,41 @@ is_directory :: proc(path: string) -> bool {
     return read_err == nil
 }
 
+// Prefixo `prlimit ... --` para o comando. Função pura: o teste compara a lista
+// sem precisar de `prlimit` no PATH.
+//
+// `prlimit` fica FORA do bwrap de propósito: é ferramenta do host e o bwrap
+// monta `/usr` read-only. Estando fora, o limite vale para o sandbox inteiro,
+// incluindo o próprio `bwrap`.
+//
+// Sem `prlimit` no PATH (ou sem tetos configurados), devolve lista vazia — o
+// comando roda sem limite, e quem chamou já foi avisado no boot.
+sandbox_limits_argv :: proc(plan: Sandbox_Plan, limits: Resource_Limits) -> []string {
+    argv := make([dynamic]string)
+    if !plan.prlimit_found do return argv[:]
+    if limits.memory_mb <= 0 && limits.cpu_secs <= 0 do return argv[:]
+
+    append(&argv, plan.prlimit)
+    if limits.memory_mb > 0 {
+        // Bytes explícitos, NÃO sufixo `M`: medido, o `prlimit` do util-linux
+        // 2.38 interpreta `--as=64M` como 64 BYTES. O processo morre com
+        // SIGSEGV no carregamento do interpretador — um limite de 64 bytes
+        // mata até o `/bin/true` — e o sintoma parece falta de memória da
+        // máquina, não unidade errada. Com o inteiro em bytes o limite vira
+        // `MemoryError` limpo, que é o que se quer.
+        bytes := limits.memory_mb * 1024 * 1024
+        // AS e DATA juntos: AS pega mmap, DATA pega brk/malloc. Medido: os dois
+        // sozinhos já estouram; juntos cobrem os dois caminhos de alocação.
+        append(&argv, fmt.aprintf("--as=%d", bytes))
+        append(&argv, fmt.aprintf("--data=%d", bytes))
+    }
+    if limits.cpu_secs > 0 {
+        append(&argv, fmt.aprintf("--cpu=%d", limits.cpu_secs))
+    }
+    append(&argv, "--")
+    return argv[:]
+}
+
 // Monta o argv do sandbox. Função pura: o teste compara a lista inteira sem
 // precisar de `bwrap` instalado (que é exatamente o caso deste ambiente).
 sandbox_build_argv :: proc(
@@ -138,6 +246,10 @@ sandbox_build_argv :: proc(
     profile: Sandbox_Profile,
 ) -> []string {
     argv := make([dynamic]string)
+
+    for arg in sandbox_limits_argv(plan, profile.limits) {
+        append(&argv, arg)
+    }
 
     append(&argv, plan.bwrap)
     append(&argv, "--unshare-all")     // net, pid, ipc, uts, cgroup, user
