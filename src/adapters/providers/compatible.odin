@@ -75,34 +75,47 @@ compatible_status_hint :: proc(self: rawptr) {
 compatible_complete :: proc(self: rawptr, session: ^agnt_types.Session, tools: []agnt_ports.Tool, extra_system: []agnt_types.Message) -> (agnt_types.Message, bool) {
     s := cast(^Compatible_Provider)self
 
-    // --- MANUAL JSON BUILDING (ZERO sbprintf for data to avoid % issues) ---
-    buf := strings.builder_make(context.allocator)
-    defer strings.builder_destroy(&buf)
-
-    strings.write_string(&buf, `{"model":"`)
-    strings.write_string(&buf, s.model)
-    strings.write_string(&buf, `","messages":[`)
-    
-    first_msg := true
-
-    // Extra System Messages
-    for msg in extra_system {
-        if !first_msg do strings.write_string(&buf, ",")
-        first_msg = false
-        
-        strings.write_string(&buf, `{"role":"system","content":"`)
-        escaped := agnt_util.json_escape(msg.content)
-        strings.write_string(&buf, escaped)
-        delete(escaped)
-        strings.write_string(&buf, `"}`)
+    Req_Tool_Call_Func :: struct {
+        name:      string `json:"name"`,
+        arguments: string `json:"arguments"`,
+    }
+    Req_Tool_Call :: struct {
+        id:       string             `json:"id"`,
+        type:     string             `json:"type"`,
+        function: Req_Tool_Call_Func `json:"function"`,
+    }
+    Req_Message :: struct {
+        role:         string          `json:"role"`,
+        content:      Maybe(string)   `json:"content"`,
+        tool_call_id: string          `json:"tool_call_id,omitempty"`,
+        tool_calls:   []Req_Tool_Call `json:"tool_calls,omitempty"`,
+    }
+    Req_Tool_Func :: struct {
+        name:        string     `json:"name"`,
+        description: string     `json:"description"`,
+        parameters:  json.Value `json:"parameters"`,
+    }
+    Req_Tool :: struct {
+        type:     string        `json:"type"`,
+        function: Req_Tool_Func `json:"function"`,
+    }
+    Req_Body :: struct {
+        model:       string        `json:"model"`,
+        messages:    []Req_Message `json:"messages"`,
+        tool_choice: string        `json:"tool_choice,omitempty"`,
+        tools:       []Req_Tool    `json:"tools,omitempty"`,
+        stream:      bool          `json:"stream,omitempty"`,
     }
 
-    // Session Messages
+    req_msgs := make([dynamic]Req_Message, 0, len(extra_system) + len(session.messages), context.temp_allocator)
+    for msg in extra_system {
+        append(&req_msgs, Req_Message {
+            role    = "system",
+            content = msg.content,
+        })
+    }
     for msg in session.messages {
-        if !first_msg do strings.write_string(&buf, ",")
-        first_msg = false
-
-        role_str := ""
+        role_str := "user"
         switch msg.role {
         case .System:    role_str = "system"
         case .User:      role_str = "user"
@@ -110,72 +123,62 @@ compatible_complete :: proc(self: rawptr, session: ^agnt_types.Session, tools: [
         case .Tool:      role_str = "tool"
         }
 
-        strings.write_string(&buf, `{"role":"`)
-        strings.write_string(&buf, role_str)
-        strings.write_string(&buf, `"`)
-
-        if len(msg.tool_call_id) > 0 {
-            strings.write_string(&buf, `,"tool_call_id":"`)
-            strings.write_string(&buf, msg.tool_call_id)
-            strings.write_string(&buf, `"`)
+        rm := Req_Message {
+            role         = role_str,
+            tool_call_id = msg.tool_call_id,
         }
-
         if len(msg.tool_calls) > 0 {
-            strings.write_string(&buf, `,"content":null`)
-            strings.write_string(&buf, `,"tool_calls":[`)
+            rm.content = nil
+            tcs := make([]Req_Tool_Call, len(msg.tool_calls), context.temp_allocator)
             for tc, i in msg.tool_calls {
-                if i > 0 do strings.write_string(&buf, ",")
-                strings.write_string(&buf, `{"id":"`)
-                strings.write_string(&buf, tc.id)
-                strings.write_string(&buf, `","type":"function","function":{"name":"`)
-                strings.write_string(&buf, tc.function.name)
-                strings.write_string(&buf, `","arguments":"`)
-                esc_args := agnt_util.json_escape(tc.function.arguments)
-                strings.write_string(&buf, esc_args)
-                delete(esc_args)
-                strings.write_string(&buf, `"}}`)
+                tcs[i] = Req_Tool_Call {
+                    id   = tc.id,
+                    type = "function",
+                    function = {
+                        name      = tc.function.name,
+                        arguments = tc.function.arguments,
+                    },
+                }
             }
-            strings.write_string(&buf, "]")
+            rm.tool_calls = tcs
         } else {
-            strings.write_string(&buf, `,"content":"`)
-            escaped := agnt_util.json_escape(msg.content)
-            strings.write_string(&buf, escaped)
-            delete(escaped)
-            strings.write_string(&buf, `"`)
+            rm.content = msg.content
         }
-
-        strings.write_string(&buf, "}")
+        append(&req_msgs, rm)
     }
-    strings.write_string(&buf, "]")
 
-    // 3. Tools
+    req_tools: []Req_Tool
     if len(tools) > 0 {
-        strings.write_string(&buf, `,"tool_choice":"auto"`)
-        strings.write_string(&buf, `,"tools":[`)
+        req_tools = make([]Req_Tool, len(tools), context.temp_allocator)
         for t, i in tools {
-            if i > 0 do strings.write_string(&buf, ",")
-            strings.write_string(&buf, `{"type":"function","function":{"name":"`)
-            strings.write_string(&buf, t.name)
-            strings.write_string(&buf, `","description":"`)
-            desc_esc := agnt_util.json_escape(t.description)
-            strings.write_string(&buf, desc_esc)
-            delete(desc_esc)
-            strings.write_string(&buf, `","parameters":`)
-            strings.write_string(&buf, t.parameters_json) // parâmetros já são JSON
-            strings.write_string(&buf, `}}`)
+            params_val, parse_err := json.parse(transmute([]byte)t.parameters_json, allocator = context.temp_allocator)
+            if parse_err != .None do params_val = nil
+            req_tools[i] = Req_Tool {
+                type = "function",
+                function = {
+                    name        = t.name,
+                    description = t.description,
+                    parameters  = params_val,
+                },
+            }
         }
-        strings.write_string(&buf, "]")
     }
 
-    // Streaming só quando alguém vai consumir os pedaços: caso contrário o
-    // provedor devolveria SSE e o parse do JSON final quebraria.
-    if s.on_content_chunk != nil {
-        strings.write_string(&buf, `,"stream":true`)
+    body_struct := Req_Body {
+        model       = s.model,
+        messages    = req_msgs[:],
+        tool_choice = len(tools) > 0 ? "auto" : "",
+        tools       = req_tools,
+        stream      = s.on_content_chunk != nil,
     }
+    payload_bytes, marshal_err := json.marshal(body_struct, allocator = context.allocator)
+    if marshal_err != nil {
+        compatible_set_error(s, fmt.tprintf("falha ao serializar requisição JSON: %v", marshal_err))
+        return {}, false
+    }
+    defer delete(payload_bytes)
 
-    strings.write_string(&buf, "}")
-    
-    final_payload := strings.to_string(buf)
+    final_payload := string(payload_bytes)
     when #config(DEBUG_PAYLOAD, false) {
         fmt.printf("[DBG payload] %d bytes, %d mensagens, %d no histórico\n",
             len(final_payload), len(session.messages) + len(extra_system), len(session.messages))

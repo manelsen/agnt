@@ -174,7 +174,7 @@ vault_open :: proc(key: []byte, raw: string, allocator := context.allocator) -> 
 		return nil, true, "cofre vazio: arquivo tem cabeçalho e nenhum dado"
 	}
 
-	blob, dec_err := base64.decode(rest, base64.DEC_TABLE, nil, allocator)
+	blob, dec_err := base64.decode(rest, base64.DEC_TABLE, allocator)
 	if dec_err != nil {
 		return nil, true, fmt.aprintf("cofre corrompido: base64 inválido (%v)", dec_err)
 	}

@@ -56,59 +56,48 @@ role_from_name :: proc(name: string) -> (role: agnt_types.Role, ok: bool) {
 // JSON da sessão, em memória. Separado de `session_save` para o teste comparar
 // o texto sem tocar em disco.
 session_to_json :: proc(s: ^agnt_types.Session) -> string {
-    sb := strings.builder_make(context.allocator)
-    defer strings.builder_destroy(&sb)
-
-    strings.write_string(&sb, `{"id":"`)
-    escaped_id := agnt_util.json_escape(s.id)
-    defer delete(escaped_id)
-    strings.write_string(&sb, escaped_id)
-    strings.write_string(&sb, `","messages":[`)
-
-    for msg, i in s.messages {
-        if i > 0 do strings.write_string(&sb, ",")
-        strings.write_string(&sb, `{"role":"`)
-        strings.write_string(&sb, role_to_name(msg.role))
-        strings.write_string(&sb, `","content":"`)
-        escaped_content := agnt_util.json_escape(msg.content)
-        strings.write_string(&sb, escaped_content)
-        delete(escaped_content)
-        strings.write_string(&sb, `","timestamp":`)
-        fmt.sbprintf(&sb, "%d", time.to_unix_seconds(msg.timestamp))
-
-        if len(msg.tool_call_id) > 0 {
-            escaped_tcid := agnt_util.json_escape(msg.tool_call_id)
-            strings.write_string(&sb, `,"tool_call_id":"`)
-            strings.write_string(&sb, escaped_tcid)
-            delete(escaped_tcid)
-            strings.write_string(&sb, `"`)
-        }
-
-        if len(msg.tool_calls) > 0 {
-            strings.write_string(&sb, `,"tool_calls":[`)
-            for tc, j in msg.tool_calls {
-                if j > 0 do strings.write_string(&sb, ",")
-                strings.write_string(&sb, `{"id":"`)
-                e_id := agnt_util.json_escape(tc.id)
-                strings.write_string(&sb, e_id)
-                delete(e_id)
-                strings.write_string(&sb, `","name":"`)
-                e_name := agnt_util.json_escape(tc.function.name)
-                strings.write_string(&sb, e_name)
-                delete(e_name)
-                strings.write_string(&sb, `","arguments":"`)
-                e_args := agnt_util.json_escape(tc.function.arguments)
-                strings.write_string(&sb, e_args)
-                delete(e_args)
-                strings.write_string(&sb, `"}`)
-            }
-            strings.write_string(&sb, `]`)
-        }
-        strings.write_string(&sb, `}`)
+    Disk_Tool_Call :: struct {
+        id:        string `json:"id"`,
+        name:      string `json:"name"`,
+        arguments: string `json:"arguments"`,
+    }
+    Disk_Message :: struct {
+        role:         string           `json:"role"`,
+        content:      string           `json:"content"`,
+        timestamp:    i64              `json:"timestamp"`,
+        tool_call_id: string           `json:"tool_call_id,omitempty"`,
+        tool_calls:   []Disk_Tool_Call `json:"tool_calls,omitempty"`,
+    }
+    Disk_Session :: struct {
+        id:       string         `json:"id"`,
+        messages: []Disk_Message `json:"messages"`,
     }
 
-    strings.write_string(&sb, `]}`)
-    return strings.clone(strings.to_string(sb))
+    msgs := make([]Disk_Message, len(s.messages), context.temp_allocator)
+    for msg, i in s.messages {
+        tcs: []Disk_Tool_Call
+        if len(msg.tool_calls) > 0 {
+            tcs = make([]Disk_Tool_Call, len(msg.tool_calls), context.temp_allocator)
+            for tc, j in msg.tool_calls {
+                tcs[j] = Disk_Tool_Call {
+                    id        = tc.id,
+                    name      = tc.function.name,
+                    arguments = tc.function.arguments,
+                }
+            }
+        }
+        msgs[i] = Disk_Message {
+            role         = role_to_name(msg.role),
+            content      = msg.content,
+            timestamp    = time.to_unix_seconds(msg.timestamp),
+            tool_call_id = msg.tool_call_id,
+            tool_calls   = tcs,
+        }
+    }
+
+    bytes, err := json.marshal(Disk_Session{ id = s.id, messages = msgs }, allocator = context.allocator)
+    if err != nil do return strings.clone(`{"id":"","messages":[]}`)
+    return string(bytes)
 }
 
 // Cópia local do escape de JSON: os outros existentes vivem em pacotes de
