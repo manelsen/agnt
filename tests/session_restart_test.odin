@@ -240,7 +240,8 @@ test_session_survives_restart_and_provider_sees_history :: proc(t: ^testing.T) {
     defer delete(workspace)
     _ = os.make_directory(workspace)
 
-    api_base := fmt.tprintf("http://127.0.0.1:%d/v1/chat/completions", mock.port)
+    api_base := fmt.aprintf("http://127.0.0.1:%d/v1/chat/completions", mock.port)
+    defer delete(api_base)
     memory := agnt_core.memory_init(workspace)
 
     // --- processo #1: um turno normal ---
