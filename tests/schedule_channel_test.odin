@@ -549,5 +549,5 @@ test_schedule_channel_outbox_delivers_without_channel :: proc(t: ^testing.T) {
     testing.expect(t, ok)
 
     // E o encerramento não pode perder o que está pendente.
-    agnt_core.schedule_channel_flush(500)
+    agnt_core.schedule_channel_flush(&ch, 500)
 }

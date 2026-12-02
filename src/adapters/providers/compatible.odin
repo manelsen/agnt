@@ -459,7 +459,7 @@ compatible_streaming_once :: proc(s: ^Compatible_Provider, req_in: agnt_util.Htt
         compatible_set_error(s, fmt.tprintf("falha de rede ao chamar %s%s", s.api_base, hint))
         fmt.printf("[Compat Error] Falha de rede ao chamar %s%s.\n", s.api_base, hint)
         strings.builder_destroy(&collected)
-        message_destroy(&reply)
+        agnt_types.message_destroy(&reply)
         return {}, false, can_retry, emitted
     }
 
@@ -469,7 +469,7 @@ compatible_streaming_once :: proc(s: ^Compatible_Provider, req_in: agnt_util.Htt
     if http_status >= 400 {
         classify_http_error(s, http_status, raw)
         strings.builder_destroy(&collected)
-        message_destroy(&reply)
+        agnt_types.message_destroy(&reply)
         return {}, false, classify_retryable(http_status, 0), emitted
     }
 
