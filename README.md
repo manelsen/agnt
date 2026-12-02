@@ -19,7 +19,7 @@
 ### Prerequisites
 - **Odin Compiler** (dev-2026-11 ou mais recente)
 - **libsqlite3** (`sudo apt install libsqlite3-dev`)
-- **curl** (usado para falar com o provedor, Telegram e web)
+- **OpenSSL (`libssl`)** em runtime (carregada via `dlopen` para HTTPS; `ldd agnt` não exige headers no build)
 
 ### Installation
 ```bash
@@ -54,7 +54,7 @@ printf 'liste meus arquivos\n/exit\n' | ./agnt
 ```
 
 No terminal, a resposta é impressa **enquanto o modelo escreve** (streaming SSE via
-`curl -N`). Provedores que ignoram `stream: true` continuam funcionando: o corpo
+cliente HTTP/1.1 em processo). Provedores que ignoram `stream: true` continuam funcionando: o corpo
 JSON completo é tratado como fallback.
 
 Defina `AGNT_DEBUG=1` para ver os logs internos de diagnóstico do loop do agente.
@@ -122,8 +122,8 @@ As ferramentas aparecem para o modelo com o prefixo `mcp__<servidor>__<tool>`
 - **OAuth 2.1 completo** para servidores remotos (Figma remoto, Atlassian
   oficial, Google). O Figma desktop, em `http://127.0.0.1:3845/mcp`, não exige
   auth e funciona sem nenhuma configuração extra.
-- **HTTP sem dependência extra:** as chamadas usam `curl` (mesmo caminho do
-  provedor), com `--max-time 60` por requisição.
+- **HTTP em processo:** as chamadas usam o cliente HTTP/1.1 próprio (TLS via
+  `dlopen` de `libssl`, com verificação estrita de hostname), sem subprocesso externo.
 
 | Ecossistema | Transporte | Opção |
 | --- | --- | --- |

@@ -1,6 +1,7 @@
 package mcp
 
 import "core:encoding/json"
+import "../../agnt_util"
 import "core:fmt"
 import "core:os"
 import "core:path/filepath"
@@ -53,16 +54,11 @@ server_config_destroy :: proc(set: ^Server_Config_Set) {
 
 // Caminho padrão do arquivo de configuração.
 default_config_path :: proc(allocator := context.allocator) -> string {
-    // `AGNT_HOME` manda, como no resto do agente (RFC 002 §2.3). Antes este
-    // caminho ignorava `AGNT_HOME` e pegava `mcp.json` de `$HOME` mesmo quando
-    // o agente rodava com estado em outro diretório — um agente configurado
-    // para `/var/lib/agnt` lia a configuração de MCP do usuário, silenciosamente.
-    if root, has := os.lookup_env("AGNT_HOME", allocator); has && len(root) > 0 {
-        path, _ := filepath.join({root, "config", "mcp.json"}, allocator)
+    if dir, ok := agnt_util.resolve_config_dir(context.temp_allocator); ok {
+        path, _ := filepath.join({dir, "mcp.json"}, allocator)
         return path
     }
-    home, _ := os.user_home_dir(allocator)
-    defer delete(home)
+    home, _ := os.user_home_dir(context.temp_allocator)
     path, _ := filepath.join({home, ".agnt", "config", "mcp.json"}, allocator)
     return path
 }
