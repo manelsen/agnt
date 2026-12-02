@@ -17,7 +17,7 @@
 ## 🛠 Setup
 
 ### Prerequisites
-- **Odin Compiler** (dev-2026-11 ou mais recente)
+- **Odin Compiler** (dev-2026-12 ou mais recente)
 - **libsqlite3** (`sudo apt install libsqlite3-dev`)
 - **OpenSSL (`libssl`)** em runtime (carregada via `dlopen` para HTTPS; `ldd agnt` não exige headers no build)
 
