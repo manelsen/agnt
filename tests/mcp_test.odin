@@ -591,27 +591,32 @@ test_device_instrucoes_mostram_codigo_e_url :: proc(t: ^testing.T) {
 
 // --- paste com leitor injetado (o fluxo real, sem terminal) ---
 
-// Lê de uma string preparada; é o que o usuário digitaria.
-Static_Reader :: struct {
-    text: string,
+// Leitores isolados por teste (sem global mutável compartilhada entre threads).
+reader_url_valida :: proc(prompt: string, timeout_s: int) -> (string, bool) {
+    _ = prompt; _ = timeout_s
+    return strings.clone("http://127.0.0.1:33418/callback?code=abc123&state=state-certo"), true
 }
 
-static_reader :: proc(prompt: string, timeout_s: int) -> (string, bool) {
-    _ = timeout_s
-    _ = prompt
-    return strings.clone(pasted_text), true
+reader_state_errado :: proc(prompt: string, timeout_s: int) -> (string, bool) {
+    _ = prompt; _ = timeout_s
+    return strings.clone("http://127.0.0.1:33418/callback?code=abc123&state=de-outra-sessao"), true
 }
 
-pasted_text: string
+reader_code_puro :: proc(prompt: string, timeout_s: int) -> (string, bool) {
+    _ = prompt; _ = timeout_s
+    return strings.clone("4/0AX4XfWh-abc_123"), true
+}
+
+reader_vazio :: proc(prompt: string, timeout_s: int) -> (string, bool) {
+    _ = prompt; _ = timeout_s
+    return strings.clone(""), true
+}
 
 @(test)
 test_paste_autoriza_com_url_colada :: proc(t: ^testing.T) {
     // Fluxo real de `authorize_by_paste`, com o leitor injetado: evita abrir
     // navegador, listener e stdin — e ainda exercita a validação de state.
-    pasted_text = "http://127.0.0.1:33418/callback?code=abc123&state=state-certo"
-    defer pasted_text = ""
-
-    code, ok := mcp.authorize_by_paste("https://exemplo/auth?x=1", "state-certo", static_reader)
+    code, ok := mcp.authorize_by_paste("https://exemplo/auth?x=1", "state-certo", reader_url_valida)
     defer if len(code) > 0 do delete(code)
     testing.expect(t, ok, "URL colada com state correto tem que autorizar")
     testing.expect_value(t, code, "abc123")
@@ -621,10 +626,7 @@ test_paste_autoriza_com_url_colada :: proc(t: ^testing.T) {
 test_paste_recusa_state_de_outra_sessao :: proc(t: ^testing.T) {
     // Colar URL de outra sessão (outro usuário, outra execução) tem que falhar
     // ANTES de gastar o code no servidor.
-    pasted_text = "http://127.0.0.1:33418/callback?code=abc123&state=de-outra-sessao"
-    defer pasted_text = ""
-
-    code, ok := mcp.authorize_by_paste("https://exemplo/auth", "meu-state", static_reader)
+    code, ok := mcp.authorize_by_paste("https://exemplo/auth", "meu-state", reader_state_errado)
     defer if len(code) > 0 do delete(code)
     testing.expect(t, !ok, "state divergente não pode autorizar")
 }
@@ -632,10 +634,7 @@ test_paste_recusa_state_de_outra_sessao :: proc(t: ^testing.T) {
 @(test)
 test_paste_aceita_code_puro_sem_state :: proc(t: ^testing.T) {
     // Terminal quebrou a linha e a colagem perdeu a query: aceitar o code puro.
-    pasted_text = "4/0AX4XfWh-abc_123"
-    defer pasted_text = ""
-
-    code, ok := mcp.authorize_by_paste("https://exemplo/auth", "meu-state", static_reader)
+    code, ok := mcp.authorize_by_paste("https://exemplo/auth", "meu-state", reader_code_puro)
     defer if len(code) > 0 do delete(code)
     testing.expect(t, ok)
     testing.expect_value(t, code, "4/0AX4XfWh-abc_123")
@@ -644,9 +643,7 @@ test_paste_aceita_code_puro_sem_state :: proc(t: ^testing.T) {
 @(test)
 test_paste_falha_quando_nada_e_colado :: proc(t: ^testing.T) {
     // EOF/timeout no terminal: o fluxo tem que terminar, não ficar pendurado.
-    pasted_text = ""
-    defer pasted_text = ""
-    code, ok := mcp.authorize_by_paste("https://exemplo/auth", "s", static_reader)
+    code, ok := mcp.authorize_by_paste("https://exemplo/auth", "s", reader_vazio)
     defer if len(code) > 0 do delete(code)
     testing.expect(t, !ok)
 }

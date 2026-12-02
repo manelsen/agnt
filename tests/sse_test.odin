@@ -122,3 +122,34 @@ test_sse_unicode_escape :: proc(t: ^testing.T) {
     defer delete(c5)
     testing.expect_value(t, c5, "a\"b\\c/d")
 }
+
+@(test)
+test_sse_acumula_tool_calls_fragmentados :: proc(t: ^testing.T) {
+    a: util.SSE_Accumulator
+    defer util.sse_destroy(&a)
+
+    stream := `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read_file","arguments":"{\"path\":"}}]}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"notas.md\"}"}}]}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_2","type":"function","function":{"name":"run_shell_command","arguments":"{\"command\":\"echo ok\"}"}}]}}]}
+
+data: [DONE]
+
+`
+    text, done := util.sse_feed(&a, transmute([]byte)stream)
+    defer delete(text)
+    testing.expect_value(t, text, "")
+    testing.expect(t, done)
+    testing.expect_value(t, len(a.tool_calls), 2)
+
+    if len(a.tool_calls) == 2 {
+        testing.expect_value(t, strings.to_string(a.tool_calls[0].id), "call_1")
+        testing.expect_value(t, strings.to_string(a.tool_calls[0].name), "read_file")
+        testing.expect_value(t, strings.to_string(a.tool_calls[0].arguments), `{"path":"notas.md"}`)
+
+        testing.expect_value(t, strings.to_string(a.tool_calls[1].id), "call_2")
+        testing.expect_value(t, strings.to_string(a.tool_calls[1].name), "run_shell_command")
+        testing.expect_value(t, strings.to_string(a.tool_calls[1].arguments), `{"command":"echo ok"}`)
+    }
+}
