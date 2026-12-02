@@ -58,18 +58,7 @@ MAX_TOOL_ITERATIONS :: 12
 // Libera as strings de uma mensagem que saiu do histórico. O array
 // `tool_calls` também é liberado; as strings dentro de cada `Tool_Call` foram
 // clonadas na leitura da resposta e não têm outro dono.
-free_message_strings :: proc(msg: ^agnt_types.Message) {
-    if len(msg.content) > 0 do delete(msg.content)
-    if len(msg.tool_call_id) > 0 do delete(msg.tool_call_id)
-    for tc in msg.tool_calls {
-        if len(tc.id) > 0 do delete(tc.id)
-        if len(tc.type) > 0 do delete(tc.type)
-        if len(tc.function.name) > 0 do delete(tc.function.name)
-        if len(tc.function.arguments) > 0 do delete(tc.function.arguments)
-    }
-    delete(msg.tool_calls)
-    msg^ = {}
-}
+free_message_strings :: agnt_types.message_destroy
 
 // Poda o histórico para caber no orçamento de contexto.
 //

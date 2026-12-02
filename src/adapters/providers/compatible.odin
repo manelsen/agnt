@@ -393,20 +393,7 @@ compatible_streaming_with_retry :: proc(s: ^Compatible_Provider, req: agnt_util.
     return {}, false
 }
 
-// Libera tudo que uma `Message` construída pelo provider possui. Sem isto, o
-// caminho de descarte (streaming sem conteúdo) vazava o conteúdo e as tool
-// calls a cada turno.
-message_destroy :: proc(msg: ^agnt_types.Message) {
-    if len(msg.content) > 0 do delete(msg.content)
-    for tc in msg.tool_calls {
-        if len(tc.id) > 0 do delete(tc.id)
-        if len(tc.type) > 0 do delete(tc.type)
-        if len(tc.function.name) > 0 do delete(tc.function.name)
-        if len(tc.function.arguments) > 0 do delete(tc.function.arguments)
-    }
-    delete(msg.tool_calls)
-    msg^ = {}
-}
+
 
 // Estado compartilhado entre o cliente HTTP e o acumulador SSE durante o
 // streaming: cada pedaço de corpo vai para o acumulador, para o buffer bruto
@@ -507,11 +494,11 @@ compatible_streaming_once :: proc(s: ^Compatible_Provider, req_in: agnt_util.Htt
     if len(reply.content) == 0 && len(reply.tool_calls) == 0 {
         // Provedor pode ter respondido JSON completo mesmo com `stream:true`.
         if fallback, fallback_ok := parse_completion_body(s, raw); fallback_ok {
-            message_destroy(&reply) // o fallback substitui este reply vazio
+            agnt_types.message_destroy(&reply) // o fallback substitui este reply vazio
             return fallback, true, false, emitted
         }
         // Descarte: liberar o que já foi alocado antes de devolver erro.
-        message_destroy(&reply)
+        agnt_types.message_destroy(&reply)
         if len(s.last_error) == 0 {
             compatible_set_error(s, "o provedor encerrou o streaming sem conteúdo (a API suporta stream?)")
         }

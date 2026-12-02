@@ -1,5 +1,6 @@
 package tools
 
+import "../../agnt_util"
 import "core:fmt"
 import "core:os"
 import "core:strings"
@@ -168,41 +169,7 @@ sandbox_detect :: proc(mode: Sandbox_Mode) -> Sandbox_Plan {
 }
 
 find_in_path :: proc(name: string) -> (path: string, found: bool) {
-    env_path, has_path := os.lookup_env("PATH", context.temp_allocator)
-    if !has_path do return "", false
-
-    rest := env_path
-    for len(rest) > 0 {
-        sep := strings.index_byte(rest, ':')
-        dir := rest
-        if sep >= 0 {
-            dir = rest[:sep]
-            rest = rest[sep + 1:]
-        } else {
-            rest = ""
-        }
-        if len(dir) == 0 do dir = "."
-        candidate := strings.concatenate({dir, "/", name}, context.temp_allocator)
-        if info, err := os.stat(candidate, context.temp_allocator); err == nil {
-            // Executável e não diretório. `os.stat` não expõe o tipo de forma
-            // direta aqui, então um `open` como diretório é o teste barato:
-            // diretório abre com sucesso mas não deveria ser tratado como bwrap.
-            if info.size > 0 && !is_directory(candidate) {
-                return strings.clone(candidate), true
-            }
-        }
-    }
-    return "", false
-}
-
-is_directory :: proc(path: string) -> bool {
-    // `os.open` + `read_dir` com `-1` só funciona em diretório; errar é o
-    // caminho comum (arquivo), então não vale alocar.
-    handle, err := os.open(path)
-    if err != nil do return false
-    defer os.close(handle)
-    _, read_err := os.read_dir(handle, 0, context.temp_allocator)
-    return read_err == nil
+    return agnt_util.find_in_path(name, context.allocator)
 }
 
 // Prefixo `prlimit ... --` para o comando. Função pura: o teste compara a lista

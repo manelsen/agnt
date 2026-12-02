@@ -126,18 +126,9 @@ session_save :: proc(s: ^agnt_types.Session, state_root: string) -> bool {
     defer delete(data)
 
     path := session_store_path(state_root, context.temp_allocator)
-    tmp_path := fmt.tprintf("%s.tmp", path)
-
-    if os.write_entire_file(tmp_path, transmute([]byte)data) != nil {
-        fmt.printf("[Sessão] não consegui escrever %s\n", tmp_path)
-        return false
-    }
-    // A conversa é dado sensível: `0600` antes de virar o arquivo final.
-    _ = os.chmod(tmp_path, {.Read_User, .Write_User})
-
-    if err := os.rename(tmp_path, path); err != nil {
-        fmt.printf("[Sessão] não consegui renomear para %s: %v\n", path, err)
-        _ = os.remove(tmp_path)
+    if err := agnt_util.write_file_atomic(path, transmute([]byte)data); len(err) > 0 {
+        fmt.printf("[Sessão] %s\n", err)
+        delete(err)
         return false
     }
     return true

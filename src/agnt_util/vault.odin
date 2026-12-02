@@ -263,15 +263,5 @@ vault_write_file :: proc(
 	if seal_err != "" do return seal_err
 	defer delete(sealed)
 
-	tmp := strings.concatenate({path, ".tmp"}, context.temp_allocator)
-	if write_err := os.write_entire_file(tmp, transmute([]byte)sealed); write_err != nil {
-		return fmt.aprintf("não consegui escrever %s: %v", tmp, write_err)
-	}
-	os.chmod(tmp, os.Permissions{.Read_User, .Write_User})
-
-	if move_err := os.rename(tmp, path); move_err != nil {
-		os.remove(tmp)
-		return fmt.aprintf("não consegui substituir %s: %v", path, move_err)
-	}
-	return ""
+	return write_file_atomic(path, transmute([]byte)sealed, {.Read_User, .Write_User}, allocator)
 }

@@ -343,13 +343,8 @@ schedule_write :: proc(state_root: string, jobs: []Schedule_Job) -> bool {
     strings.write_string(&sb, `]}`)
 
     path := schedule_path(state_root, context.temp_allocator)
-    tmp_path := fmt.tprintf("%s.tmp", path)
-    if os.write_entire_file(tmp_path, transmute([]byte)strings.to_string(sb)) != nil {
-        return false
-    }
-    _ = os.chmod(tmp_path, {.Read_User, .Write_User})
-    if err := os.rename(tmp_path, path); err != nil {
-        _ = os.remove(tmp_path)
+    if err := agnt_util.write_file_atomic(path, transmute([]byte)strings.to_string(sb)); len(err) > 0 {
+        delete(err)
         return false
     }
     return true

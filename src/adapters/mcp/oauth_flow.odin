@@ -36,11 +36,8 @@ OAUTH_STORE_FILE :: "oauth.json"
 // de estado, e num serviço sem `$HOME` a gravação falhava com `Not_Exist`
 // (observado no teste de paste de ponta a ponta).
 config_dir :: proc(allocator := context.allocator) -> string {
-    if custom, has := os.lookup_env_alloc("AGNT_CONFIG_DIR", context.temp_allocator); has && len(custom) > 0 {
-        return strings.clone(custom, allocator)
-    }
-    if root, has := os.lookup_env_alloc("AGNT_HOME", context.temp_allocator); has && len(root) > 0 {
-        return strings.clone(strings.concatenate({strings.trim_right(root, "/"), "/config"}, allocator), allocator)
+    if dir, ok := agnt_util.resolve_config_dir(allocator); ok {
+        return dir
     }
     home, _ := os.user_home_dir(context.temp_allocator)
     path, _ := filepath.join({home, ".agnt", "config"}, allocator)

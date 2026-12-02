@@ -1,6 +1,7 @@
 package mcp
 
 import "core:encoding/json"
+import "../../agnt_util"
 import "core:fmt"
 import "core:os"
 import "core:strconv"
@@ -82,25 +83,7 @@ oauth_mode_resolve :: proc(mode: OAuth_Mode) -> OAuth_Mode {
 }
 
 look_path :: proc(name: string) -> (path: string, found: bool) {
-    env_path, has := os.lookup_env_alloc("PATH", context.temp_allocator)
-    if !has do return "", false
-    rest := env_path
-    for len(rest) > 0 {
-        sep := strings.index_byte(rest, ':')
-        dir := rest
-        if sep >= 0 {
-            dir = rest[:sep]
-            rest = rest[sep + 1:]
-        } else {
-            rest = ""
-        }
-        if len(dir) == 0 do dir = "."
-        candidate := strings.concatenate({dir, "/", name}, context.temp_allocator)
-        if info, err := os.stat(candidate, context.temp_allocator); err == nil && info.size > 0 {
-            return candidate, true
-        }
-    }
-    return "", false
+    return agnt_util.find_in_path(name, context.temp_allocator)
 }
 
 // --- prazo em segundos, com sufixo ---
