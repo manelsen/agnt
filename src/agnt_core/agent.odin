@@ -98,23 +98,15 @@ trim_history :: proc(a: ^Agent) {
     resize(&a.session.messages, remaining)
 }
 
-// `defer` dentro de um `for` só executa no retorno da função: para limpar a
-// cada iteração é preciso uma chamada explícita.
-free_extra_system :: proc(extra_system: ^[dynamic]agnt_types.Message) {
-    for m in extra_system {
-        // `MEMORY_DIRECTIVE` é literal estático: liberar seria memória inválida.
-        if len(m.content) > 0 && raw_data(m.content) != raw_data(MEMORY_DIRECTIVE) {
-            delete(m.content)
-        }
-        delete(m.tool_calls)
-    }
-    delete(extra_system^)
-}
-
-
-// Monta o bloco de "contexto relevante" da memória em uma string alocada.
-build_memory_context :: proc(mem: []Memory_Entry, db: []Memory_Entry, graph: []string) -> string {
-    sb := strings.builder_make(context.allocator)
+// Monta o bloco de "contexto relevante" da memória no alocador temporário do
+// turno (reciclado ao fim do turno via `free_all(context.temp_allocator)`).
+build_memory_context :: proc(
+    mem: []Memory_Entry,
+    db: []Memory_Entry,
+    graph: []string,
+    allocator := context.temp_allocator,
+) -> string {
+    sb := strings.builder_make(allocator)
     strings.write_string(&sb, "Contexto relevante da memória:\n")
     for entry in mem {
         fmt.sbprintf(&sb, "- [Static] %s: %s\n", entry.key, entry.content)
@@ -125,9 +117,7 @@ build_memory_context :: proc(mem: []Memory_Entry, db: []Memory_Entry, graph: []s
     for rel in graph {
         fmt.sbprintf(&sb, "- [Relation] %s\n", rel)
     }
-    content := strings.clone(strings.to_string(sb))
-    strings.builder_destroy(&sb)
-    return content
+    return strings.to_string(sb)
 }
 
 agent_loop :: proc(a: ^Agent) {
@@ -153,59 +143,71 @@ agent_loop :: proc(a: ^Agent) {
                 fmt.println("[Core] Canal encerrado. Até logo!")
                 return
             }
+            free_all(context.temp_allocator)
             time.sleep(500 * time.Millisecond)
             continue
         }
 
-        fmt.printf("[Core] Nova msg: %s\n", msg.content)
+        if agent_run_turn(a, msg) do return
+    }
+}
 
-        // Comandos especiais do canal CLI
-        trimmed := strings.trim_space(msg.content)
-        if trimmed == "/exit" || trimmed == "/quit" {
-            a.channel.send(a.channel.data, agnt_types.Message{
-                role = .Assistant,
-                content = "Até logo!",
-                timestamp = time.now(),
-                tool_calls = make([dynamic]agnt_types.Tool_Call),
-            })
-            return
-        }
-        if trimmed == "/help" {
-            a.channel.send(a.channel.data, agnt_types.Message{
-                role = .Assistant,
-                content = "Comandos disponíveis:\n" +
-                          "  /help      - mostra esta ajuda\n" +
-                          "  /bootstrap - reativa o modo de configuração de identidade\n" +
-                          "  /memory    - lista o que está na memória SQLite\n" +
-                          "  /exit      - encerra o agente\n" +
-                          "Qualquer outra coisa é enviada ao modelo.",
-                timestamp = time.now(),
-                tool_calls = make([dynamic]agnt_types.Tool_Call),
-            })
-            continue
-        }
-        if trimmed == "/memory" {
-            a.channel.send(a.channel.data, agnt_types.Message{
-                role = .Assistant,
-                content = memory_db_dump(a.persistent_memory),
-                timestamp = time.now(),
-                tool_calls = make([dynamic]agnt_types.Tool_Call),
-            })
-            continue
-        }
+// Executa um turno completo (da mensagem recebida até a persistência da sessão)
+// e recicla `context.temp_allocator` em todos os caminhos de saída.
+agent_run_turn :: proc(a: ^Agent, msg: agnt_types.Message) -> (should_exit: bool) {
+    defer free_all(context.temp_allocator)
 
-        // Comando especial para retornar ao modo bootstrap
-        if strings.has_prefix(msg.content, "/bootstrap") {
-            a.is_first_run = true
-            fmt.println("[Core] Modo Bootstrap reativado manualmente pelo usuário.")
-            a.channel.send(a.channel.data, agnt_types.Message{
-                role = .Assistant,
-                content = "Comando recebido. Modo Bootstrap reativado! Como posso ajudar na configuração da minha identidade?",
-                timestamp = time.now(),
-                tool_calls = make([dynamic]agnt_types.Tool_Call),
-            })
-            continue
-        }
+    fmt.printf("[Core] Nova msg: %s\n", msg.content)
+
+    // Comandos especiais do canal CLI
+    trimmed := strings.trim_space(msg.content)
+    if trimmed == "/exit" || trimmed == "/quit" {
+        a.channel.send(a.channel.data, agnt_types.Message{
+            role = .Assistant,
+            content = "Até logo!",
+            timestamp = time.now(),
+            tool_calls = make([dynamic]agnt_types.Tool_Call, context.temp_allocator),
+        })
+        return true
+    }
+    if trimmed == "/help" {
+        a.channel.send(a.channel.data, agnt_types.Message{
+            role = .Assistant,
+            content = "Comandos disponíveis:\n" +
+                      "  /help      - mostra esta ajuda\n" +
+                      "  /bootstrap - reativa o modo de configuração de identidade\n" +
+                      "  /memory    - lista o que está na memória SQLite\n" +
+                      "  /exit      - encerra o agente\n" +
+                      "Qualquer outra coisa é enviada ao modelo.",
+            timestamp = time.now(),
+            tool_calls = make([dynamic]agnt_types.Tool_Call, context.temp_allocator),
+        })
+        return false
+    }
+    if trimmed == "/memory" {
+        dump := memory_db_dump(a.persistent_memory)
+        defer delete(dump)
+        a.channel.send(a.channel.data, agnt_types.Message{
+            role = .Assistant,
+            content = dump,
+            timestamp = time.now(),
+            tool_calls = make([dynamic]agnt_types.Tool_Call, context.temp_allocator),
+        })
+        return false
+    }
+
+    // Comando especial para retornar ao modo bootstrap
+    if strings.has_prefix(msg.content, "/bootstrap") {
+        a.is_first_run = true
+        fmt.println("[Core] Modo Bootstrap reativado manualmente pelo usuário.")
+        a.channel.send(a.channel.data, agnt_types.Message{
+            role = .Assistant,
+            content = "Comando recebido. Modo Bootstrap reativado! Como posso ajudar na configuração da minha identidade?",
+            timestamp = time.now(),
+            tool_calls = make([dynamic]agnt_types.Tool_Call, context.temp_allocator),
+        })
+        return false
+    }
 
         // Adiciona a mensagem do usuário à sessão
         dbg("[Debug Agent] Adicionando msg à sessão...")
@@ -222,28 +224,22 @@ agent_loop :: proc(a: ^Agent) {
         tool_rounds := 0
         clock := turn_clock_begin(a.turn_deadline)
         for {
-            // 1. Prepara mensagens de sistema temporárias
+            // 1. Prepara mensagens de sistema temporárias na arena do turno
+            // (`context.temp_allocator`, reciclado por `agent_run_turn`).
             dbg("[Debug Agent] Criando extra_system dynamic array...")
-            extra_system := make([dynamic]agnt_types.Message, context.allocator)
+            extra_system := make([dynamic]agnt_types.Message, context.temp_allocator)
 
-            // 0. Meta-Instrução de Memória
-            //
-            // Texto constante: clonar por turno era alocação pura num laço que
-            // roda uma vez por ciclo de tool. A mensagem é liberada em
-            // `free_extra_system`, que ignora conteúdo marcado como estático.
             dbg("[Debug Agent] Adicionando memory_meta...")
             append(&extra_system, agnt_types.Message {
                 role = .System,
-                content = MEMORY_DIRECTIVE, // estático: não liberar
+                content = MEMORY_DIRECTIVE,
                 timestamp = time.now(),
-                tool_calls = make([dynamic]agnt_types.Tool_Call),
             })
-
 
             // 1. Injeção de Instruções de Bootstrap
             if a.is_first_run {
                 dbg("[Debug Agent] Gerando bootstrap context...")
-                bootstrap_buf := strings.builder_make(context.allocator)
+                bootstrap_buf := strings.builder_make(context.temp_allocator)
 
                 strings.write_string(&bootstrap_buf, "INSTRUÇÕES DE IDENTIDADE E CAPACIDADES:\n")
                 for entry in a.memory.entries {
@@ -254,11 +250,9 @@ agent_loop :: proc(a: ^Agent) {
 
                 append(&extra_system, agnt_types.Message {
                     role = .System,
-                    content = strings.clone(strings.to_string(bootstrap_buf)),
+                    content = strings.to_string(bootstrap_buf),
                     timestamp = time.now(),
-                    tool_calls = make([dynamic]agnt_types.Tool_Call),
                 })
-                strings.builder_destroy(&bootstrap_buf)
             }
 
             // 2. Busca fatos relevantes na memória
@@ -281,9 +275,8 @@ agent_loop :: proc(a: ^Agent) {
                     dbg("[Debug Agent] Gerando contexto de memória...")
                     append(&extra_system, agnt_types.Message {
                         role = .System,
-                        content = build_memory_context(mem_results[:], db_results[:], graph_results[:]),
+                        content = build_memory_context(mem_results[:], db_results[:], graph_results[:], context.temp_allocator),
                         timestamp = time.now(),
-                        tool_calls = make([dynamic]agnt_types.Tool_Call),
                     })
                 }
 
@@ -319,7 +312,6 @@ agent_loop :: proc(a: ^Agent) {
             if a.provider.status_hint != nil do a.provider.status_hint(a.provider.data)
             reply, success := a.provider.complete(a.provider.data, a.session, a.tools[:], extra_system[:])
             dbg(fmt.tprintf("[Debug Agent] Complete retornado. Success: %v", success))
-            free_extra_system(&extra_system)
 
             if !success {
                 reason := ""
@@ -420,5 +412,5 @@ agent_loop :: proc(a: ^Agent) {
         // final, prazo estourado, erro do provedor, sinal de parada). Um único
         // ponto de gravação evita o histórico meio-escrito.
         persist_session(a)
-    }
+    return false
 }
