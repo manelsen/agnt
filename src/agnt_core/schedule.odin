@@ -9,7 +9,6 @@ import "core:time"
 import "core:time/datetime"
 import "core:time/timezone"
 
-import "../agnt_util"
 
 // Agenda persistida.
 //
@@ -316,35 +315,37 @@ schedule_mark_ran :: proc(state_root: string, job_id: string, when_unix: i64) ->
 // pequena; reescrever é mais simples que editar no lugar e não deixa o arquivo
 // meio atualizado.
 schedule_write :: proc(state_root: string, jobs: []Schedule_Job) -> bool {
-    sb := strings.builder_make(context.allocator)
-    defer strings.builder_destroy(&sb)
-
-    strings.write_string(&sb, `{"jobs":[`)
-    for job, i in jobs {
-        if i > 0 do strings.write_string(&sb, ",")
-        strings.write_string(&sb, `{"id":"`)
-        escaped_id := agnt_util.json_escape(job.id)
-        strings.write_string(&sb, escaped_id)
-        delete(escaped_id)
-        strings.write_string(&sb, `","prompt":"`)
-        escaped_prompt := agnt_util.json_escape(job.prompt)
-        strings.write_string(&sb, escaped_prompt)
-        delete(escaped_prompt)
-        strings.write_string(&sb, `","enabled":`)
-        strings.write_string(&sb, job.enabled ? "true" : "false")
-        if job.every_seconds > 0 {
-            fmt.sbprintf(&sb, `,"every_seconds":%d`, job.every_seconds)
-        }
-        if job.at_hhmm >= 0 {
-            fmt.sbprintf(&sb, `,"at_hhmm":"%s"`, format_hhmm(job.at_hhmm))
-        }
-        fmt.sbprintf(&sb, `,"last_run_unix":%d}`, job.last_run_unix)
+    Disk_Job :: struct {
+        id:            string `json:"id"`,
+        prompt:        string `json:"prompt"`,
+        enabled:       bool   `json:"enabled"`,
+        every_seconds: int    `json:"every_seconds,omitempty"`,
+        at_hhmm:       string `json:"at_hhmm,omitempty"`,
+        last_run_unix: i64    `json:"last_run_unix"`,
     }
-    strings.write_string(&sb, `]}`)
+    Disk_Schedule :: struct {
+        jobs: []Disk_Job `json:"jobs"`,
+    }
+
+    disk_jobs := make([]Disk_Job, len(jobs), context.temp_allocator)
+    for job, i in jobs {
+        disk_jobs[i] = Disk_Job {
+            id            = job.id,
+            prompt        = job.prompt,
+            enabled       = job.enabled,
+            every_seconds = job.every_seconds > 0 ? job.every_seconds : 0,
+            at_hhmm       = job.at_hhmm >= 0 ? format_hhmm(job.at_hhmm) : "",
+            last_run_unix = job.last_run_unix,
+        }
+    }
+
+    payload, marshal_err := json.marshal(Disk_Schedule{ jobs = disk_jobs }, allocator = context.allocator)
+    if marshal_err != nil do return false
+    defer delete(payload)
 
     path := schedule_path(state_root, context.temp_allocator)
     tmp_path := fmt.tprintf("%s.tmp", path)
-    if os.write_entire_file(tmp_path, transmute([]byte)strings.to_string(sb)) != nil {
+    if os.write_entire_file(tmp_path, payload) != nil {
         return false
     }
     _ = os.chmod(tmp_path, {.Read_User, .Write_User})

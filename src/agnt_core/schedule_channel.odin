@@ -47,10 +47,14 @@ Schedule_Channel :: struct {
     // Handle das threads para `destroy` poder esperar por elas. Sem isso, a
     // thread sobrevive ao canal e continua chamando `poll` de um canal que já
     // foi liberado.
-    reader:          ^thread.Thread,
-    outbox:          ^thread.Thread,
-    reader_stop:     bool,
-    outbox_stop:     bool,
+    reader:              ^thread.Thread,
+    outbox:              ^thread.Thread,
+    reader_stop:         bool,
+    outbox_stop:         bool,
+    backpressure_warned: bool,
+    outbox_buf:          [MAX_OUTBOX]string,
+    outbox_count:        int,
+    outbox_lock:         sync.Mutex,
 }
 
 // Sobe as threads sob demanda.
@@ -60,8 +64,7 @@ Schedule_Channel :: struct {
 // vazamento, escondendo vazamento de verdade.
 schedule_channel_lazy_start :: proc(s: ^Schedule_Channel) {
     if s.have_fallback && !s.reader_started {
-        active_schedule_channel = s
-        if t := start_inherited_thread(schedule_reader_loop); t != nil {
+        if t := start_inherited_thread(schedule_reader_loop, s); t != nil {
             s.reader = t
             s.reader_started = true
         }
@@ -74,52 +77,42 @@ schedule_channel_has_fallback :: proc(self: rawptr) -> bool {
     return s.have_fallback
 }
 
-// O `thread.create` do Odin só aceita `proc(^thread.Thread)`; sem closure, o
-// alvo vai por global. Só existe um canal de agenda por processo.
-active_schedule_channel: ^Schedule_Channel
-backpressure_warned: bool
-
 // Respostas geradas sem canal de gente (modo daemon): vão para o log, numa
 // thread, para o `sendMessage` do Telegram/Bot API não prender o laço por
 // segundos. Capacidade pequena de propósito: se a saída não é consumida, o
 // certo é perder a linha de log, não crescer sem limite.
 MAX_OUTBOX :: 8
 
-active_outbox_channel: ^Schedule_Channel
-outbox_stop: bool
-outbox: [MAX_OUTBOX]string
-outbox_count: int
-outbox_lock: sync.Mutex
-
-outbox_push :: proc(text: string) -> bool {
-    sync.mutex_lock(&outbox_lock)
-    defer sync.mutex_unlock(&outbox_lock)
-    if outbox_count >= MAX_OUTBOX do return false
-    outbox[outbox_count] = strings.clone(text)
-    outbox_count += 1
+outbox_push :: proc(s: ^Schedule_Channel, text: string) -> bool {
+    sync.mutex_lock(&s.outbox_lock)
+    defer sync.mutex_unlock(&s.outbox_lock)
+    if s.outbox_count >= MAX_OUTBOX do return false
+    s.outbox_buf[s.outbox_count] = strings.clone(text)
+    s.outbox_count += 1
     return true
 }
 
-outbox_pop :: proc() -> (string, bool) {
-    sync.mutex_lock(&outbox_lock)
-    defer sync.mutex_unlock(&outbox_lock)
-    if outbox_count == 0 do return "", false
-    text := outbox[0]
-    for i in 0 ..< outbox_count - 1 {
-        outbox[i] = outbox[i + 1]
+outbox_pop :: proc(s: ^Schedule_Channel) -> (string, bool) {
+    sync.mutex_lock(&s.outbox_lock)
+    defer sync.mutex_unlock(&s.outbox_lock)
+    if s.outbox_count == 0 do return "", false
+    text := s.outbox_buf[0]
+    for i in 0 ..< s.outbox_count - 1 {
+        s.outbox_buf[i] = s.outbox_buf[i + 1]
     }
-    outbox_count -= 1
-    outbox[outbox_count] = ""
+    s.outbox_count -= 1
+    s.outbox_buf[s.outbox_count] = ""
     return text, true
 }
 
 outbox_loop :: proc(t: ^thread.Thread) {
     // Sai quando o canal morre: em teste, `stop_requested()` nunca é verdadeiro,
     // e a thread viveria para sempre (o `join` do `destroy` travaria a suíte).
-    s := active_outbox_channel
+    s := cast(^Schedule_Channel)t.data
+    if s == nil do return
     for !stop_requested() {
-        if s != nil && s.outbox_stop do return
-        if text, has := outbox_pop(); has {
+        if s.outbox_stop do return
+        if text, has := outbox_pop(s); has {
             fmt.printf("[Resposta] %s\n", text)
             delete(text)
             continue
@@ -167,9 +160,10 @@ queue_pop :: proc(s: ^Schedule_Channel) -> (agnt_types.Message, bool) {
 // erro que só explode quando alguém usa alocador com estado (`arena`, `tracking`).
 // Herdando, alocar numa thread e liberar na outra é seguro por construção; o core
 // cuida de dar um temp allocator seguro à thread nesse caso.
-start_inherited_thread :: proc(procedure: proc(t: ^thread.Thread)) -> ^thread.Thread {
+start_inherited_thread :: proc(procedure: proc(t: ^thread.Thread), data: rawptr = nil) -> ^thread.Thread {
     t := thread.create(procedure)
     if t == nil do return nil
+    t.data = data
     t.init_context = context
     thread.start(t)
     return t
@@ -183,12 +177,12 @@ start_inherited_thread :: proc(procedure: proc(t: ^thread.Thread)) -> ^thread.Th
 // alocadores diferem (`tests/allocator_thread_test.odin` mede isso), e o
 // resultado é `bad free`.
 schedule_reader_loop :: proc(t: ^thread.Thread) {
-    s := active_schedule_channel
+    s := cast(^Schedule_Channel)t.data
     if s == nil do return
     for !stop_requested() && !s.reader_stop {
         if queue_is_full(s) {
-            if !backpressure_warned {
-                backpressure_warned = true
+            if !s.backpressure_warned {
+                s.backpressure_warned = true
                 fmt.println("[Agenda] Fila de entrada cheia; segurando a leitura até o turno atual terminar.")
             }
             time.sleep(200 * time.Millisecond)
@@ -333,15 +327,14 @@ schedule_channel_send :: proc(self: rawptr, msg: agnt_types.Message) -> bool {
     if s.have_fallback do return s.fallback.send(s.fallback.data, msg)
     if !s.outbox_started {
         s.outbox_started = true
-        active_outbox_channel = s
-        if t := start_inherited_thread(outbox_loop); t != nil {
+        if t := start_inherited_thread(outbox_loop, s); t != nil {
             s.outbox = t
         }
     }
     // Sem canal de gente (modo daemon): a resposta vai para o log, com marcador
     // para ser greppável — e fora desta thread, para um `sendMessage` lento não
     // segurar o laço.
-    if !outbox_push(msg.content) do fmt.println("[Agenda] fila de respostas cheia; linha descartada.")
+    if !outbox_push(s, msg.content) do fmt.println("[Agenda] fila de respostas cheia; linha descartada.")
     return true
 }
 
@@ -385,12 +378,13 @@ make_schedule_channel :: proc(
 // Dá um instante para as threads entregarem o que está pendente antes de o canal
 // ser liberado. Sem isso, uma resposta gerada e enfileirada segundos antes do
 // encerramento some: o processo sai, e "a tarefa rodou" fica sem saída visível.
-schedule_channel_flush :: proc(ms: int) {
-    if ms <= 0 do return
+schedule_channel_flush :: proc(c: ^agnt_ports.Channel, ms: int) {
+    if c == nil || c.data == nil || ms <= 0 do return
+    s := cast(^Schedule_Channel)c.data
     for _ in 0 ..< ms / 20 {
-        sync.mutex_lock(&outbox_lock)
-        pending := outbox_count
-        sync.mutex_unlock(&outbox_lock)
+        sync.mutex_lock(&s.outbox_lock)
+        pending := s.outbox_count
+        sync.mutex_unlock(&s.outbox_lock)
         if pending == 0 do return
         time.sleep(20 * time.Millisecond)
     }
@@ -427,6 +421,10 @@ schedule_channel_destroy :: proc(c: ^agnt_ports.Channel) {
         thread.destroy(s.outbox)
         s.outbox = nil
     }
+    for i in 0 ..< s.outbox_count {
+        delete(s.outbox_buf[i])
+    }
+    s.outbox_count = 0
 
     free(s)
     c.data = nil

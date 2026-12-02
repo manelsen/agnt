@@ -1,7 +1,6 @@
 package tools
 
 import "../../agnt_ports"
-import "../../agnt_util"
 import "core:os"
 import "core:fmt"
 import "core:strings"
@@ -100,23 +99,22 @@ run_shell_command_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.To
         copy(argv[1:], inner)
     } else {
         // Sem bwrap o comando ainda pode ter teto: `prlimit` não precisa de
-        // isolamento, só do binário. Ordem: prlimit ... -- sh -c "exec setsid ...".
+        // isolamento, só do binário. Ordem: [prlimit ... --] setsid bash -c <cmd>.
         limits_argv := sandbox_limits_argv(plan, limits)
         if len(limits_argv) > 0 {
             n := len(limits_argv)
-            argv = make([]string, n + 5, context.allocator)
+            argv = make([]string, n + 4, context.allocator)
             copy(argv, limits_argv)
-            argv[n + 0] = "sh"
-            argv[n + 1] = "-c"
-            argv[n + 2] = `exec setsid bash -c "$1"`
-            argv[n + 3] = "agnt-shell"
-            argv[n + 4] = args.command   // último argumento de `sh -c`
+            argv[n + 0] = "setsid"
+            argv[n + 1] = "bash"
+            argv[n + 2] = "-c"
+            argv[n + 3] = args.command
             defer delete(limits_argv)
         } else {
-            argv = []string{"sh", "-c", `exec setsid bash -c "$1"`, "agnt-shell", args.command}
+            argv = []string{"setsid", "bash", "-c", args.command}
         }
     }
-    defer if plan.mode != .Off && plan.available do delete(argv)
+    defer if (plan.mode != .Off && plan.available) || len(argv) > 4 do delete(argv)
 
     desc := os.Process_Desc {
         command     = argv,
@@ -197,49 +195,6 @@ kill_process_group :: proc(pid: int) {
     linux.kill(p, .SIGKILL)
 }
 
-// --- Run Python Script ---
-run_python_script_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_Result {
-    Args :: struct { script: string }
-    args: Args
-    if json.unmarshal(transmute([]byte)args_json, &args) != nil {
-        return {false, "", "Argumentos inválidos. Esperado: {\"script\": \"...\"}"}
-    }
-
-    // Nome aleatório e modo 0600: este arquivo é código que será executado.
-    // Um nome previsível permitiria a outro usuário plantar conteúdo em /tmp.
-    tmp_file, wrote := agnt_util.temp_file_write_once("agnt_py", transmute([]byte)args.script)
-    if !wrote {
-        return {false, "", "Falha ao criar arquivo python temporário."}
-    }
-    defer {
-        os.remove(tmp_file)
-        delete(tmp_file)
-    }
-
-    desc := os.Process_Desc {
-        command = []string{"python3", tmp_file},
-    }
-
-    state, stdout, stderr, err := os.process_exec(desc, context.allocator)
-    if err != nil {
-        return {false, "", fmt.tprintf("Falha ao iniciar python3: %v", err)}
-    }
-    defer delete(stdout)
-    defer delete(stderr)
-
-    output := strings.builder_make(context.allocator)
-    defer strings.builder_destroy(&output)
-
-    if len(stdout) > 0 do strings.write_string(&output, string(stdout))
-    if len(stderr) > 0 do strings.write_string(&output, string(stderr))
-
-    if state.exit_code != 0 {
-        fmt.sbprintf(&output, "\n[Python Exit Code: %d]", state.exit_code)
-    }
-
-    return {true, strings.clone(strings.to_string(output)), ""}
-}
-
 make_execution_tools :: proc(workspace_path := "", state_root := "") -> [dynamic]agnt_ports.Tool {
     tools := make([dynamic]agnt_ports.Tool)
 
@@ -261,14 +216,6 @@ make_execution_tools :: proc(workspace_path := "", state_root := "") -> [dynamic
         description = "Executa um comando bash no sistema operacional hospedeiro e retorna a saída (stdout/stderr).",
         parameters_json = `{"type": "object", "properties": {"command": {"type": "string", "description": "Comando bash a ser executado."}, "timeout_seconds": {"type": "integer", "description": "Teto de tempo em segundos (padrão 60)."}, "network": {"type": "boolean", "description": "Libera rede dentro do sandbox (padrão false)."}}, "required": ["command"]}`,
         execute = run_shell_command_exec,
-    })
-
-    append(&tools, agnt_ports.Tool{
-        data = nil,
-        name = "run_python_script",
-        description = "Executa um script Python 3 e retorna a saída. Útil para cálculos, processamento de dados e scripts complexos.",
-        parameters_json = `{"type": "object", "properties": {"script": {"type": "string", "description": "Código fonte Python completo."}}, "required": ["script"]}`,
-        execute = run_python_script_exec,
     })
 
     return tools

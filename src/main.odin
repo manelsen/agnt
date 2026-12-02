@@ -313,7 +313,7 @@ if !model_ok {
     agnt_core.agent_loop(agnt)
 
     // Até 2 s para o log/destino receber a última resposta antes de destruir.
-    agnt_core.schedule_channel_flush(2000)
+    agnt_core.schedule_channel_flush(&schedule_channel, 2000)
     agnt_core.schedule_channel_destroy(&schedule_channel)
 
     // Saída normal (EOF no CLI, /exit, canal fechado) também passa pela limpeza:
