@@ -8,7 +8,7 @@ funcionou, para não ser redescoberto. **Tudo abaixo foi executado.**
 | caminho | resultado |
 |---|---|
 | release do GitHub (`odin-linux-amd64-*.tar.gz`) | 302 para `release-assets.githubusercontent.com`, que fecha a conexão no handshake TLS |
-| fonte (`codeload.github.com`, tag `dev-2026-11`) | funciona, 159 MB, **mas não tem compilador pronto** |
+| fonte (`codeload.github.com`, tag `dev-2026-12`) | funciona, 167 MB, **mas não tem compilador pronto** |
 | `apt-get install llvm-dev` | `deb.debian.org` inacessível (TCP connect falha) |
 | `libclang` do PyPI | tem só a API C (*parsing*); 3 símbolos `LLVM*`, nenhum codegen |
 | `repodata` do conda-forge | SSL quebrado |
@@ -34,7 +34,7 @@ headers vendorizados: **a tag pede LLVM 22** — com 17, o build para em
 
 ```
 g++ -std=c++14 -O1 -c -Dgb_inline=inline -I src -I /tmp/odin-inc \
-    -DODIN_VERSION_RAW='"dev-2026-11"' src/main.cpp -o main.o
+    -DODIN_VERSION_RAW='"dev-2026-12"' src/main.cpp -o main.o
 ```
 
 `-Dgb_inline=inline` é obrigatório: o gb.h marca `gb_fprintf_va` (varargs) como
@@ -61,7 +61,7 @@ Um symlink resolve.
 
 ```
 $ odin version
-dev-2026-11
+dev-2026-12
 
 $ odin build src -o:speed -out:agnt
 19 s → agnt de 1,4 MiB
@@ -94,3 +94,69 @@ pip download --only-binary=:all: --platform manylinux2010_x86_64 -d /tmp/zg zigl
 # linkar com -l:libLLVM.so.22.1 -l:libc++.so.1; stubs para os 4 alvos ausentes;
 # wrappers clang→zig cc; ln -s libsqlite3.so.0 libsqlite3.so
 ```
+
+---
+
+## Rodada 31 — a tag estava velha, e o sintoma era enganoso
+
+`setup-odin.sh` fixava `dev-2026-11` enquanto o `README.md` já pedia
+`dev-2026-12`. O script instalava **uma toolchain que não compila o próprio
+repositório**.
+
+O sintoma não era "versão errada". Era:
+
+```
+src/agnt_util/vault.odin(177): Error: Cannot assign value 'allocator'
+  of type 'Allocator' to '[]u8' in a procedure argument
+```
+
+Erro de tipo numa função do cofre, sem relação aparente com versão de
+compilador — porque `base64.decode` ganhou o parâmetro `dst` na `dev-2026-12`.
+A leitura natural é "meu código quebrou", não "a toolchain é antiga".
+
+### O que foi feito
+
+| | antes | depois |
+|---|---|---|
+| `ODIN_TAG` | `dev-2026-11` | `dev-2026-12` |
+| fonte | 159 MB | 167 MB |
+| LLVM | 22.1.8 | 22.1.8 (a `dev-2026-12` aceita 17–22) |
+| `odin version` | `dev-2026-11` | `dev-2026-12` |
+
+### O segundo problema, que não aparecia na `dev-2026-11`
+
+O binário novo morria com `libc++.so.1: cannot open shared object file` mesmo
+com o caminho certo no RPATH. Diagnóstico com `LD_DEBUG=libs`:
+
+- o executável tinha `RPATH` correto e o loader **o lia**
+- `libLLVM.so.22.1` tem `NEEDED libc++.so.1`
+- `libLLVM` é carregado como dependência **de segunda ordem**
+
+**RPATH não se propaga para dependências transitivas.** Só `LD_LIBRARY_PATH`
+(ou `$ORIGIN` na própria libLLVM) alcança a árvore inteira. A seção 7 do script
+já previa o wrapper; a `dev-2026-12` só tornou a necessidade visível.
+
+### Prova
+
+```
+$ odin version
+dev-2026-12
+$ odin check src            → limpo
+$ odin build src -vet       → limpo
+$ odin build src -o:speed   → 1.386.376 B
+$ odin test tests -define:ODIN_TEST_THREADS=1
+Finished 207 tests in 9,08 s. All tests were successful.
+```
+
+Binário com a `dev-2026-12` fica **+77.136 B** maior que com a `dev-2026-11`
+(1.309.240 → 1.386.376). Rodado o agente: o cofre cifrou o `.env`, o provedor
+subiu, zero segredo em claro no disco.
+
+### O que continua sem prova
+
+- **Compilar a toolchain do zero neste sandbox.** Reaproveitei a `libLLVM.so.22.1`
+  e a árvore do `zig` já baixadas na rodada anterior; só o fonte do Odin (167 MB)
+  foi baixado de novo. Rebaixar o LLVM inteiro do PyPI não foi exercitado nesta
+  rodada — mas é o mesmo wheel (`karellen-llvm-core==22.1.8`).
+- **Outros alvos que não x86-64.** A `libLLVM` do PyPI compila só x86; os alvos
+  ARM/RISC-V/WebAssembly são stubs que abortam.

@@ -15,7 +15,11 @@ set -euo pipefail
 
 PREFIX="${1:-$HOME/.local/odin-toolchain}"
 LLVM_VERSION="22.1.8"   # tem que casar com os headers llvm-c/ vendorizados na tag
-ODIN_TAG="dev-2026-11"
+# A tag tem que casar com o que o README pede. Ficou em dev-2026-11 enquanto o
+# README já exigia dev-2026-12, e o resultado era o pior tipo de erro: o script
+# instalava uma toolchain que NÃO compila o próprio repositório, e a falha
+# aparecia depois, num `base64.decode` com assinatura diferente.
+ODIN_TAG="dev-2026-12"
 
 mkdir -p "$PREFIX"/{bin,odin,src,inc/llvm/Config,build}
 cd "$PREFIX/src"
@@ -111,11 +115,12 @@ if [ ! -x "$PREFIX/odin/odin" ]; then
       -DODIN_VERSION_RAW="\"$ODIN_TAG\"" src/main.cpp -o "$PREFIX/build/main.o"
   g++ -std=c++14 -c -O1 -w src/libtommath.cpp -o "$PREFIX/build/tommath.o"
   gcc -c -O2 -fPIC "$PREFIX/src/stubs.c" -o "$PREFIX/build/stubs.o"
-  g++ -pthread -o "$PREFIX/odin/odin" \
+  g++ -pthread -o "$PREFIX/odin/odin.bin" \
       "$PREFIX/build/main.o" "$PREFIX/build/tommath.o" "$PREFIX/build/stubs.o" \
       -L"$PREFIX/src" -l:libLLVM.so.22.1 \
       -L"$XL" -l:libc++.so.1 -l:libc++abi.so.1 -l:libunwind.so.1 \
       -Wl,-rpath,"$PREFIX/src" -Wl,-rpath,"$XL" -ldl
+
   cp -r base core vendor "$PREFIX/odin/"
 fi
 
