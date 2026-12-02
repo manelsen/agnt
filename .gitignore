@@ -35,3 +35,6 @@ agnt_asan
 agnt_tests
 tests.bin
 /src.bin
+
+# Binário padrão gerado por 'odin build src' sem -out
+src.bin

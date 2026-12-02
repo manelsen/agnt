@@ -36,3 +36,17 @@ Session :: struct {
     messages: [dynamic]Message,
     metadata: map[string]string,
 }
+
+// Libera todas as strings e tool calls pertencentes a uma `Message`.
+message_destroy :: proc(msg: ^Message) {
+    if len(msg.content) > 0 do delete(msg.content)
+    if len(msg.tool_call_id) > 0 do delete(msg.tool_call_id)
+    for tc in msg.tool_calls {
+        if len(tc.id) > 0 do delete(tc.id)
+        if len(tc.type) > 0 do delete(tc.type)
+        if len(tc.function.name) > 0 do delete(tc.function.name)
+        if len(tc.function.arguments) > 0 do delete(tc.function.arguments)
+    }
+    delete(msg.tool_calls)
+    msg^ = {}
+}

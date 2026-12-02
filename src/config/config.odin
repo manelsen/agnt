@@ -21,14 +21,7 @@ _state_root:     string
 // Regra (RFC 002 §2.3): `AGNT_HOME` manda; senão `$HOME/.agnt`; sem nenhum dos
 // dois, `ok=false` e quem chamou decide morrer com mensagem.
 resolve_state_root :: proc() -> (root: string, ok: bool) {
-    if v, has := os.lookup_env("AGNT_HOME", context.allocator); has && len(strings.trim_space(v)) > 0 {
-        return strings.trim_right(v, "/"), true
-    }
-    home, has_home := os.lookup_env("HOME", context.allocator)
-    if !has_home || len(strings.trim_space(home)) == 0 {
-        return "", false
-    }
-    return strings.clone(strings.concatenate({home, "/.agnt"})), true
+    return agnt_util.resolve_state_root(context.allocator)
 }
 
 get_state_root :: proc() -> string {
@@ -409,6 +402,7 @@ ENV_VAULT_FILE :: ".enc"
 
 is_secret_key :: proc(key: string) -> bool {
     upper := strings.to_upper(key)
+    defer delete(upper)
     // Nomes que guardam credencial de fato. `DEFAULT_MODEL`, `AGNT_HOME`,
     // `AGNT_HOOK_PORT` e afins ficam em claro de propósito: não são segredo, e
     // esconder configuração sem motivo só atrapalha diagnóstico.

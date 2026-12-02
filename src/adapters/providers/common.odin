@@ -234,8 +234,10 @@ retry_delay :: proc(policy: Retry_Policy, attempt_in: int, jitter_seed: u64) -> 
 parse_retry_after :: proc(headers_raw: string) -> time.Duration {
     // `curl -D` seria mais correto, mas o provider não captura headers hoje;
     // esta função existe para quando isso mudar e já fica testada.
-    for line in strings.split_lines(headers_raw) {
+    rem := headers_raw
+    for line in strings.split_lines_iterator(&rem) {
         lower := strings.to_lower(line)
+        defer delete(lower)
         if !strings.has_prefix(lower, "retry-after:") do continue
         value := strings.trim_space(line[len("retry-after:"):])
         if secs, ok := strconv.parse_int(value); ok && secs > 0 {

@@ -1,6 +1,16 @@
 package agnt_util
 
+import "core:encoding/json"
 import "core:strings"
+
+// Tool call acumulado incrementalmente via SSE (`choices[0].delta.tool_calls`).
+SSE_Tool_Call :: struct {
+    index:     int,
+    id:        strings.Builder,
+    type:      strings.Builder,
+    name:      strings.Builder,
+    arguments: strings.Builder,
+}
 
 // Acumulador de Server-Sent Events (formato do streaming da OpenAI).
 //
@@ -8,11 +18,19 @@ import "core:strings"
 // meio evento, ou um evento partido em dois. Por isso o acumulador guarda o
 // resto incompleto até a próxima leitura.
 SSE_Accumulator :: struct {
-    pending: [dynamic]byte,
+    pending:    [dynamic]byte,
+    tool_calls: [dynamic]SSE_Tool_Call,
 }
 
 sse_destroy :: proc(a: ^SSE_Accumulator) {
     delete(a.pending)
+    for &tc in a.tool_calls {
+        strings.builder_destroy(&tc.id)
+        strings.builder_destroy(&tc.type)
+        strings.builder_destroy(&tc.name)
+        strings.builder_destroy(&tc.arguments)
+    }
+    delete(a.tool_calls)
 }
 
 // Consome o que chegou e devolve os campos `content` completos encontrados.
@@ -44,6 +62,9 @@ sse_feed :: proc(a: ^SSE_Accumulator, chunk: []byte) -> (text: string, done: boo
             if content, ok := sse_extract_content(payload); ok {
                 strings.write_string(&sb, content)
                 delete(content)
+            }
+            if strings.contains(payload, `"tool_calls"`) {
+                sse_accumulate_tool_calls(a, payload)
             }
         }
     }
@@ -178,5 +199,75 @@ utf8_encode :: proc(sb: ^strings.Builder, cp: rune) {
         strings.write_byte(sb, byte(0x80 | ((v >> 12) & 0x3F)))
         strings.write_byte(sb, byte(0x80 | ((v >> 6) & 0x3F)))
         strings.write_byte(sb, byte(0x80 | (v & 0x3F)))
+    }
+}
+
+
+// Acumula deltas de `choices[].delta.tool_calls` recebidos em um evento SSE.
+// Cada campo (`id`, `type`, `function.name`, `function.arguments`) pode chegar
+// fragmentado em vários eventos compartilhando o mesmo `index`.
+sse_accumulate_tool_calls :: proc(a: ^SSE_Accumulator, payload: string) {
+    Delta_Func :: struct {
+        name:      string `json:"name"`,
+        arguments: string `json:"arguments"`,
+    }
+    Delta_TC :: struct {
+        index:    int        `json:"index"`,
+        id:       string     `json:"id"`,
+        type:     string     `json:"type"`,
+        function: Delta_Func `json:"function"`,
+    }
+    Delta_Obj :: struct {
+        tool_calls: []Delta_TC `json:"tool_calls"`,
+    }
+    Choice_Obj :: struct {
+        delta: Delta_Obj `json:"delta"`,
+    }
+    Chunk_Obj :: struct {
+        choices: []Choice_Obj `json:"choices"`,
+    }
+
+    chunk: Chunk_Obj
+    if json.unmarshal(transmute([]byte)payload, &chunk) != nil {
+        return
+    }
+    defer {
+        for &ch in chunk.choices {
+            for &tc in ch.delta.tool_calls {
+                if len(tc.id) > 0 do delete(tc.id)
+                if len(tc.type) > 0 do delete(tc.type)
+                if len(tc.function.name) > 0 do delete(tc.function.name)
+                if len(tc.function.arguments) > 0 do delete(tc.function.arguments)
+            }
+            if len(ch.delta.tool_calls) > 0 do delete(ch.delta.tool_calls)
+        }
+        if len(chunk.choices) > 0 do delete(chunk.choices)
+    }
+
+    for ch in chunk.choices {
+        for tc in ch.delta.tool_calls {
+            slot_idx := -1
+            for existing, i in a.tool_calls {
+                if existing.index == tc.index {
+                    slot_idx = i
+                    break
+                }
+            }
+            if slot_idx < 0 {
+                append(&a.tool_calls, SSE_Tool_Call {
+                    index     = tc.index,
+                    id        = strings.builder_make(),
+                    type      = strings.builder_make(),
+                    name      = strings.builder_make(),
+                    arguments = strings.builder_make(),
+                })
+                slot_idx = len(a.tool_calls) - 1
+            }
+            slot := &a.tool_calls[slot_idx]
+            if len(tc.id) > 0 do strings.write_string(&slot.id, tc.id)
+            if len(tc.type) > 0 do strings.write_string(&slot.type, tc.type)
+            if len(tc.function.name) > 0 do strings.write_string(&slot.name, tc.function.name)
+            if len(tc.function.arguments) > 0 do strings.write_string(&slot.arguments, tc.function.arguments)
+        }
     }
 }

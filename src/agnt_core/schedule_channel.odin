@@ -307,6 +307,7 @@ schedule_channel_poll :: proc(self: rawptr) -> (agnt_types.Message, bool) {
         }
 
         if stop_requested() do return {}, false
+        free_all(context.temp_allocator)
         time.sleep(SCHEDULE_POLL_INTERVAL)
     }
 }

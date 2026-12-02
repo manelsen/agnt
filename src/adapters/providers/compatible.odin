@@ -144,13 +144,7 @@ compatible_complete :: proc(self: rawptr, session: ^agnt_types.Session, tools: [
             strings.write_string(&buf, `"`)
         }
 
-        // Streaming só quando alguém vai consumir os pedaços: caso contrário o
-    // provedor devolveria SSE e o parse do JSON final quebraria.
-    if s.on_content_chunk != nil {
-        strings.write_string(&buf, `,"stream":true`)
-    }
-
-    strings.write_string(&buf, "}")
+        strings.write_string(&buf, "}")
     }
     strings.write_string(&buf, "]")
 
@@ -399,20 +393,7 @@ compatible_streaming_with_retry :: proc(s: ^Compatible_Provider, req: agnt_util.
     return {}, false
 }
 
-// Libera tudo que uma `Message` construída pelo provider possui. Sem isto, o
-// caminho de descarte (streaming sem conteúdo) vazava o conteúdo e as tool
-// calls a cada turno.
-message_destroy :: proc(msg: ^agnt_types.Message) {
-    if len(msg.content) > 0 do delete(msg.content)
-    for tc in msg.tool_calls {
-        if len(tc.id) > 0 do delete(tc.id)
-        if len(tc.type) > 0 do delete(tc.type)
-        if len(tc.function.name) > 0 do delete(tc.function.name)
-        if len(tc.function.arguments) > 0 do delete(tc.function.arguments)
-    }
-    delete(msg.tool_calls)
-    msg^ = {}
-}
+
 
 // Estado compartilhado entre o cliente HTTP e o acumulador SSE durante o
 // streaming: cada pedaço de corpo vai para o acumulador, para o buffer bruto
@@ -478,6 +459,7 @@ compatible_streaming_once :: proc(s: ^Compatible_Provider, req_in: agnt_util.Htt
         compatible_set_error(s, fmt.tprintf("falha de rede ao chamar %s%s", s.api_base, hint))
         fmt.printf("[Compat Error] Falha de rede ao chamar %s%s.\n", s.api_base, hint)
         strings.builder_destroy(&collected)
+        agnt_types.message_destroy(&reply)
         return {}, false, can_retry, emitted
     }
 
@@ -487,11 +469,24 @@ compatible_streaming_once :: proc(s: ^Compatible_Provider, req_in: agnt_util.Htt
     if http_status >= 400 {
         classify_http_error(s, http_status, raw)
         strings.builder_destroy(&collected)
+        agnt_types.message_destroy(&reply)
         return {}, false, classify_retryable(http_status, 0), emitted
     }
 
     reply.content = strings.clone(strings.to_string(collected))
     strings.builder_destroy(&collected)
+    for &tc in acc.tool_calls {
+        tc_type := strings.to_string(tc.type)
+        if len(tc_type) == 0 do tc_type = "function"
+        append(&reply.tool_calls, agnt_types.Tool_Call {
+            id   = strings.clone(strings.to_string(tc.id)),
+            type = strings.clone(tc_type),
+            function = {
+                name      = strings.clone(strings.to_string(tc.name)),
+                arguments = strings.clone(strings.to_string(tc.arguments)),
+            },
+        })
+    }
     // Só anuncia o fim do streaming se algo foi de fato impresso: sem isso o
     // canal acharia que o texto já apareceu e não mostraria a resposta.
     if emitted && s.on_stream_end != nil do s.on_stream_end(s.chunk_user_data)
@@ -499,11 +494,11 @@ compatible_streaming_once :: proc(s: ^Compatible_Provider, req_in: agnt_util.Htt
     if len(reply.content) == 0 && len(reply.tool_calls) == 0 {
         // Provedor pode ter respondido JSON completo mesmo com `stream:true`.
         if fallback, fallback_ok := parse_completion_body(s, raw); fallback_ok {
-            message_destroy(&reply) // o fallback substitui este reply vazio
+            agnt_types.message_destroy(&reply) // o fallback substitui este reply vazio
             return fallback, true, false, emitted
         }
         // Descarte: liberar o que já foi alocado antes de devolver erro.
-        message_destroy(&reply)
+        agnt_types.message_destroy(&reply)
         if len(s.last_error) == 0 {
             compatible_set_error(s, "o provedor encerrou o streaming sem conteúdo (a API suporta stream?)")
         }

@@ -6,6 +6,7 @@ import "core:os"
 import "core:strconv"
 import "core:strings"
 import "core:time"
+import "../agnt_util"
 import "core:time/datetime"
 import "core:time/timezone"
 
@@ -344,13 +345,8 @@ schedule_write :: proc(state_root: string, jobs: []Schedule_Job) -> bool {
     defer delete(payload)
 
     path := schedule_path(state_root, context.temp_allocator)
-    tmp_path := fmt.tprintf("%s.tmp", path)
-    if os.write_entire_file(tmp_path, payload) != nil {
-        return false
-    }
-    _ = os.chmod(tmp_path, {.Read_User, .Write_User})
-    if err := os.rename(tmp_path, path); err != nil {
-        _ = os.remove(tmp_path)
+    if err := agnt_util.write_file_atomic(path, payload); len(err) > 0 {
+        delete(err)
         return false
     }
     return true

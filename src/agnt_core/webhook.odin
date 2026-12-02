@@ -147,6 +147,7 @@ send_http_reply :: proc(client: net.TCP_Socket, status: string, body: string, ex
 
 webhook_handle_connection :: proc(client: net.TCP_Socket) {
     defer net.close(client)
+    defer free_all(context.temp_allocator)
 
     buffer := make([]byte, 64 * 1024, context.temp_allocator)
     // Leitura única com timeout curto: o corpo é uma mensagem de texto, não um
