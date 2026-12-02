@@ -144,13 +144,7 @@ compatible_complete :: proc(self: rawptr, session: ^agnt_types.Session, tools: [
             strings.write_string(&buf, `"`)
         }
 
-        // Streaming só quando alguém vai consumir os pedaços: caso contrário o
-    // provedor devolveria SSE e o parse do JSON final quebraria.
-    if s.on_content_chunk != nil {
-        strings.write_string(&buf, `,"stream":true`)
-    }
-
-    strings.write_string(&buf, "}")
+        strings.write_string(&buf, "}")
     }
     strings.write_string(&buf, "]")
 
@@ -478,6 +472,7 @@ compatible_streaming_once :: proc(s: ^Compatible_Provider, req_in: agnt_util.Htt
         compatible_set_error(s, fmt.tprintf("falha de rede ao chamar %s%s", s.api_base, hint))
         fmt.printf("[Compat Error] Falha de rede ao chamar %s%s.\n", s.api_base, hint)
         strings.builder_destroy(&collected)
+        message_destroy(&reply)
         return {}, false, can_retry, emitted
     }
 
@@ -487,11 +482,24 @@ compatible_streaming_once :: proc(s: ^Compatible_Provider, req_in: agnt_util.Htt
     if http_status >= 400 {
         classify_http_error(s, http_status, raw)
         strings.builder_destroy(&collected)
+        message_destroy(&reply)
         return {}, false, classify_retryable(http_status, 0), emitted
     }
 
     reply.content = strings.clone(strings.to_string(collected))
     strings.builder_destroy(&collected)
+    for &tc in acc.tool_calls {
+        tc_type := strings.to_string(tc.type)
+        if len(tc_type) == 0 do tc_type = "function"
+        append(&reply.tool_calls, agnt_types.Tool_Call {
+            id   = strings.clone(strings.to_string(tc.id)),
+            type = strings.clone(tc_type),
+            function = {
+                name      = strings.clone(strings.to_string(tc.name)),
+                arguments = strings.clone(strings.to_string(tc.arguments)),
+            },
+        })
+    }
     // Só anuncia o fim do streaming se algo foi de fato impresso: sem isso o
     // canal acharia que o texto já apareceu e não mostraria a resposta.
     if emitted && s.on_stream_end != nil do s.on_stream_end(s.chunk_user_data)

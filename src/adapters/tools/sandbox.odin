@@ -73,7 +73,9 @@ DEFAULT_HOST_DIRS := [?]string{ "/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc
 sandbox_mode_from_env :: proc() -> Sandbox_Mode {
     raw, ok := os.lookup_env("AGNT_SHELL_SANDBOX", context.temp_allocator)
     if !ok do return .Auto
-    switch strings.to_lower(strings.trim_space(raw)) {
+    lower := strings.to_lower(strings.trim_space(raw))
+    defer delete(lower)
+    switch lower {
     case "off", "none", "disabled", "0":
         return .Off
     case "required", "on", "strict", "1":

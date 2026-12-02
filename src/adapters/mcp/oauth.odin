@@ -470,6 +470,7 @@ wait_for_callback :: proc(socket: net.TCP_Socket, expected_state: string) -> (co
         defer net.close(client)
 
         request := make([]byte, 4096)
+        defer delete(request)
         n, recv_err := net.recv_tcp(client, request)
         if recv_err != nil || n == 0 do continue
 

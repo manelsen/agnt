@@ -409,6 +409,7 @@ ENV_VAULT_FILE :: ".enc"
 
 is_secret_key :: proc(key: string) -> bool {
     upper := strings.to_upper(key)
+    defer delete(upper)
     // Nomes que guardam credencial de fato. `DEFAULT_MODEL`, `AGNT_HOME`,
     // `AGNT_HOOK_PORT` e afins ficam em claro de propósito: não são segredo, e
     // esconder configuração sem motivo só atrapalha diagnóstico.
