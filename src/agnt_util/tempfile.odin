@@ -1,5 +1,6 @@
 package agnt_util
 
+import "core:mem"
 import "core:os"
 import "core:strings"
 import "core:sys/posix"
@@ -17,6 +18,9 @@ import "core:sys/posix"
 Temp_File :: struct {
     path: string, // alocado; liberar com `temp_file_destroy`
     file: ^os.File,
+    // Alocador que criou `path`. Guardado na estrutura para o destroy liberar
+    // com o mesmo alocador, e não com o `context.allocator` de quem chama.
+    allocator: mem.Allocator,
 }
 
 // Cria um temporário com prefixo dado (ex.: "agnt_req"). O sufixo é aleatório.
@@ -39,6 +43,7 @@ temp_file_make :: proc(prefix: string, allocator := context.allocator) -> (tf: T
     _ = posix.fchmod(fd, {.IRUSR, .IWUSR})
 
     tf.path = strings.clone_from_cstring(cstr, allocator)
+    tf.allocator = allocator
     // `new_file` assume a posse do fd (mesmo caminho usado por `os.pipe`).
     tf.file = os.new_file(uintptr(fd), tf.path)
     if tf.file == nil {
@@ -70,9 +75,12 @@ temp_file_destroy :: proc(tf: ^Temp_File) {
     temp_file_close(tf)
     if len(tf.path) > 0 {
         _ = os.remove(tf.path)
-        delete(tf.path)
+        allocator := tf.allocator
+        if allocator.procedure == nil do allocator = context.allocator
+        delete(tf.path, allocator)
         tf.path = ""
     }
+    tf.allocator = {}
 }
 
 // Atalho para o caso comum: cria, escreve, fecha e devolve só o caminho.

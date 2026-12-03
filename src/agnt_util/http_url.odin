@@ -11,6 +11,9 @@ Url :: struct {
 	// Ponta do host que é IPv6 literal, para decidir sobre colchetes no
 	// header Host.
 	ipv6:     bool,
+	// `path` foi alocado por `url_parse` (o caso de URL que começa em `?`);
+	// `url_destroy` o libera.
+	path_owned: bool,
 }
 
 // Decompõe "https://api.exemplo.com/v1/chat?x=1" nas suas partes.
@@ -18,7 +21,7 @@ Url :: struct {
 // Devolve `ok = false` para qualquer coisa que o cliente não aceita: esquema
 // desconhecido, host vazio, URL com credenciais embutidas (`https://user:pass@`)
 // — que exigiriam suporte a Basic auth antes de serem aceitas em silêncio.
-url_parse :: proc(raw: string) -> (u: Url, ok: bool) {
+url_parse :: proc(raw: string, allocator := context.allocator) -> (u: Url, ok: bool) {
 	rest := raw
 
 	// Esquema: só "http" e "https" são suportados. Comparação explícita em vez
@@ -87,7 +90,8 @@ url_parse :: proc(raw: string) -> (u: Url, ok: bool) {
 		u.path = "/"
 	} else if tail[0] == '?' {
 		// "http://host?x=1" → path "/" + query.
-		u.path = strings.concatenate({"/", tail})
+		u.path = strings.concatenate({"/", tail}, allocator)
+		u.path_owned = true
 	} else {
 		u.path = tail
 	}
@@ -95,24 +99,42 @@ url_parse :: proc(raw: string) -> (u: Url, ok: bool) {
 	return u, true
 }
 
+// Libera as partes alocadas por `url_parse`. `host`, `scheme` e o `path` sem
+// posse continuam emprestados da string crua: nada a fazer neles.
+url_destroy :: proc(u: ^Url, allocator := context.allocator) {
+	if u.path_owned do delete(u.path, allocator)
+	u^ = {}
+}
+
 // Host como aparece no header `Host:` — IPv6 literal precisa de colchetes.
+//
+// O resultado é SEMPRE alocado, inclusive quando é só o host com a porta
+// padrão omitida: quem chama libera com `delete` sem precisar saber qual
+// caminho foi tomado. Devolver `u.host` (fatia da URL) fazia o `delete` do
+// chamador liberar um ponteiro que não é início de alocação — segfault em
+// `__libc_free` na primeira requisição a uma URL sem porta explícita.
 url_host_header :: proc(u: Url, allocator := context.allocator) -> string {
-	with_brackets := u.ipv6 ? strings.concatenate({"[", u.host, "]"}, allocator) : u.host
+	host := u.host
+	if u.ipv6 do host = strings.concatenate({"[", u.host, "]"}, allocator)
+
 	default_port := u.scheme == "https" ? 443 : 80
-	if u.port == default_port do return with_brackets
+	if u.port == default_port {
+		if u.ipv6 do return host
+		return strings.clone(u.host, allocator)
+	}
+
 	// `port_to_string` aloca; o resultado só é usado pela concatenação abaixo.
 	// Sem o delete, cada requisição vazava 5 bytes (medido com o leak
 	// detector do `odin test`).
 	port_str := port_to_string(u.port)
 	defer delete(port_str)
-	if u.ipv6 {
-		return strings.concatenate({with_brackets, ":", port_str}, allocator)
-	}
-	return strings.concatenate({u.host, ":", port_str}, allocator)
+	out := strings.concatenate({host, ":", port_str}, allocator)
+	if u.ipv6 do delete(host, allocator)
+	return out
 }
 
 // "8080" a partir de 8080, sem passar por fmt (que aloca).
-port_to_string :: proc(port: int) -> string {
+port_to_string :: proc(port: int, allocator := context.allocator) -> string {
 	buf: [8]byte
 	i := len(buf)
 	p := port
@@ -126,7 +148,7 @@ port_to_string :: proc(port: int) -> string {
 		p /= 10
 	}
 	// Cópia: `buf` é local. Quem chama é dono do resultado e deve liberar.
-	out := make([]byte, len(buf) - i)
+	out := make([]byte, len(buf) - i, allocator)
 	copy(out, buf[i:])
 	return string(out)
 }

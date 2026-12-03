@@ -197,29 +197,32 @@ conn_exchange :: proc(
 	user: rawptr,
 	on_chunk: Http_Chunk_Cb,
 	out_headers: ^[dynamic]Header,
-) -> (status: int, location: string, location_owned: string, err: Http_Error) {
+	allocator := context.allocator,
+) -> (status: int, location: string, err: Http_Error) {
 	if werr := conn_write_request(c, u, req); werr != .None {
-		return 0, "", "", werr
+		return 0, "", werr
 	}
 
 	reader: Response_Reader
-	reader_init(&reader, c, user, on_chunk)
+	reader_init(&reader, c, user, on_chunk, allocator)
 
 	status_num, serr := conn_read_status(&reader)
 	if serr != .None {
-		return 0, "", "", serr
+		return 0, "", serr
 	}
 
-	loc, loc_owned, content_length, chunked, connection_close, herr :=
-		conn_read_headers(&reader, want_location, status_num, out_headers)
+	loc, content_length, chunked, connection_close, herr :=
+		conn_read_headers(&reader, want_location, status_num, out_headers, allocator)
 	if herr != .None {
-		return 0, "", "", herr
+		// `loc` pode ter sido alocado antes do header que falhou: a posse sai
+		// daqui para o chamador liberar.
+		return 0, loc, herr
 	}
 
 	if berr := conn_read_body(&reader, req.method, status_num, content_length, chunked, connection_close, user, on_chunk); berr != .None {
-		return status_num, loc, loc_owned, berr
+		return status_num, loc, berr
 	}
-	return status_num, loc, loc_owned, .None
+	return status_num, loc, .None
 }
 
 // Monta e envia a requisição. Só a escrita: quem chama já tem a conexão aberta.
@@ -292,10 +295,10 @@ conn_write_request :: proc(c: ^Conn, u: Url, req: Http_Request) -> Http_Error {
 conn_read_status :: proc(r: ^Response_Reader) -> (status: int, err: Http_Error) {
 	line, line_err := reader_read_until(r, '\n')
 	if line_err != .None {
-		delete(line)
+		delete(line, r.allocator)
 		return 0, line_err
 	}
-	defer delete(line)
+	defer delete(line, r.allocator)
 	status_line := strings.trim_right_space(string(line))
 	// "HTTP/1.1 200 OK" → 200.
 	//
@@ -336,9 +339,9 @@ conn_read_headers :: proc(
 	want_location: bool,
 	status_num: int,
 	out_headers: ^[dynamic]Header,
+	allocator := context.allocator,
 ) -> (
 	location: string,
-	location_owned: string,
 	content_length: int,
 	chunked: bool,
 	connection_close: bool,
@@ -351,12 +354,14 @@ conn_read_headers :: proc(
 	for {
 		hline, herr := reader_read_until(r, '\n')
 		if herr != .None {
-			delete(hline)
-			return "", "", -1, false, false, herr
+			delete(hline, allocator)
+			return location, -1, false, false, herr
 		}
-		defer delete(hline)
+		defer delete(hline, allocator)
 		seen_bytes += len(hline)
-		if seen_bytes > Http_Max_Header do return "", "", -1, false, false, .Protocol
+		if seen_bytes > Http_Max_Header {
+			return location, -1, false, false, .Protocol
+		}
 
 		text := strings.trim_right_space(string(hline))
 		if len(text) == 0 do break // fim dos headers
@@ -377,36 +382,37 @@ conn_read_headers :: proc(
 				}
 				length = length * 10 + int(ch - '0')
 				if length > Http_Max_Body {
-					return "", "", -1, false, false, .Too_Large
+					return location, -1, false, false, .Too_Large
 				}
 			}
 			if valid do content_length = length
 		case strings.equal_fold(name, "connection"):
-			lowered := strings.to_lower(value, context.allocator)
-			defer delete(lowered)
+			lowered := strings.to_lower(value, allocator)
+			defer delete(lowered, allocator)
 			if strings.contains(lowered, "close") do connection_close = true
 		case strings.equal_fold(name, "transfer-encoding"):
-			lowered := strings.to_lower(value, context.allocator)
-			defer delete(lowered)
+			lowered := strings.to_lower(value, allocator)
+			defer delete(lowered, allocator)
 			if strings.contains(lowered, "chunked") {
 				chunked = true
 			}
 		case strings.equal_fold(name, "location"):
 			// Todos os headers vão para a resposta; o chamador escolhe o que usar
-			// (o MCP depende de Mcp-Session-Id e WWW-Authenticate).
+			// (o MCP depende de Mcp-Session-Id e WWW-Authenticate). O `Location`
+			// sai alocado, com posse única, para o redirect liberar.
 			if want_location && status_num >= 300 && status_num < 400 {
-				location = strings.clone(value)
-				location_owned = location
+				if len(location) > 0 do delete(location, allocator)
+				location = strings.clone(value, allocator)
 			}
 		}
 
 		append(out_headers, Header {
-			name  = strings.clone(name),
-			value = strings.clone(value),
+			name  = strings.clone(name, allocator),
+			value = strings.clone(value, allocator),
 		})
 	}
 
-	return location, location_owned, content_length, chunked, connection_close, .None
+	return location, content_length, chunked, connection_close, .None
 }
 
 // Lê e entrega o corpo ao callback, conforme a delimitação que veio nos headers.

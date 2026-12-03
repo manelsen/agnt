@@ -5,7 +5,9 @@ package tests
 // Cada teste sobe um servidor mínimo numa thread e faz uma requisição real
 // pela rede loopback: nada é simulado, o socket é de verdade.
 
+import "base:runtime"
 import "core:fmt"
+import "core:mem"
 import "core:net"
 import "core:strings"
 import "core:sync"
@@ -59,6 +61,8 @@ test_url_parse_basico :: proc(t: ^testing.T) {
         testing.expectf(t, u.host == c.host, "%q: host %q", c.raw, u.host)
         testing.expectf(t, u.port == c.port, "%q: port %d", c.raw, u.port)
         testing.expectf(t, u.path == c.path, "%q: path %q", c.raw, u.path)
+        // O caso "https://h?x=1" aloca o path; o resto é emprestado.
+        agnt_util.url_destroy(&u)
     }
 }
 
@@ -67,18 +71,78 @@ test_url_resolve_relativo :: proc(t: ^testing.T) {
     base, _ := agnt_util.url_parse("https://a.com/dir/arq")
 
     r1, _ := agnt_util.url_resolve(base, "https://b.com/x")
+    defer delete(r1)
     testing.expect_value(t, r1, "https://b.com/x")
 
     r2, _ := agnt_util.url_resolve(base, "/raiz")
+    defer delete(r2)
     testing.expect_value(t, r2, "https://a.com/raiz")
 
     r3, _ := agnt_util.url_resolve(base, "filho")
+    defer delete(r3)
     testing.expect_value(t, r3, "https://a.com/dir/filho")
 
     // Porta não padrão tem que sobreviver ao redirect relativo.
     base2, _ := agnt_util.url_parse("http://a.com:8080/dir/arq")
     r4, _ := agnt_util.url_resolve(base2, "/z")
+    defer delete(r4)
     testing.expect_value(t, r4, "http://a.com:8080/z")
+}
+
+@(test)
+test_url_resolve_absoluto_aloca_resultado :: proc(t: ^testing.T) {
+    // Contrato: todo retorno de `url_resolve` pertence ao chamador. No ramo
+    // absoluto o defeito era devolver `location` emprestado; o `delete` do
+    // redirect liberava a string e a próxima iteração lia memória liberada.
+    track: mem.Tracking_Allocator
+    mem.tracking_allocator_init(&track, runtime.heap_allocator())
+    defer mem.tracking_allocator_destroy(&track)
+
+    orig := context.allocator
+    context.allocator = mem.tracking_allocator(&track)
+    {
+        base, base_ok := agnt_util.url_parse("https://a.com/dir/arq")
+        testing.expect(t, base_ok)
+        location := strings.clone("https://b.com/x")
+        out, ok := agnt_util.url_resolve(base, location)
+        testing.expect(t, ok)
+        testing.expect_value(t, out, "https://b.com/x")
+
+        same := raw_data(out) == raw_data(location)
+        testing.expect(t, !same, "url_resolve absoluto devolveu o Location emprestado")
+        if same {
+            // Ainda é o Location emprestado: liberar os dois seria double free.
+            delete(location)
+        } else {
+            delete(out)
+            delete(location)
+        }
+    }
+    context.allocator = orig
+
+    testing.expect_value(t, track.current_memory_allocated, i64(0))
+    testing.expect_value(t, len(track.allocation_map), 0)
+}
+
+@(test)
+test_url_host_header_sempre_alocado :: proc(t: ^testing.T) {
+    // Regressão: sem porta explícita o helper devolvia `u.host`, uma fatia da
+    // URL. O `delete(host_header)` de `conn_write_request` liberava um
+    // ponteiro que não é início de alocação e derrubava o processo
+    // (`__libc_free` + SIGSEGV) na primeira requisição.
+    u, ok := agnt_util.url_parse("https://api.exemplo.com/v1/chat")
+    testing.expect(t, ok)
+    if !ok do return
+    h := agnt_util.url_host_header(u)
+    defer delete(h)
+    testing.expect_value(t, h, "api.exemplo.com")
+
+    u6, ok6 := agnt_util.url_parse("http://[::1]:8080/p")
+    testing.expect(t, ok6)
+    if !ok6 do return
+    h6 := agnt_util.url_host_header(u6)
+    defer delete(h6)
+    testing.expect_value(t, h6, "[::1]:8080")
 }
 
 // --- servidor de teste ---
@@ -389,6 +453,173 @@ test_http_redirect :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_http_redirect_absoluto_sem_uaf :: proc(t: ^testing.T) {
+    // O `Location` absoluto era devolvido emprestado por `url_resolve` e
+    // liberado por `http_do_stream`; a iteração seguinte fazia `url_parse` na
+    // memória liberada. Sob ASan isto aborta com heap-use-after-free.
+    routes := []Mock_Route{
+        {"/de", "", 0},
+        {"/para", "HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nchegou!", 0},
+    }
+    port, s, th := mock_start(t, routes, nil, nil, nil)
+    if s == nil do return
+    defer mock_stop(th, s)
+
+    port_str := agnt_util.int_to_string(port)
+    defer delete(port_str)
+    // O destino só é conhecido depois do listen; o servidor ainda não aceitou
+    // nada, então preencher a rota aqui é anterior a qualquer leitura.
+    routes[0].response = strings.concatenate({
+        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:", port_str,
+        "/para\r\nContent-Length: 0\r\n\r\n",
+    })
+    defer delete(routes[0].response)
+
+    url := strings.concatenate({"http://127.0.0.1:", port_str, "/de"})
+    defer delete(url)
+
+    // O alocador padrão do runner de testes é uma rollback stack (free não
+    // envenena memória). Com o heap real, o free do `Location` que o redirect
+    // faz desaparecer a memória e o ASan vê o uso depois do free.
+    orig := context.allocator
+    context.allocator = runtime.heap_allocator()
+    {
+        resp, err := agnt_util.http_do({method = "GET", url = url})
+        testing.expect_value(t, err, agnt_util.Http_Error.None)
+        testing.expect_value(t, resp.status, 200)
+        testing.expect_value(t, string(resp.body), "chegou!")
+        agnt_util.http_response_destroy(&resp)
+    }
+    context.allocator = orig
+}
+
+@(test)
+test_http_redirect_libera_headers_e_resposta :: proc(t: ^testing.T) {
+    // Cada hop tem headers próprios. O hop de redirect não transfere o array
+    // para `resp`, então precisa destruí-lo; a resposta final é do chamador.
+    routes := []Mock_Route{
+        {"/de", "HTTP/1.1 302 Found\r\nLocation: /para\r\nContent-Length: 0\r\n\r\n", 0},
+        {"/para", "HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nchegou!", 0},
+    }
+    port, s, th := mock_start(t, routes, nil, nil, nil)
+    if s == nil do return
+    defer mock_stop(th, s)
+
+    port_str := agnt_util.int_to_string(port)
+    defer delete(port_str)
+    url := strings.concatenate({"http://127.0.0.1:", port_str, "/de"})
+    defer delete(url)
+
+    track: mem.Tracking_Allocator
+    mem.tracking_allocator_init(&track, runtime.heap_allocator())
+    defer mem.tracking_allocator_destroy(&track)
+
+    orig := context.allocator
+    context.allocator = mem.tracking_allocator(&track)
+    {
+        resp, err := agnt_util.http_do({method = "GET", url = url}, {}, context.allocator)
+        testing.expect_value(t, err, agnt_util.Http_Error.None)
+        testing.expect_value(t, resp.status, 200)
+        testing.expect_value(t, string(resp.body), "chegou!")
+        agnt_util.http_response_destroy(&resp)
+    }
+    context.allocator = orig
+
+    testing.expect_value(t, track.current_memory_allocated, i64(0))
+    testing.expect_value(t, len(track.allocation_map), 0)
+}
+
+@(test)
+test_http_erro_libera_headers :: proc(t: ^testing.T) {
+    // `.Closed` no meio do corpo: os headers já lidos não vão para resposta
+    // nenhuma e precisam ser liberados pelo próprio cliente.
+    routes := []Mock_Route{
+        {"/trunc", "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\ncurto", 0},
+    }
+    port, s, th := mock_start(t, routes, nil, nil, nil)
+    if s == nil do return
+    defer mock_stop(th, s)
+
+    port_str := agnt_util.int_to_string(port)
+    defer delete(port_str)
+    url := strings.concatenate({"http://127.0.0.1:", port_str, "/trunc"})
+    defer delete(url)
+
+    track: mem.Tracking_Allocator
+    mem.tracking_allocator_init(&track, runtime.heap_allocator())
+    defer mem.tracking_allocator_destroy(&track)
+
+    orig := context.allocator
+    context.allocator = mem.tracking_allocator(&track)
+    {
+        resp, err := agnt_util.http_do({method = "GET", url = url}, {}, context.allocator)
+        testing.expect_value(t, err, agnt_util.Http_Error.Closed)
+        agnt_util.http_response_destroy(&resp)
+    }
+    context.allocator = orig
+
+    testing.expect_value(t, track.current_memory_allocated, i64(0))
+    testing.expect_value(t, len(track.allocation_map), 0)
+}
+
+@(test)
+test_http_too_large_libera_headers :: proc(t: ^testing.T) {
+    // Content-Length acima do teto: `conn_read_headers` já acumulou headers
+    // quando recusa a resposta. Nenhum deles pode sobrar.
+    routes := []Mock_Route{
+        {"/grande", "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 64000000\r\n\r\n", 0},
+    }
+    port, s, th := mock_start(t, routes, nil, nil, nil)
+    if s == nil do return
+    defer mock_stop(th, s)
+
+    port_str := agnt_util.int_to_string(port)
+    defer delete(port_str)
+    url := strings.concatenate({"http://127.0.0.1:", port_str, "/grande"})
+    defer delete(url)
+
+    track: mem.Tracking_Allocator
+    mem.tracking_allocator_init(&track, runtime.heap_allocator())
+    defer mem.tracking_allocator_destroy(&track)
+
+    orig := context.allocator
+    context.allocator = mem.tracking_allocator(&track)
+    {
+        resp, err := agnt_util.http_do({method = "GET", url = url}, {}, context.allocator)
+        testing.expect_value(t, err, agnt_util.Http_Error.Too_Large)
+        testing.expect_value(t, len(resp.headers), 0)
+        testing.expect_value(t, len(resp.body), 0)
+        agnt_util.http_response_destroy(&resp)
+    }
+    context.allocator = orig
+
+    testing.expect_value(t, track.current_memory_allocated, i64(0))
+    testing.expect_value(t, len(track.allocation_map), 0)
+}
+
+@(test)
+test_temp_file_destroy_usa_alocador_do_make :: proc(t: ^testing.T) {
+    // `temp_file_make` aloca o caminho com o alocador recebido; o destroy
+    // precisa liberar com o MESMO alocador, não com o `context.allocator` do
+    // momento em que é chamado.
+    track: mem.Tracking_Allocator
+    mem.tracking_allocator_init(&track, runtime.heap_allocator())
+    defer mem.tracking_allocator_destroy(&track)
+    alloc := mem.tracking_allocator(&track)
+
+    tf, ok := agnt_util.temp_file_make("agnt_teste", alloc)
+    testing.expect(t, ok)
+    if !ok do return
+
+    testing.expect(t, agnt_util.temp_file_write(&tf, transmute([]byte)string("x")))
+    agnt_util.temp_file_destroy(&tf)
+    testing.expect_value(t, tf.path, "")
+
+    testing.expect_value(t, track.current_memory_allocated, i64(0))
+    testing.expect_value(t, len(track.allocation_map), 0)
+}
+
+@(test)
 test_http_erro_do_servidor_nao_e_erro_de_rede :: proc(t: ^testing.T) {
     // 401 chega como resposta, não como falha: quem decide o que fazer é quem
     // chamou (é assim que o provider distingue chave errada de rede caída).
@@ -470,6 +701,7 @@ test_http_streaming_nao_acumula :: proc(t: ^testing.T) {
         return st.total < st.stop_after
     }
     resp, err := agnt_util.http_do_stream({method = "GET", url = url}, {}, &state, cb)
+    defer agnt_util.http_response_destroy(&resp)
     testing.expect_value(t, err, agnt_util.Http_Error.None)
     testing.expect_value(t, resp.status, 200)
     // O callback parou de acumular depois do limite; o cliente não deve forçar
