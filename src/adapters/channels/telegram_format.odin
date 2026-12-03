@@ -123,7 +123,70 @@ line_end :: proc(s: string, start: int) -> int {
 }
 
 @(private)
-render_markdown :: proc(md: string, b: ^strings.Builder, allocator := context.allocator, blocks := true) {
+is_table_separator_line :: proc(line: string) -> bool {
+    s := strings.trim_space(line)
+    if len(s) == 0 do return false
+    has_dash := false
+    for c in s {
+        switch c {
+        case '-': has_dash = true
+        case '|', ':', ' ', '\t':
+        case: return false
+        }
+    }
+    return has_dash
+}
+
+@(private)
+table_cells :: proc(line: string) -> []string {
+    s := strings.trim_space(line)
+    if len(s) > 0 && s[0] == '|' do s = s[1:]
+    if len(s) > 0 && s[len(s) - 1] == '|' do s = s[:len(s) - 1]
+    parts := strings.split(s, "|", context.temp_allocator)
+    for i in 0 ..< len(parts) do parts[i] = strings.trim_space(parts[i])
+    return parts
+}
+
+@(private)
+markdown_has_table :: proc(md: string) -> bool {
+    i := 0
+    for i < len(md) {
+        end := line_end(md, i)
+        if end < len(md) && md[i] == '|' {
+            sep_end := line_end(md, end + 1)
+            if is_table_separator_line(md[end + 1:sep_end]) do return true
+        }
+        i = end + 1
+    }
+    return false
+}
+
+@(private)
+write_table_row :: proc(b: ^strings.Builder, cells: []string, rich, header: bool, allocator := context.allocator) {
+    if rich {
+        strings.write_string(b, "<tr>")
+        tag := header ? "th" : "td"
+        for cell in cells {
+            strings.write_string(b, "<")
+            strings.write_string(b, tag)
+            strings.write_string(b, ">")
+            render_markdown(cell, b, allocator, false, true)
+            strings.write_string(b, "</")
+            strings.write_string(b, tag)
+            strings.write_string(b, ">")
+        }
+        strings.write_string(b, "</tr>")
+    } else {
+        for cell, idx in cells {
+            if idx > 0 do strings.write_string(b, " • ")
+            render_markdown(cell, b, allocator, false, false)
+        }
+        strings.write_byte(b, '\n')
+    }
+}
+
+@(private)
+render_markdown :: proc(md: string, b: ^strings.Builder, allocator := context.allocator, blocks := true, rich := false) {
     i := 0
     line_start := true
 
@@ -170,16 +233,55 @@ render_markdown :: proc(md: string, b: ^strings.Builder, allocator := context.al
             }
         }
 
-        // Títulos Markdown não existem no HTML do Telegram: viram negrito.
+        // Tabela GFM. Em rich messages vira <table>; no HTML normal do
+        // sendMessage não existe <table>, então as linhas viram texto com
+        // separador visível em vez de deixar os pipes do Markdown.
+        if blocks && line_start && md[i] == '|' {
+            header_end := line_end(md, i)
+            if header_end < len(md) {
+                sep_start := header_end + 1
+                sep_end := line_end(md, sep_start)
+                if is_table_separator_line(md[sep_start:sep_end]) {
+                    header := table_cells(md[i:header_end])
+                    if rich do strings.write_string(b, "<table>")
+                    write_table_row(b, header, rich, true, allocator)
+                    row_start := sep_end + 1
+                    for row_start < len(md) && md[row_start] == '|' {
+                        row_end := line_end(md, row_start)
+                        write_table_row(b, table_cells(md[row_start:row_end]), rich, false, allocator)
+                        row_start = row_end + 1
+                    }
+                    if rich do strings.write_string(b, "</table>")
+                    i = row_start
+                    line_start = true
+                    continue
+                }
+            }
+        }
+
+        // Títulos Markdown não existem no HTML normal do Telegram: viram
+        // negrito. Rich messages aceitam h1..h6 de verdade.
         if blocks && line_start && md[i] == '#' {
             level := 0
             for i + level < len(md) && md[i + level] == '#' do level += 1
             if level >= 1 && level <= 6 && i + level < len(md) && md[i + level] == ' ' {
                 start := i + level + 1
                 end := line_end(md, start)
-                strings.write_string(b, "<b>")
-                render_markdown(md[start:end], b, allocator, false)
-                strings.write_string(b, "</b>")
+                if rich {
+                    strings.write_string(b, "<h")
+                    strings.write_byte(b, u8('0' + level))
+                    strings.write_string(b, ">")
+                } else {
+                    strings.write_string(b, "<b>")
+                }
+                render_markdown(md[start:end], b, allocator, false, rich)
+                if rich {
+                    strings.write_string(b, "</h")
+                    strings.write_byte(b, u8('0' + level))
+                    strings.write_string(b, ">")
+                } else {
+                    strings.write_string(b, "</b>")
+                }
                 i = end
                 line_start = true
                 continue
@@ -195,7 +297,7 @@ render_markdown :: proc(md: string, b: ^strings.Builder, allocator := context.al
                 if start < len(md) && md[start] == ' ' do start += 1
                 end := line_end(md, start)
                 if !first do strings.write_byte(b, '\n')
-                render_markdown(md[start:end], b, allocator, false)
+                render_markdown(md[start:end], b, allocator, false, rich)
                 first = false
                 i = end
                 if i < len(md) && md[i] == '\n' && i + 1 < len(md) && md[i + 1] == '>' {
@@ -231,7 +333,7 @@ render_markdown :: proc(md: string, b: ^strings.Builder, allocator := context.al
             close := find_unescaped(md, marker, i + 3)
             if close > i + 3 {
                 strings.write_string(b, "<b><i>")
-                render_markdown(md[i + 3:close], b, allocator, false)
+                render_markdown(md[i + 3:close], b, allocator, false, rich)
                 strings.write_string(b, "</i></b>")
                 i = close + 3
                 line_start = false
@@ -247,7 +349,7 @@ render_markdown :: proc(md: string, b: ^strings.Builder, allocator := context.al
             close := find_unescaped(md, marker, i + 2)
             if close > i + 2 && (md[i] != '_' || close + 2 == len(md) || !is_word_byte(md[close + 2])) {
                 strings.write_string(b, "<b>")
-                render_markdown(md[i + 2:close], b, allocator, false)
+                render_markdown(md[i + 2:close], b, allocator, false, rich)
                 strings.write_string(b, "</b>")
                 i = close + 2
                 line_start = false
@@ -259,7 +361,7 @@ render_markdown :: proc(md: string, b: ^strings.Builder, allocator := context.al
             close := find_unescaped(md, "~~", i + 2)
             if close > i + 2 {
                 strings.write_string(b, "<s>")
-                render_markdown(md[i + 2:close], b, allocator, false)
+                render_markdown(md[i + 2:close], b, allocator, false, rich)
                 strings.write_string(b, "</s>")
                 i = close + 2
                 line_start = false
@@ -274,7 +376,7 @@ render_markdown :: proc(md: string, b: ^strings.Builder, allocator := context.al
             close := find_unescaped(md, md[i:i + 1], i + 1)
             if close > i + 1 && (md[i] != '_' || close + 1 == len(md) || !is_word_byte(md[close + 1])) {
                 strings.write_string(b, "<i>")
-                render_markdown(md[i + 1:close], b, allocator, false)
+                render_markdown(md[i + 1:close], b, allocator, false, rich)
                 strings.write_string(b, "</i>")
                 i = close + 1
                 line_start = false
@@ -339,6 +441,14 @@ render_markdown :: proc(md: string, b: ^strings.Builder, allocator := context.al
 // chamador; `delete` é obrigatório.
 Markdown_To_Telegram_HTML :: proc(md: string, allocator := context.allocator) -> string {
     b := strings.builder_make(allocator)
-    render_markdown(md, &b, allocator)
+    render_markdown(md, &b, allocator, true, false)
+    return strings.to_string(b)
+}
+
+// Rich messages aceitam <table>, <h1>..<h6>, listas e outros blocos. Aqui só
+// usamos a extensão necessária para tabelas; o resto continua igual.
+Markdown_To_Telegram_Rich_HTML :: proc(md: string, allocator := context.allocator) -> string {
+    b := strings.builder_make(allocator)
+    render_markdown(md, &b, allocator, true, true)
     return strings.to_string(b)
 }
