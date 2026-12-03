@@ -105,7 +105,7 @@ Fundação já verificada:
 
 - Suíte completa: **253 testes verdes**.
 - Gate `scripts/check-memory.sh`: `odin check src -vet -strict-style`, suíte
-  normal e **25 testes de ownership sob ASan**, todos verdes.
+  normal e **26 testes de ownership sob ASan**, todos verdes.
 - O leak detector ainda imprime WARN em três testes:
   - `test_message_allocated_in_main_freed_in_thread_is_bad_free`: intencional,
     documenta o defeito de alocador entre threads;
