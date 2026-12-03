@@ -58,7 +58,9 @@ start_mcp_servers :: proc() -> ([dynamic]^mcp.Server, mcp.Server_Config_Set) {
             continue
         }
         if !mcp.server_list_tools(server) {
-            fmt.printf("[MCP] Servidor '%s' não listou ferramentas: %s\n", cfg.name, mcp.server_last_error(server))
+            last_error := mcp.server_last_error(server)
+            fmt.printf("[MCP] Servidor '%s' não listou ferramentas: %s\n", cfg.name, last_error)
+            delete(last_error)
             mcp.server_destroy(server)
             continue
         }
@@ -198,6 +200,7 @@ if !model_ok {
     
     fmt.printf("[Init] Usando Provedor em %s (Modelo: %s).\n", compat_base, model)
     provider := providers.make_compatible_provider(compat_base, compat_key, model)
+    defer providers.destroy_compatible_provider(&provider)
 
     // No terminal, mostra o texto conforme chega. O canal Telegram não usa
     // esse caminho (ele trabalha com mensagens completas).
@@ -224,10 +227,25 @@ if !model_ok {
     exec_tools := tools.make_execution_tools(workspace, config.get_state_root())
     delegate_tools := tools.make_delegation_tools(compat_base, compat_key, model, workspace, config.get_state_root())
 
+    // As tools vivem até o fim do `agent_loop`; um `defer` por conjunto libera
+    // o `data` compartilhado e o array na ordem correta. Sem isso, o processo
+    // de longa duração nunca libera o `data` das tools criadas uma vez no boot.
+    defer tools.destroy_workspace_tools(&workspace_tools)
+    defer tools.destroy_web_tools(&web_tools)
+    defer tools.destroy_memory_tools(&mem_tools)
+    defer tools.destroy_execution_tools(&exec_tools)
+    defer tools.destroy_delegation_tools(&delegate_tools)
+
     // Servidores MCP declarados em ~/.agnt/config/mcp.json (opcional).
     mcp_servers, mcp_configs := start_mcp_servers()
     defer stop_mcp_servers(mcp_servers)
     defer mcp.server_config_destroy(&mcp_configs)
+
+    // `all_tools` guarda cópias das structs; as strings e o `data` pertencem
+    // a `mcp_tool_set`, que precisa viver até depois do `agent_loop`. Um
+    // `defer` no bloco `if` liberava as tools assim que o bloco terminava.
+    mcp_tool_set: [dynamic]agnt_ports.Tool
+    defer tools.destroy_mcp_tools(&mcp_tool_set)
 
     all_tools := make([dynamic]agnt_ports.Tool)
     for t in workspace_tools do append(&all_tools, t)
@@ -237,10 +255,10 @@ if !model_ok {
     for t in delegate_tools  do append(&all_tools, t)
 
     if len(mcp_servers) > 0 {
-        mcp_tool_set := tools.make_mcp_tools(mcp_servers[:], mcp_configs.servers)
-        defer delete(mcp_tool_set)
+        mcp_tool_set = tools.make_mcp_tools(mcp_servers[:], mcp_configs.servers)
         for t in mcp_tool_set do append(&all_tools, t)
     }
+    defer delete(all_tools)
 
     // Prazo de turno e hooks de saída. O banco é fechado no shutdown para o
     // `-wal` ser consolidado; a trava é liberada pelo kernel, mas liberar aqui
