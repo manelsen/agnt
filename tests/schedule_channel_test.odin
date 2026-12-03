@@ -795,6 +795,16 @@ test_telegram_response_destroy :: proc(t: ^testing.T) {
 	_, error_poll_ok := ch.poll(ch.data)
 	testing.expect(t, !error_poll_ok, "HTTP 500 do getUpdates não entrega mensagem")
 
+	// Backoff: com uma falha recente, o poll não pode bater na API antes da
+	// hora. A condição invertida deixava o leitor preso para sempre depois que
+	// o deadline virava passado.
+	telegram.next_attempt_at = time.time_add(time.now(), time.Hour)
+	before := telegram.failures
+	telegram.api_base = "http://127.0.0.1:1/bot"
+	_, blocked_ok := ch.poll(ch.data)
+	testing.expect(t, !blocked_ok, "backoff recente não deve consultar a API")
+	testing.expect_value(t, telegram.failures, before)
+
 	context.allocator = orig
 
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
