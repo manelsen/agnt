@@ -85,3 +85,43 @@ odin test tests -define:ODIN_TEST_NAMES=tests.test_http_get_simples   # um teste
 
 O leak detector é ligado por padrão no `odin test`; `-define:ODIN_TEST_MEMORY=false`
 desliga.
+
+## Rodada 006: ownership explícito
+
+A medição acima é histórica (97 testes). O RFC 006 substitui a estratégia de
+correção pontual por um contrato de ownership e um gate próprio.
+
+Fundação já verificada:
+
+- `tests/ownership_test.odin` cobre `Args`, `tool_result_destroy`,
+  `strings_slice_destroy`, `Memory_Entries`, `Relation_List`, guardas de banco
+  nulo e o alocador de `memory_db_dump`: 9 testes, zero alocações pendentes.
+- `memory_db_recall`/`trace` devolvem wrappers com dono; agente e tools de
+  memória usam `memory_entries_destroy`/`relations_destroy`.
+- Gate em `scripts/check-memory.sh`: `odin check src -vet -strict-style`,
+  suíte normal com leak detector e recorte ASan dos testes de ownership.
+
+## Resultado final (2026-12-02)
+
+- Suíte completa: **252 testes verdes**.
+- Gate `scripts/check-memory.sh`: `odin check src -vet -strict-style`, suíte
+  normal e **24 testes de ownership sob ASan**, todos verdes.
+- O leak detector ainda imprime WARN em três testes:
+  - `test_message_allocated_in_main_freed_in_thread_is_bad_free`: intencional,
+    documenta o defeito de alocador entre threads;
+  - `test_oauth_client_preregistrado_sem_dcr`: 4 buffers de 70 B + 32 B da chave
+    do cofre em cache global;
+  - `test_oauth_fluxo_completo_e_refresh`: 2 buffers de 66 B.
+  Os buffers de OAuth são limitados por autorização (não por turno) e não há
+  `bad free`; a chave do cofre é cache de processo. O gate ASan não os inclui.
+- R3: `test_agent_loop_recicla_temp_allocator_por_turno` roda 200 turnos e
+  `test_tool_runner_1000_calls_sem_vazamento` roda 1000 chamadas de tool, ambos
+  sem alocação pendente.
+
+Comandos:
+
+```sh
+./scripts/check-memory.sh
+odin test tests
+odin test tests -define:ODIN_TEST_NAMES=tests.test_http_redirect_absoluto_sem_uaf
+```
