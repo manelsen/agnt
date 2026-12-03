@@ -31,6 +31,32 @@ shell :: proc(command: string, timeout_seconds := 0) -> agnt_ports.Tool_Result {
 }
 
 @(test)
+test_shell_network_so_aparece_com_opt_in :: proc(t: ^testing.T) {
+	os.unset_env("AGNT_SHELL_NETWORK")
+	defer os.unset_env("AGNT_SHELL_NETWORK")
+	tools_sem := agnt_tools.make_execution_tools("/tmp", "/tmp")
+	defer agnt_tools.destroy_execution_tools(&tools_sem)
+	testing.expect(t, !strings.contains(tools_sem[0].parameters_json, `"network"`),
+		"modelo não pode ver network sem opt-in do operador")
+
+	os.set_env("AGNT_SHELL_NETWORK", "1")
+	tools_com := agnt_tools.make_execution_tools("/tmp", "/tmp")
+	defer agnt_tools.destroy_execution_tools(&tools_com)
+	testing.expect(t, strings.contains(tools_com[0].parameters_json, `"network"`),
+		"opt-in precisa expor network no schema")
+}
+
+@(test)
+test_shell_rejeita_network_sem_opt_in :: proc(t: ^testing.T) {
+	os.unset_env("AGNT_SHELL_NETWORK")
+	defer os.unset_env("AGNT_SHELL_NETWORK")
+	res := agnt_tools.run_shell_command_exec(nil, `{"command":"true","network":true}`)
+	testing.expect(t, !res.success)
+	testing.expect(t, strings.contains(res.error, "AGNT_SHELL_NETWORK"))
+	agnt_ports.tool_result_destroy(&res)
+}
+
+@(test)
 test_shell_timeout_interrompe_comando_longo :: proc(t: ^testing.T) {
 	// 30 s de `sleep` com teto de 1 s: antes desta correção, o teste levaria
 	// 30 s; agora tem que voltar em ~1 s e dizer que interrompeu.

@@ -14,6 +14,43 @@ Web_Tool_Data :: struct {
 }
 
 // --- Web Fetch (Lê uma página e salva no workspace) ---
+// `web_fetch` roda no host, então uma URL privada/loopback é SSRF contra
+// serviços que o sandbox não deveria alcançar. Nomes DNS ainda podem resolver
+// para faixas privadas; esta checagem cobre literais e os nomes óbvios.
+@(private)
+host_is_local :: proc(host: string) -> bool {
+    h := strings.to_lower(strings.trim_space(host), context.temp_allocator)
+    if strings.has_suffix(h, ".") do h = h[:len(h)-1]
+
+    if h == "localhost" || h == "localhost.localdomain" || strings.has_suffix(h, ".localhost") do return true
+    if strings.has_suffix(h, ".local") || strings.has_suffix(h, ".internal") do return true
+
+    if strings.contains(h, ":") {
+        if h == "::1" do return true
+        if strings.has_prefix(h, "fe80:") || strings.has_prefix(h, "fc") || strings.has_prefix(h, "fd") do return true
+        if strings.has_prefix(h, "::ffff:") do return host_is_local(h[len("::ffff:"):])
+        return false
+    }
+
+    if strings.has_prefix(h, "127.") do return true
+    parts := strings.split(h, ".", context.temp_allocator)
+    if len(parts) != 4 do return false
+    vals: [4]int
+    for part, i in parts {
+        v, ok := strconv.parse_int(part)
+        if !ok || v < 0 || v > 255 do return false
+        vals[i] = v
+    }
+    a, b := vals[0], vals[1]
+    return a == 0 || a == 10 || a == 127 ||
+        (a == 169 && b == 254) ||
+        (a == 172 && b >= 16 && b <= 31) ||
+        (a == 192 && b == 168) ||
+        (a == 100 && b >= 64 && b <= 127) ||
+        (a == 198 && (b == 18 || b == 19)) ||
+        a >= 224
+}
+
 web_fetch_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_Result {
     data := cast(^Web_Tool_Data)self
 
@@ -24,11 +61,27 @@ web_fetch_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_Resul
     }
     url := agnt_util.args_string(&args, "url")
 
+    // `curl` roda no host, fora do bwrap. Sem esta validação uma URL
+    // `file:///...` leria arquivos do host e os gravaria no workspace.
+    parsed, url_ok := agnt_util.url_parse(url)
+    if !url_ok {
+        return {false, "", strings.clone("URL inválida: use http:// ou https://")}
+    }
+    local := host_is_local(parsed.host)
+    agnt_util.url_destroy(&parsed)
+    if local {
+        return {false, "", strings.clone("URL local/privada não permitida (SSRF)")}
+    }
+
     fmt.printf("[Tool] Fetching URL: %s\n", url)
 
     desc := os.Process_Desc {
         command = []string{
-            "curl", "-sL", "--max-time", "30", "-A", "Mozilla/5.0", url,
+            // `--proto`/`--proto-redir` fecham esquemas como file:// e
+            // gopher:// também em redirects; a validação acima é a primeira
+            // barreira, esta é a defesa em profundidade.
+            "curl", "-sL", "--proto", "=http,https", "--proto-redir", "=http,https",
+            "--max-time", "30", "-A", "Mozilla/5.0", url,
             // status HTTP ao final, para diferenciar 404 de página vazia
             "-w", "\n%{http_code}",
         },

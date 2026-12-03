@@ -14,6 +14,7 @@ package tests
 import "core:testing"
 import "core:mem"
 import "core:os"
+import "core:path/filepath"
 import "core:strings"
 
 import agnt_util "../src/agnt_util"
@@ -158,6 +159,30 @@ test_sandbox_argv_monta_workspace_rw_e_estado_ro :: proc(t: ^testing.T) {
 		testing.expect_value(t, argv[sep + 2], "-c")
 		testing.expect_value(t, argv[sep + 3], "ls")
 	}
+}
+
+@(test)
+test_sandbox_argv_tmp_privado_e_estado_do_workspace_ro :: proc(t: ^testing.T) {
+	dir := "/tmp/agnt_sb_ws_tmp"
+	_ = os.make_directory(dir)
+	defer os.remove_all(dir)
+
+	for name in ([?]string{"memory.db", "telegram_offset"}) {
+		path, _ := filepath.join({dir, name})
+		_ = os.write_entire_file_from_string(path, "x")
+		delete(path)
+	}
+
+	argv := agnt_tools.sandbox_build_argv(make_plan(), "ls /tmp", profile_para(dir, ""))
+	defer agnt_util.strings_slice_destroy(argv)
+
+	testing.expect(t, contains_pair(argv, "--tmpfs", "/tmp"), "sem /tmp privado o shell fica sem tmp")
+	testing.expect(t, contains_pair(argv, "--setenv", "TMPDIR"), "TMPDIR precisa apontar para o tmp privado")
+	testing.expect(t, contains_pair(argv, "--ro-bind", "/tmp/agnt_sb_ws_tmp/memory.db"),
+		"memory.db não pode ser reescrita pelo shell")
+	testing.expect(t, contains(argv, "/workspace/memory.db"), "memory.db precisa ser mascarada no destino")
+	testing.expect(t, contains_pair(argv, "--ro-bind", "/tmp/agnt_sb_ws_tmp/telegram_offset"),
+		"telegram_offset não pode ser reescrito pelo shell")
 }
 
 @(test)

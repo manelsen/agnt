@@ -3,6 +3,7 @@ package tools
 import "../../agnt_util"
 import "core:fmt"
 import "core:os"
+import "core:path/filepath"
 import "core:strings"
 
 // Sandbox do `run_shell_command` via bubblewrap.
@@ -243,6 +244,13 @@ sandbox_build_argv :: proc(
     argv_push_clone(&argv, "/proc")
     argv_push_clone(&argv, "--dev")
     argv_push_clone(&argv, "/dev")
+    // /tmp privado: compiladores e ferramentas precisam de um tmp gravável;
+    // o tmpfs do bwrap não expõe o /tmp do host.
+    argv_push_clone(&argv, "--tmpfs")
+    argv_push_clone(&argv, "/tmp")
+    argv_push_clone(&argv, "--setenv")
+    argv_push_clone(&argv, "TMPDIR")
+    argv_push_clone(&argv, "/tmp")
 
     dirs := profile.host_dirs if len(profile.host_dirs) > 0 else DEFAULT_HOST_DIRS[:]
     for dir in dirs {
@@ -250,6 +258,15 @@ sandbox_build_argv :: proc(
         argv_push_clone(&argv, "--ro-bind")
         argv_push_clone(&argv, dir)
         argv_push_clone(&argv, dir)
+    }
+
+    // `--share-net` devolve as rotas, mas não o /run: /etc/resolv.conf é um
+    // symlink para /run/systemd/resolve/stub-resolv.conf. Sem este bind, DNS
+    // continua falhando mesmo com a rede liberada.
+    if profile.network && os.exists("/run/systemd/resolve") {
+        argv_push_clone(&argv, "--ro-bind")
+        argv_push_clone(&argv, "/run/systemd/resolve")
+        argv_push_clone(&argv, "/run/systemd/resolve")
     }
 
     // Workspace: o único caminho gravável.
@@ -262,6 +279,22 @@ sandbox_build_argv :: proc(
         argv_push_clone(&argv, "--setenv")
         argv_push_clone(&argv, "HOME")
         argv_push_clone(&argv, "/workspace")
+
+        // Estado operacional que mora no workspace (SQLite e offset do
+        // Telegram) não pode ser reescrito por um comando de shell. O agente
+        // continua com as tools de memória; o shell só enxerga leitura.
+        state_files := [?]string{"memory.db", "memory.db-wal", "memory.db-shm", "telegram_offset"}
+        for name in state_files {
+            source, _ := filepath.join({profile.workspace, name}, context.allocator)
+            if os.exists(source) {
+                target := fmt.aprintf("/workspace/%s", name)
+                argv_push_clone(&argv, "--ro-bind")
+                argv_push_clone(&argv, source)
+                argv_push_clone(&argv, target)
+                delete(target)
+            }
+            delete(source)
+        }
     }
 
     // Diretório de estado: SOMENTE LEITURA, e nunca por cima do workspace.
