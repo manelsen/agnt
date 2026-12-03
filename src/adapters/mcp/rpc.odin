@@ -146,32 +146,32 @@ rpc_encode_error :: proc(id: Maybe(i64), code: RPC_Error_Code, message: string, 
 // `json.destroy_value` recebe o Value por valor e o `#partial switch` decide o
 // caso pelo tamanho do valor; para `String` (16 bytes) ele falha em liberar.
 // Destruir explicitamente o conteúdo do objeto/array evita o vazamento.
-value_destroy :: proc(value: json.Value) {
+value_destroy :: proc(value: json.Value, allocator := context.allocator) {
     #partial switch v in value {
     case json.Object:
         for key, elem in v {
-            delete(key)
-            value_destroy(elem)
+            delete(key, allocator)
+            value_destroy(elem, allocator)
         }
         delete(v)
     case json.Array:
-        for elem in v do value_destroy(elem)
+        for elem in v do value_destroy(elem, allocator)
         delete(v)
     case json.String:
-        delete(v)
+        delete(v, allocator)
     }
 }
 
 // Libera o que `rpc_decode` alocou (método, mensagem de erro e valores).
-rpc_message_destroy :: proc(msg: ^RPC_Message) {
-    if len(msg.jsonrpc) > 0 do delete(msg.jsonrpc)
-    if m, has := msg.method.?; has do delete(m)
+rpc_message_destroy :: proc(msg: ^RPC_Message, allocator := context.allocator) {
+    if len(msg.jsonrpc) > 0 do delete(msg.jsonrpc, allocator)
+    if m, has := msg.method.?; has do delete(m, allocator)
     if e, has := msg.error.?; has {
-        if len(e.message) > 0 do delete(e.message)
-        if d := e.data; d != nil do value_destroy(d)
+        if len(e.message) > 0 do delete(e.message, allocator)
+        if d := e.data; d != nil do value_destroy(d, allocator)
     }
-    if r, has := msg.result.?; has do value_destroy(r)
-    if p, has := msg.params.?; has do value_destroy(p)
+    if r, has := msg.result.?; has do value_destroy(r, allocator)
+    if p, has := msg.params.?; has do value_destroy(p, allocator)
 }
 
 // Extrai o texto de um resultado de `tools/call`: MCP devolve

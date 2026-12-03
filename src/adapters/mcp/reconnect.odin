@@ -41,6 +41,14 @@ server_reconnect :: proc(s: ^Server) -> bool {
         return false
     }
     s.dead = false
+    // O motivo antigo não vale para a sessão nova: libera com o alocador do
+    // Server para não acumular motivo obsoleto nem vazar.
+    sync.mutex_lock(&s.error_lock)
+    if len(s.dead_reason) > 0 {
+        delete(s.dead_reason, s.allocator)
+        s.dead_reason = ""
+    }
+    sync.mutex_unlock(&s.error_lock)
 
     // Os tools remotos podem ter mudado entre as duas sessões.
     if mcp_refresh_tools(s) {

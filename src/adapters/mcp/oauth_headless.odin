@@ -48,7 +48,11 @@ oauth_mode_name :: proc(mode: OAuth_Mode) -> string {
 oauth_mode_from_env :: proc() -> OAuth_Mode {
     raw, has := os.lookup_env_alloc("AGNT_OAUTH_MODE", context.temp_allocator)
     if !has do return .Auto
-    switch strings.to_lower(strings.trim_space(raw)) {
+    trimmed := strings.trim_space(raw)
+    lowered := strings.to_lower(trimmed)
+    // `to_lower` pode devolver o próprio `trimmed` quando não há maiúsculas.
+    defer if raw_data(lowered) != raw_data(trimmed) do delete(lowered)
+    switch lowered {
     case "", "auto":
         return .Auto
     case "callback", "browser", "local":

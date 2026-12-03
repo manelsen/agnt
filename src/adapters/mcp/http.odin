@@ -4,6 +4,7 @@ import "core:fmt"
 import "core:os"
 import "core:strconv"
 import "core:strings"
+import "core:sync"
 import "core:time"
 
 import agnt_util "../../agnt_util"
@@ -151,11 +152,22 @@ split_header :: proc(header: string) -> (name: string, value: string, ok: bool) 
 }
 
 // Token de acesso válido, renovando por refresh quando estiver expirando.
-current_bearer :: proc(s: ^Server) -> string {
-    if len(s.bearer) > 0 do return s.bearer
-    if !s.oauth do return ""
-    if oauth_valid_access_token(s.name, &s.oauth_tokens) do return s.oauth_tokens.access_token
-    return ""
+//
+// Devolve SEMPRE uma cópia com o alocador do Server: o chamador libera depois
+// do POST. Ler/renovar sob `oauth_lock` impede que dois refreshes concorrentes
+// destruam o token que o outro acabou de receber.
+server_bearer :: proc(s: ^Server) -> (token: string, ok: bool) {
+    if s == nil do return "", false
+    if len(s.bearer) > 0 do return strings.clone(s.bearer, s.allocator), true
+    if !s.oauth do return "", false
+
+    sync.mutex_lock(&s.oauth_lock)
+    defer sync.mutex_unlock(&s.oauth_lock)
+
+    if !oauth_valid_access_token(s.name, &s.oauth_tokens, s.allocator) {
+        return "", false
+    }
+    return strings.clone(s.oauth_tokens.access_token, s.allocator), true
 }
 
 // Atalho: POST JSON no servidor MCP.
@@ -207,7 +219,10 @@ sse_data_events :: proc(body: string, allocator := context.allocator) -> (events
 
 // Envia uma notificação: o servidor responde 202 vazio, sem corpo JSON-RPC.
 http_notify :: proc(s: ^Server, line: string) -> bool {
-    resp, sent := http_post(s.url, line, current_bearer(s), s.session_id, nil)
+    bearer, has_bearer := server_bearer(s)
+    defer if has_bearer do delete(bearer, s.allocator)
+
+    resp, sent := http_post(s.url, line, has_bearer ? bearer : "", s.session_id, nil)
     if !sent do return false
     defer http_response_destroy(&resp)
     if resp.status >= 400 {
@@ -219,7 +234,9 @@ http_notify :: proc(s: ^Server, line: string) -> bool {
 
 // Envia uma mensagem JSON-RPC e devolve a resposta correspondente.
 http_rpc  :: proc(s: ^Server, line: string) -> (msg: RPC_Message, ok: bool) {
-    resp, sent := http_post(s.url, line, current_bearer(s), s.session_id, nil)
+    bearer, has_bearer := server_bearer(s)
+    resp, sent := http_post(s.url, line, has_bearer ? bearer : "", s.session_id, nil)
+    if has_bearer do delete(bearer, s.allocator)
     if !sent {
         server_set_error(s, fmt.tprintf("falha de rede ao chamar %s", s.url))
         return {}, false
@@ -231,7 +248,9 @@ http_rpc  :: proc(s: ^Server, line: string) -> (msg: RPC_Message, ok: bool) {
     // 401/403: uma tentativa de autorização interativa por chamada.
     if (resp.status == 401 || resp.status == 403) && s.oauth && authorize_once(s) {
         http_response_destroy(&resp)
-        resp, sent = http_post(s.url, line, current_bearer(s), s.session_id, nil)
+        retry_bearer, retry_has := server_bearer(s)
+        resp, sent = http_post(s.url, line, retry_has ? retry_bearer : "", s.session_id, nil)
+        if retry_has do delete(retry_bearer, s.allocator)
         if !sent {
             server_set_error(s, fmt.tprintf("falha de rede ao chamar %s", s.url))
             return {}, false
@@ -252,8 +271,8 @@ http_rpc  :: proc(s: ^Server, line: string) -> (msg: RPC_Message, ok: bool) {
 
     // Sessão emitida agora? Vale para as próximas requisições.
     if id := http_header(&resp, "mcp-session-id"); len(id) > 0 {
-        if len(s.session_id) > 0 do delete(s.session_id)
-        s.session_id = strings.clone(id)
+        if len(s.session_id) > 0 do delete(s.session_id, s.allocator)
+        s.session_id = strings.clone(id, s.allocator)
     }
 
     return parse_rpc_payload(s, &resp)
@@ -265,7 +284,7 @@ parse_rpc_payload :: proc(s: ^Server, resp: ^Http_Response) -> (msg: RPC_Message
         return parse_sse_rpc(s, resp.body)
     }
 
-    candidate, decoded := rpc_decode(resp.body)
+    candidate, decoded := rpc_decode(resp.body, s.allocator)
     if !decoded {
         preview := resp.body
         if len(preview) > 200 do preview = preview[:200]
@@ -277,23 +296,23 @@ parse_rpc_payload :: proc(s: ^Server, resp: ^Http_Response) -> (msg: RPC_Message
 
 // Extrai a mensagem JSON-RPC (a que tem `id`) dos eventos SSE.
 parse_sse_rpc :: proc(s: ^Server, body: string) -> (msg: RPC_Message, ok: bool) {
-    events, parsed := sse_data_events(body)
+    events, parsed := sse_data_events(body, s.allocator)
     if !parsed {
         server_set_error(s, "resposta SSE sem eventos 'data:'")
         return {}, false
     }
     defer {
-        for event in events do delete(event)
-        delete(events)
+        for event in events do delete(event, s.allocator)
+        delete(events, s.allocator)
     }
 
     // Pode haver notificações e progresso antes da resposta final:
     // a primeira mensagem com `id` é a nossa.
     for event in events {
-        candidate, decoded := rpc_decode(event)
+        candidate, decoded := rpc_decode(event, s.allocator)
         if !decoded do continue
         if _, has_id := candidate.id.?; !has_id {
-            rpc_message_destroy(&candidate)
+            rpc_message_destroy(&candidate, s.allocator)
             continue
         }
         return candidate, true
@@ -305,19 +324,29 @@ parse_sse_rpc :: proc(s: ^Server, body: string) -> (msg: RPC_Message, ok: bool) 
 // Reação a um 401/403, uma única vez por servidor: primeiro tenta renovar com
 // o refresh token (não abre navegador); só então pede autorização ao usuário.
 authorize_once :: proc(s: ^Server) -> bool {
+    // Ordem fixa: `authorize_lock` e depois `oauth_lock`. `server_bearer` só
+    // toma `oauth_lock`, então não há deadlock.
+    sync.mutex_lock(&s.authorize_lock)
+    defer sync.mutex_unlock(&s.authorize_lock)
+
     if s.authorize_attempted do return false
     s.authorize_attempted = true
 
     if len(s.oauth_tokens.refresh_token) > 0 {
-        if oauth_refresh(s.name, &s.oauth_tokens) do return true
+        sync.mutex_lock(&s.oauth_lock)
+        refreshed := oauth_refresh(s.name, &s.oauth_tokens, s.allocator)
+        sync.mutex_unlock(&s.oauth_lock)
+        if refreshed do return true
     }
 
     fmt.printf("[MCP] '%s' exige autorização OAuth 2.1; abrindo o navegador...\n", s.name)
-    tokens, ok := oauth_authorize(s.name, s.url, s.oauth_client_id, s.oauth_client_secret)
+    tokens, ok := oauth_authorize(s.name, s.url, s.oauth_client_id, s.oauth_client_secret, s.allocator)
     if !ok do return false
 
-    oauth_tokens_destroy(&s.oauth_tokens)
+    sync.mutex_lock(&s.oauth_lock)
+    oauth_tokens_destroy(&s.oauth_tokens, s.allocator)
     s.oauth_tokens = tokens
+    sync.mutex_unlock(&s.oauth_lock)
     return true
 }
 
@@ -336,31 +365,36 @@ Http_Options :: struct {
 server_start_http :: proc(name: string, url: string, opts: Http_Options = {}) -> (s: ^Server, ok: bool) {
     if len(url) == 0 do return nil, false
 
-    s = new(Server)
-    s.name = strings.clone(name)
+    allocator := context.allocator
+    s = new(Server, allocator)
+    s.allocator = allocator
+    s.name = strings.clone(name, allocator)
     s.transport = .Streamable_HTTP
-    s.url = strings.clone(url)
-    if len(opts.bearer) > 0 do s.bearer = strings.clone(opts.bearer)
+    s.url = strings.clone(url, allocator)
+    if len(opts.bearer) > 0 do s.bearer = strings.clone(opts.bearer, allocator)
     s.oauth = opts.oauth
-    s.oauth_client_id = strings.clone(opts.client_id)
-    s.oauth_client_secret = strings.clone(opts.client_secret)
-    s.tools = make([dynamic]Remote_Tool)
+    s.oauth_client_id = strings.clone(opts.client_id, allocator)
+    s.oauth_client_secret = strings.clone(opts.client_secret, allocator)
+    s.tools = make([dynamic]Remote_Tool, allocator)
     s.alive = true
     s.next_id = 1
 
     if s.oauth {
         // Credenciais salvas primeiro; se o cliente foi registrado antes,
         // reaproveitamos client_id/secret em vez de registrar de novo.
-        saved, had_saved := load_tokens(name)
+        saved, had_saved := load_tokens(name, allocator)
         if had_saved {
             s.oauth_tokens = saved
-            if !oauth_valid_access_token(name, &s.oauth_tokens) {
+            sync.mutex_lock(&s.oauth_lock)
+            invalid := !oauth_valid_access_token(name, &s.oauth_tokens, allocator)
+            sync.mutex_unlock(&s.oauth_lock)
+            if invalid {
                 fmt.printf("[MCP] '%s': token salvo inválido/expirado sem refresh; será pedida nova autorização\n", name)
             }
         }
         if len(s.oauth_tokens.client_id) == 0 && len(opts.client_id) > 0 {
-            s.oauth_tokens.client_id = strings.clone(opts.client_id)
-            if len(opts.client_secret) > 0 do s.oauth_tokens.client_secret = strings.clone(opts.client_secret)
+            s.oauth_tokens.client_id = strings.clone(opts.client_id, allocator)
+            if len(opts.client_secret) > 0 do s.oauth_tokens.client_secret = strings.clone(opts.client_secret, allocator)
         }
     }
 
@@ -378,11 +412,16 @@ http_end_session :: proc(s: ^Server) {
 
     cmd := make([dynamic]string, context.allocator)
     defer delete(cmd)
+    session_header := fmt.aprintf("Mcp-Session-Id: %s", s.session_id)
+    defer delete(session_header)
     append(&cmd, "curl", "-sS", "-X", "DELETE", s.url, "--max-time", "10",
-        "-H", fmt.aprintf("Mcp-Session-Id: %s", s.session_id))
+        "-H", session_header)
+    auth_header: string
     if len(s.bearer) > 0 {
-        append(&cmd, "-H", fmt.aprintf("Authorization: Bearer %s", s.bearer))
+        auth_header = fmt.aprintf("Authorization: Bearer %s", s.bearer)
+        append(&cmd, "-H", auth_header)
     }
+    defer if len(auth_header) > 0 do delete(auth_header)
 
     state, out, errout, exec_err := os.process_exec(os.Process_Desc{command = cmd[:]}, context.allocator)
     delete(out)

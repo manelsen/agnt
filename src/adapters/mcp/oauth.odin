@@ -63,10 +63,11 @@ OAuth_Tokens :: struct {
     resource:      string,
 }
 
-oauth_tokens_destroy :: proc(t: ^OAuth_Tokens) {
+oauth_tokens_destroy :: proc(t: ^OAuth_Tokens, allocator := context.allocator) {
     for ptr in ([]^string{&t.access_token, &t.refresh_token, &t.token_type, &t.scope, &t.client_id, &t.client_secret, &t.token_endpoint, &t.resource}) {
-        if len(ptr^) > 0 do delete(ptr^)
+        if len(ptr^) > 0 do delete(ptr^, allocator)
     }
+    t^ = {}
 }
 
 // --- utilidades ---
@@ -74,11 +75,7 @@ oauth_tokens_destroy :: proc(t: ^OAuth_Tokens) {
 // base64url sem padding (RFC 7636 exige para o code_verifier e o challenge).
 base64url :: proc(data: []byte) -> string {
     encoded := base64.encode(data)
-    out := encoded
-    for b, i in transmute([]byte)out {
-        _ = b
-        _ = i
-    }
+    defer delete(encoded)
     // Troca o alfabeto padrão pelo url-safe e remove o padding.
     buf := make([dynamic]byte, 0, len(encoded))
     for c in transmute([]byte)encoded {
@@ -89,9 +86,6 @@ base64url :: proc(data: []byte) -> string {
         case:     append(&buf, c)
         }
     }
-    // `string` a partir do buffer do dynamic array funciona (o array é do
-    // heap), mas quem chama tem que liberar. Era exatamente o que faltava:
-    // cada parâmetro encodado vazava 12–21 bytes.
     return string(buf[:])
 }
 
@@ -125,19 +119,23 @@ percent_encode :: proc(s: string) -> string {
 }
 
 // Monta `a=1&b=2` com os valores já encodados.
+//
+// O buffer é um dynamic array transferido como string: quem chama libera.
+// `strings.Builder` deixava o buffer intermediário no leak detector em cada
+// fluxo OAuth, mesmo com o retorno liberado; o array tem dono único.
 form_urlencode :: proc(pairs: [][2]string) -> string {
-    buf := strings.builder_make()
+    buf := make([dynamic]byte)
     for pair, i in pairs {
-        if i > 0 do strings.write_byte(&buf, '&')
+        if i > 0 do append(&buf, '&')
         enc0 := percent_encode(pair[0])
-        strings.write_string(&buf, enc0)
+        for c in transmute([]byte)enc0 do append(&buf, c)
         delete(enc0)
-        strings.write_byte(&buf, '=')
+        append(&buf, '=')
         enc1 := percent_encode(pair[1])
-        strings.write_string(&buf, enc1)
+        for c in transmute([]byte)enc1 do append(&buf, c)
         delete(enc1)
     }
-    return strings.to_string(buf)
+    return string(buf[:])
 }
 
 // PKCE S256: base64url(SHA256(verifier)).
@@ -225,9 +223,9 @@ http_get_json :: proc(url: string, bearer: string = "") -> (value: json.Value, o
     return parsed, true
 }
 
-json_string_field :: proc(obj: json.Object, key: string) -> string {
+json_string_field :: proc(obj: json.Object, key: string, allocator := context.allocator) -> string {
     if v, has := obj[key]; has {
-        if s, is_str := v.(json.String); is_str do return strings.clone(s)
+        if s, is_str := v.(json.String); is_str do return strings.clone(s, allocator)
     }
     return ""
 }
@@ -367,7 +365,7 @@ register_client :: proc(registration_endpoint: string, redirect_uri: string, sco
 
 // --- troca de código / refresh ---
 
-token_request :: proc(token_endpoint: string, pairs: [][2]string, client_id: string, client_secret: string, resource: string) -> (tokens: OAuth_Tokens, ok: bool) {
+token_request :: proc(token_endpoint: string, pairs: [][2]string, client_id: string, client_secret: string, resource: string, allocator := context.allocator) -> (tokens: OAuth_Tokens, ok: bool) {
     all := make([dynamic][2]string, context.temp_allocator)
     for pair in pairs do append(&all, pair)
     if len(client_id) > 0 do append(&all, [2]string{"client_id", client_id})
@@ -408,10 +406,10 @@ token_request :: proc(token_endpoint: string, pairs: [][2]string, client_id: str
     obj, is_obj := value.(json.Object)
     if !is_obj do return {}, false
 
-    tokens.access_token = json_string_field(obj, "access_token")
-    tokens.refresh_token = json_string_field(obj, "refresh_token")
-    tokens.token_type = json_string_field(obj, "token_type")
-    tokens.scope = json_string_field(obj, "scope")
+    tokens.access_token = json_string_field(obj, "access_token", allocator)
+    tokens.refresh_token = json_string_field(obj, "refresh_token", allocator)
+    tokens.token_type = json_string_field(obj, "token_type", allocator)
+    tokens.scope = json_string_field(obj, "scope", allocator)
 
     if expires_value, has := obj["expires_in"]; has {
         #partial switch v in expires_value {

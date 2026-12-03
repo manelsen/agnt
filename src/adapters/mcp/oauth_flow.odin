@@ -98,7 +98,7 @@ oauth_vault_key :: proc() -> (key: []byte, ok: bool) {
 // O arquivo pode estar em claro (versão anterior) ou cifrado. `vault_read_file`
 // resolve os dois e cifra no caminho quando ainda está em claro — migração
 // preguiçosa, sem passo separado e sem dois formatos convivendo para sempre.
-load_tokens :: proc(server_name: string) -> (tokens: OAuth_Tokens, ok: bool) {
+load_tokens :: proc(server_name: string, allocator := context.allocator) -> (tokens: OAuth_Tokens, ok: bool) {
     path := oauth_store_path(context.temp_allocator)
 
     data, read_err := read_secret_file(path)
@@ -128,14 +128,14 @@ load_tokens :: proc(server_name: string) -> (tokens: OAuth_Tokens, ok: bool) {
     entry, is_entry := entry_value.(json.Object)
     if !is_entry do return {}, false
 
-    tokens.access_token = json_string_field(entry, "access_token")
-    tokens.refresh_token = json_string_field(entry, "refresh_token")
-    tokens.token_type = json_string_field(entry, "token_type")
-    tokens.scope = json_string_field(entry, "scope")
-    tokens.client_id = json_string_field(entry, "client_id")
-    tokens.client_secret = json_string_field(entry, "client_secret")
-    tokens.token_endpoint = json_string_field(entry, "token_endpoint")
-    tokens.resource = json_string_field(entry, "resource")
+    tokens.access_token = json_string_field(entry, "access_token", allocator)
+    tokens.refresh_token = json_string_field(entry, "refresh_token", allocator)
+    tokens.token_type = json_string_field(entry, "token_type", allocator)
+    tokens.scope = json_string_field(entry, "scope", allocator)
+    tokens.client_id = json_string_field(entry, "client_id", allocator)
+    tokens.client_secret = json_string_field(entry, "client_secret", allocator)
+    tokens.token_endpoint = json_string_field(entry, "token_endpoint", allocator)
+    tokens.resource = json_string_field(entry, "resource", allocator)
 
     if expires_value, has_exp := entry["expires_at"]; has_exp {
         if seconds, is_int := expires_value.(json.Integer); is_int {
@@ -151,8 +151,8 @@ load_tokens :: proc(server_name: string) -> (tokens: OAuth_Tokens, ok: bool) {
 save_tokens :: proc(server_name: string, tokens: ^OAuth_Tokens) -> bool {
     path := oauth_store_path(context.temp_allocator)
 
-    // Objeto raiz existente (ou vazio). O JSON lido é nosso: transferimos o
-    // sub-objeto `servers` para fora dele antes de destruir o resto.
+    // O objeto raiz lido é nosso: `servers` é transferido para fora e o resto
+    // fica sob a posse de `root_obj` até o `value_destroy` no fim.
     root_obj: json.Object
     if data, read_err := os.read_entire_file(path, context.allocator); read_err == nil {
         defer delete(data)
@@ -165,7 +165,6 @@ save_tokens :: proc(server_name: string, tokens: ^OAuth_Tokens) -> bool {
         }
     }
     if root_obj == nil do root_obj = make(json.Object)
-    defer delete(root_obj)
 
     servers_obj: json.Object
     if existing, has := root_obj["servers"]; has {
@@ -177,18 +176,8 @@ save_tokens :: proc(server_name: string, tokens: ^OAuth_Tokens) -> bool {
         take_key(&root_obj, "servers")
     }
     if servers_obj == nil do servers_obj = make(json.Object)
-    defer delete(servers_obj)
 
-    // A chave e o valor de um map NÃO são liberados por `delete(entry)`:
-    // `delete` num map só devolve a tabela. Cada entrada precisa destruir a
-    // própria chave e o próprio valor — era o que o leak detector acusava
-    // nas linhas seguintes (34 a 44 bytes por campo).
     entry := make(json.Object)
-    defer delete(entry)
-    defer for k, v in entry {
-        delete(k)
-        value_destroy(v)
-    }
     entry[strings.clone("access_token")] = json.String(strings.clone(tokens.access_token))
     if len(tokens.refresh_token) > 0 do entry[strings.clone("refresh_token")] = json.String(strings.clone(tokens.refresh_token))
     if len(tokens.token_type) > 0 do entry[strings.clone("token_type")] = json.String(strings.clone(tokens.token_type))
@@ -205,13 +194,15 @@ save_tokens :: proc(server_name: string, tokens: ^OAuth_Tokens) -> bool {
         value_destroy(previous)
         take_key(&servers_obj, server_name)
     }
-    // A chave nova do map é liberada só quando `servers_obj` for destruído;
-    // `delete(servers_obj)` sozinho não libera chaves nem valores.
+    // As posse da entrada e do mapa `servers` passa para `root_obj`; daqui em
+    // diante um único `value_destroy(root_obj)` libera tudo (inclusive os
+    // outros servidores preservados).
     servers_obj[strings.clone(server_name)] = json.Value(entry)
-
     root_obj[strings.clone("servers")] = json.Value(servers_obj)
 
     body, marshal_err := json.marshal(json.Value(root_obj))
+    // `root_obj` já é dono de `entry` e `servers_obj`.
+    defer value_destroy(json.Value(root_obj))
     if marshal_err != nil do return false
     defer delete(body)
 
@@ -261,7 +252,7 @@ take_key :: proc(obj: ^json.Object, key: string) {
 // `fallback_client_id`/`fallback_client_secret` vêm do `mcp.json`
 // (`oauth_client_id`/`oauth_client_secret`): servidores como o Figma remoto
 // não aceitam registro dinâmico e exigem um client pré-registrado.
-oauth_authorize :: proc(server_name: string, server_url: string, fallback_client_id: string = "", fallback_client_secret: string = "") -> (tokens: OAuth_Tokens, ok: bool) {
+oauth_authorize :: proc(server_name: string, server_url: string, fallback_client_id: string = "", fallback_client_secret: string = "", allocator := context.allocator) -> (tokens: OAuth_Tokens, ok: bool) {
     // 1) metadados do recurso: tenta o header do 401 primeiro.
     resource_metadata_url := ""
     probe, sent := http_request(Http_Request {
@@ -311,17 +302,27 @@ oauth_authorize :: proc(server_name: string, server_url: string, fallback_client
     defer auth_metadata_destroy(&meta)
 
     redirect_uri := fmt.tprintf("http://127.0.0.1:%d%s", oauth_callback_port(), OAUTH_CALLBACK_PATH)
-    scope := len(meta.scopes_supported) > 0 ? strings.join(meta.scopes_supported, " ") : ""
+    scope := ""
+    if len(meta.scopes_supported) > 0 {
+        buf := make([dynamic]byte)
+        for s, i in meta.scopes_supported {
+            if i > 0 do append(&buf, ' ')
+            for c in transmute([]byte)s do append(&buf, c)
+        }
+        // Transfere o buffer; `delete(scope)` libera o array.
+        scope = string(buf[:])
+    }
+    defer if len(scope) > 0 do delete(scope)
 
     // 3) cliente: reaproveita o salvo, registra um novo se preciso.
-    previous, had_previous := load_tokens(server_name)
+    previous, had_previous := load_tokens(server_name, allocator)
     client_id := ""
     client_secret := ""
     if had_previous {
         client_id = strings.clone(previous.client_id)
         client_secret = strings.clone(previous.client_secret)
     }
-    oauth_tokens_destroy(&previous)
+    oauth_tokens_destroy(&previous, allocator)
 
     if len(client_id) == 0 && len(fallback_client_id) > 0 {
         client_id = strings.clone(fallback_client_id)
@@ -394,7 +395,7 @@ oauth_authorize :: proc(server_name: string, server_url: string, fallback_client
     if mode == .Paste {
         code, got_code = authorize_by_paste(auth_url, state)
     } else if mode == .Device && len(meta.device_authorization_endpoint) > 0 {
-        device_tokens, have_tokens = authorize_by_device(&meta, scope, client_id, client_secret, server_url)
+        device_tokens, have_tokens = authorize_by_device(&meta, scope, client_id, client_secret, server_url, allocator)
         got_code = have_tokens
     } else {
         if mode == .Device {
@@ -424,7 +425,7 @@ oauth_authorize :: proc(server_name: string, server_url: string, fallback_client
             {"code", code},
             {"redirect_uri", redirect_uri},
             {"code_verifier", verifier},
-        }, client_id, client_secret, server_url)
+        }, client_id, client_secret, server_url, allocator)
         if !exchanged {
             fmt.println("[OAuth] falha ao trocar o código por token")
             return {}, false
@@ -432,10 +433,10 @@ oauth_authorize :: proc(server_name: string, server_url: string, fallback_client
         tokens = exchanged_tokens
     }
 
-    tokens.client_id = strings.clone(client_id)
-    if len(client_secret) > 0 do tokens.client_secret = strings.clone(client_secret)
-    tokens.token_endpoint = strings.clone(meta.token_endpoint)
-    tokens.resource = strings.clone(server_url)
+    tokens.client_id = strings.clone(client_id, allocator)
+    if len(client_secret) > 0 do tokens.client_secret = strings.clone(client_secret, allocator)
+    tokens.token_endpoint = strings.clone(meta.token_endpoint, allocator)
+    tokens.resource = strings.clone(server_url, allocator)
 
     if save_tokens(server_name, &tokens) {
         // Caminho real, não `~/.agnt`: com `AGNT_HOME` o arquivo vai para
@@ -448,7 +449,7 @@ oauth_authorize :: proc(server_name: string, server_url: string, fallback_client
 }
 
 // Renova o access token com o refresh token.
-oauth_refresh :: proc(server_name: string, tokens: ^OAuth_Tokens) -> bool {
+oauth_refresh :: proc(server_name: string, tokens: ^OAuth_Tokens, allocator := context.allocator) -> bool {
     if len(tokens.refresh_token) == 0 do return false
 
     token_endpoint := tokens.token_endpoint
@@ -460,20 +461,20 @@ oauth_refresh :: proc(server_name: string, tokens: ^OAuth_Tokens) -> bool {
     fresh, ok := token_request(token_endpoint, [][2]string{
         {"grant_type", "refresh_token"},
         {"refresh_token", tokens.refresh_token},
-    }, tokens.client_id, tokens.client_secret, tokens.resource)
+    }, tokens.client_id, tokens.client_secret, tokens.resource, allocator)
     if !ok {
         fmt.printf("[OAuth] refresh falhou para '%s'; refaça a autorização\n", server_name)
         return false
     }
 
     // Servidores podem não devolver novo refresh token: mantém o antigo.
-    if len(fresh.refresh_token) == 0 do fresh.refresh_token = strings.clone(tokens.refresh_token)
-    if len(fresh.client_id) == 0 do fresh.client_id = strings.clone(tokens.client_id)
-    if len(fresh.client_secret) == 0 do fresh.client_secret = strings.clone(tokens.client_secret)
-    if len(fresh.token_endpoint) == 0 do fresh.token_endpoint = strings.clone(tokens.token_endpoint)
-    if len(fresh.resource) == 0 do fresh.resource = strings.clone(tokens.resource)
+    if len(fresh.refresh_token) == 0 do fresh.refresh_token = strings.clone(tokens.refresh_token, allocator)
+    if len(fresh.client_id) == 0 do fresh.client_id = strings.clone(tokens.client_id, allocator)
+    if len(fresh.client_secret) == 0 do fresh.client_secret = strings.clone(tokens.client_secret, allocator)
+    if len(fresh.token_endpoint) == 0 do fresh.token_endpoint = strings.clone(tokens.token_endpoint, allocator)
+    if len(fresh.resource) == 0 do fresh.resource = strings.clone(tokens.resource, allocator)
 
-    oauth_tokens_destroy(tokens)
+    oauth_tokens_destroy(tokens, allocator)
     tokens^ = fresh
     if !save_tokens(server_name, tokens) {
         // Não invalida o token recém-obtido, mas o usuário precisa saber que
@@ -485,14 +486,14 @@ oauth_refresh :: proc(server_name: string, tokens: ^OAuth_Tokens) -> bool {
 }
 
 // Token válido, renovando se estiver perto de expirar (margem de 60 s).
-oauth_valid_access_token :: proc(server_name: string, tokens: ^OAuth_Tokens) -> bool {
+oauth_valid_access_token :: proc(server_name: string, tokens: ^OAuth_Tokens, allocator := context.allocator) -> bool {
     if len(tokens.access_token) == 0 {
         return false
     }
     if tokens.expires_at > 0 {
         remaining := tokens.expires_at - time.to_unix_seconds(time.now())
         if remaining < 60 {
-            return oauth_refresh(server_name, tokens)
+            return oauth_refresh(server_name, tokens, allocator)
         }
     }
     return true
@@ -584,6 +585,7 @@ authorize_by_device :: proc(
     client_id: string,
     client_secret: string,
     resource: string,
+    allocator := context.allocator,
 ) -> (tokens: OAuth_Tokens, ok: bool) {
     pairs := make([dynamic][2]string, context.temp_allocator)
     if len(client_id) > 0 do append(&pairs, [2]string{"client_id", client_id})
@@ -634,13 +636,13 @@ authorize_by_device :: proc(
         polled_tokens, polled := token_request(meta.token_endpoint, [][2]string{
             {"grant_type", "urn:ietf:params:oauth:grant-type:device_code"},
             {"device_code", auth.device_code},
-        }, client_id, client_secret, resource)
+        }, client_id, client_secret, resource, allocator)
 
         if polled && len(polled_tokens.access_token) > 0 {
             fmt.println("[OAuth] dispositivo autorizado.")
             return polled_tokens, true
         }
-        oauth_tokens_destroy(&polled_tokens)
+        oauth_tokens_destroy(&polled_tokens, allocator)
 
         // `token_request` devolve false tanto para `authorization_pending`
         // quanto para erro fatal. O corpo diz qual; sem reler o corpo, o único

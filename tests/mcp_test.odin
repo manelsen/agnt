@@ -4,6 +4,7 @@ import "core:testing"
 import "core:strings"
 import "core:fmt"
 import "core:encoding/json"
+import "core:mem"
 import "core:sync"
 
 import "core:os"
@@ -34,6 +35,7 @@ test_rpc_encode_notification_sem_id :: proc(t: ^testing.T) {
 @(test)
 test_rpc_decode_response :: proc(t: ^testing.T) {
     msg, ok := mcp.rpc_decode(`{"jsonrpc":"2.0","id":3,"result":{"protocolVersion":"2025-06-18","capabilities":{}}}`)
+    defer mcp.rpc_message_destroy(&msg)
     testing.expect(t, ok)
     testing.expect_value(t, msg.id.?, i64(3))
     testing.expect(t, msg.method == nil, "resposta não tem method")
@@ -51,6 +53,7 @@ test_rpc_decode_response :: proc(t: ^testing.T) {
 @(test)
 test_rpc_decode_error :: proc(t: ^testing.T) {
     msg, ok := mcp.rpc_decode(`{"jsonrpc":"2.0","id":4,"error":{"code":-32601,"message":"Method not found"}}`)
+    defer mcp.rpc_message_destroy(&msg)
     testing.expect(t, ok)
 
     err, has := msg.error.?
@@ -646,4 +649,64 @@ test_paste_falha_quando_nada_e_colado :: proc(t: ^testing.T) {
     code, ok := mcp.authorize_by_paste("https://exemplo/auth", "s", reader_vazio)
     defer if len(code) > 0 do delete(code)
     testing.expect(t, !ok)
+}
+
+// --- ownership de memória: MCP ---
+//
+// RFC 006 §3.6/§3.9: o decode e o destroy da mensagem JSON-RPC usam o MESMO
+// alocador, e `server_last_error`/`dead_reason` são cópias que o `Server`
+// libera no destroy. Os testes usam um tracking allocator explícito: um
+// `delete` no alocador errado aparece como memória não liberada (ou "bad
+// free") e um vazamento aparece em `current_memory_allocated`.
+
+@(test)
+test_mcp_rpc_message_destroy_usa_alocador_do_decode :: proc(t: ^testing.T) {
+    track: mem.Tracking_Allocator
+    mem.tracking_allocator_init(&track, context.allocator)
+    defer mem.tracking_allocator_destroy(&track)
+    alloc := mem.tracking_allocator(&track)
+
+    line := `{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"ok"}],"isError":false}}`
+    msg, decoded := mcp.rpc_decode(line, alloc)
+    testing.expect(t, decoded, "mensagem válida deveria decodificar")
+    if !decoded do return
+
+    // Sem o alocador explícito, o destroy libera com o alocador do contexto
+    // (outro heap) e o tracking acusa memória pendente.
+    mcp.rpc_message_destroy(&msg, alloc)
+
+    testing.expect_value(t, track.current_memory_allocated, i64(0))
+    testing.expect_value(t, len(track.allocation_map), 0)
+}
+
+@(test)
+test_mcp_last_error_e_dead_reason_sao_do_servidor :: proc(t: ^testing.T) {
+    track: mem.Tracking_Allocator
+    mem.tracking_allocator_init(&track, context.allocator)
+    defer mem.tracking_allocator_destroy(&track)
+    alloc := mem.tracking_allocator(&track)
+
+    orig := context.allocator
+    context.allocator = alloc
+    defer context.allocator = orig
+
+    s := new(mcp.Server)
+    s.allocator = alloc
+    s.last_error = strings.clone("erro transitório", alloc)
+    s.dead_reason = strings.clone("servidor morreu", alloc)
+
+    // `server_last_error` devolve cópia: liberar uma não invalida a outra.
+    first := mcp.server_last_error(s)
+    second := mcp.server_last_error(s)
+    testing.expect_value(t, first, "erro transitório")
+    testing.expect_value(t, second, "erro transitório")
+    delete(first, alloc)
+    testing.expect_value(t, second, "erro transitório")
+    delete(second, alloc)
+
+    // O destroy libera `last_error` e `dead_reason` com o alocador do Server.
+    mcp.server_destroy(s)
+
+    testing.expect_value(t, track.current_memory_allocated, i64(0))
+    testing.expect_value(t, len(track.allocation_map), 0)
 }

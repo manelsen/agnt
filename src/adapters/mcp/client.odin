@@ -18,6 +18,9 @@ server_call_tool :: proc(s: ^Server, tool_name: string, args_json: string) -> (t
     parsed: json.Value
     if json.unmarshal(transmute([]byte)args_json, &parsed) == nil {
         if _, is_obj := parsed.(json.Object); is_obj {
+            // O mapa vazio de fallback não vai mais ser usado: libera antes
+            // de adotar o objeto parseado.
+            delete(arg_object)
             arguments = parsed
         } else {
             value_destroy(parsed)
@@ -42,7 +45,7 @@ server_call_tool :: proc(s: ^Server, tool_name: string, args_json: string) -> (t
     }
 
     body, failed, has_text := extract_call_text(result)
-    value_destroy(result)
+    value_destroy(result, s.allocator)
     // `params["arguments"]` pode ser o `parsed` do modelo ou o objeto vazio.
     value_destroy(json.Value(params))
 
