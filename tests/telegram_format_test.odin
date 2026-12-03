@@ -76,3 +76,10 @@ test_telegram_html_negrito_e_italico_triplo :: proc(t: ^testing.T) {
     defer delete(out)
     testing.expect_value(t, out, "<b><i>x</i></b>")
 }
+
+@(test)
+test_telegram_html_fence_preserva_quebra :: proc(t: ^testing.T) {
+    out := channels.Markdown_To_Telegram_HTML("```\ncodigo\n```\ndepois")
+    defer delete(out)
+    testing.expect_value(t, out, "<pre>codigo</pre>\ndepois")
+}

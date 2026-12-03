@@ -156,8 +156,14 @@ render_markdown :: proc(md: string, b: ^strings.Builder, allocator := context.al
                     html_escape_into(b, md[content_start:content_end])
                     strings.write_string(b, "</pre>")
                     i = close + backtick_run(md, close)
+                    // A cerca de fechamento ocupa a linha inteira; preserva
+                    // a quebra que separa o bloco do próximo parágrafo.
+                    for i < len(md) && (md[i] == ' ' || md[i] == '\t') do i += 1
                     if i < len(md) && md[i] == '\r' do i += 1
-                    if i < len(md) && md[i] == '\n' do i += 1
+                    if i < len(md) && md[i] == '\n' {
+                        strings.write_byte(b, '\n')
+                        i += 1
+                    }
                     line_start = true
                     continue
                 }
