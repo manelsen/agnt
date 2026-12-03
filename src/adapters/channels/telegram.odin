@@ -176,19 +176,26 @@ telegram_poll :: proc(self: rawptr) -> (agnt_types.Message, bool) {
     s := cast(^Telegram_Channel)self
 
     // Ainda em espera por causa de uma falha recente?
-    if s.failures > 0 && time.diff(s.next_attempt_at, time.now()) > 0 {
+    // `time.diff(início, fim)` devolve fim-início: para esperar, o deadline
+    // precisa estar no futuro, então a ordem é `agora, deadline`.
+    if s.failures > 0 && time.diff(time.now(), s.next_attempt_at) > 0 {
         return {}, false
     }
 
     msg, ok := telegram_poll_once(s)
     if ok || len(msg.content) > 0 {
-        s.failures = 0
+        telegram_reset_backoff(s)
         return msg, ok
     }
 
     // Falha (ou nenhuma atualização): só conta como falha quando o poll deu
     // errado. `poll` normal vazio não deve gerar espera artificial.
     return msg, ok
+}
+
+telegram_reset_backoff :: proc(s: ^Telegram_Channel) {
+    s.failures = 0
+    s.next_attempt_at = {}
 }
 
 // Registra uma falha e calcula quando tentar de novo.
@@ -233,6 +240,8 @@ telegram_poll_once :: proc(s: ^Telegram_Channel) -> (agnt_types.Message, bool) {
     }
 
     if len(resp.body) == 0 {
+        // Resposta HTTP válida sem updates: o backoff cumpriu seu papel.
+        telegram_reset_backoff(s)
         return {}, false
     }
 
@@ -256,6 +265,7 @@ telegram_poll_once :: proc(s: ^Telegram_Channel) -> (agnt_types.Message, bool) {
     }
 
     if len(resp_data.result) == 0 {
+        telegram_reset_backoff(s)
         return {}, false
     }
 
