@@ -49,7 +49,7 @@ reader_loop :: proc(t: ^thread.Thread) {
         line: string
         had_line := false
         if idx := slice_index_byte(s.buffer[:], '\n'); idx >= 0 {
-            line = strings.clone(string(s.buffer[:idx]))
+            line = strings.clone(string(s.buffer[:idx]), s.allocator)
             remaining := len(s.buffer) - idx - 1
             if remaining > 0 do copy(s.buffer[:], s.buffer[idx + 1:])
             resize(&s.buffer, remaining)
@@ -78,49 +78,52 @@ reader_loop :: proc(t: ^thread.Thread) {
         }
 
         if len(strings.trim_space(line)) == 0 {
-            delete(line)
+            delete(line, s.allocator)
             continue
         }
 
         // A linha crua pertence a quem espera pela resposta (é lá que ela será
         // decodificada); aqui só inspecionamos `id`/`method`.
-        msg, decoded := rpc_decode(line)
+        msg, decoded := rpc_decode(line, s.allocator)
         if !decoded {
-            delete(line)
+            delete(line, s.allocator)
             continue
         }
 
         if m, is_request := msg.method.?; is_request {
             // Requisição do servidor (sampling/roots): recusa sem travar.
-            reply := rpc_encode_error(msg.id, .Method_NotFound, fmt.tprintf("método '%s' não suportado pelo cliente", m))
+            reply := rpc_encode_error(msg.id, .Method_NotFound, fmt.tprintf("método '%s' não suportado pelo cliente", m), s.allocator)
             write_raw(s, reply)
-            delete(reply)
-            rpc_message_destroy(&msg)
-            delete(line)
+            delete(reply, s.allocator)
+            rpc_message_destroy(&msg, s.allocator)
+            delete(line, s.allocator)
             continue
         }
 
         if id, has_id := msg.id.?; has_id {
+            // Publica a linha e acorda o waiter DENTRO do lock: assim o
+            // waiter só libera o `Pending` depois que a leitora terminou.
             sync.mutex_lock(&s.pending_lock)
             pending := s.pending[id] or_else nil
-            if pending != nil do delete_key(&s.pending, id)
+            if pending != nil {
+                delete_key(&s.pending, id)
+                pending.line = line
+                pending.ready = true
+                sync.sema_post(&pending.done)
+            }
             sync.mutex_unlock(&s.pending_lock)
 
-            rpc_message_destroy(&msg)
+            rpc_message_destroy(&msg, s.allocator)
 
             if pending == nil {
                 // Resposta atrasada de uma requisição já abandonada.
-                delete(line)
-                continue
+                delete(line, s.allocator)
             }
-
-            pending.line = line // posse transferida
-            sync.sema_post(&pending.done)
             continue
         }
 
         // Notificação do servidor: nada a fazer.
-        rpc_message_destroy(&msg)
-        delete(line)
+        rpc_message_destroy(&msg, s.allocator)
+        delete(line, s.allocator)
     }
 }

@@ -12,14 +12,16 @@ import "core:strings"
 server_start :: proc(name: string, command: []string) -> (s: ^Server, ok: bool) {
     if len(command) == 0 do return nil, false
 
-    s = new(Server)
-    s.name = strings.clone(name)
-    s.command = make([]string, len(command))
-    for c, i in command do s.command[i] = strings.clone(c)
+    allocator := context.allocator
+    s = new(Server, allocator)
+    s.allocator = allocator
+    s.name = strings.clone(name, allocator)
+    s.command = make([]string, len(command), allocator)
+    for c, i in command do s.command[i] = strings.clone(c, allocator)
     s.transport = .Stdio
-    s.tools = make([dynamic]Remote_Tool)
-    s.buffer = make([dynamic]byte)
-    s.pending = make(map[i64]^Pending)
+    s.tools = make([dynamic]Remote_Tool, allocator)
+    s.buffer = make([dynamic]byte, allocator)
+    s.pending = make(map[i64]^Pending, allocator)
     s.next_id = 1
 
     // O processo já nasce apontando para `s`: a thread leitora recebe `s` e
@@ -32,7 +34,9 @@ server_start :: proc(name: string, command: []string) -> (s: ^Server, ok: bool) 
 
     s.alive = true
     if !server_initialize(s) {
-        server_stop(s)
+        // O handshake pode ter deixado thread leitora, pipes e processo vivos:
+        // `server_destroy` é o dono único do ciclo de vida.
+        server_destroy(s)
         return nil, false
     }
     return s, true
@@ -119,28 +123,29 @@ server_stop :: proc(s: ^Server) {
 }
 server_destroy :: proc(s: ^Server) {
     if s == nil do return
+    allocator := s.allocator
     server_stop(s)
-    delete(s.name)
+    delete(s.name, allocator)
     delete(s.buffer)
-    if len(s.url) > 0 do delete(s.url)
-    oauth_tokens_destroy(&s.oauth_tokens)
-    if len(s.session_id) > 0 do delete(s.session_id)
-    if len(s.bearer) > 0 do delete(s.bearer)
-    if len(s.oauth_client_id) > 0 do delete(s.oauth_client_id)
-    if len(s.oauth_client_secret) > 0 do delete(s.oauth_client_secret)
+    if len(s.url) > 0 do delete(s.url, allocator)
+    oauth_tokens_destroy(&s.oauth_tokens, allocator)
+    if len(s.session_id) > 0 do delete(s.session_id, allocator)
+    if len(s.bearer) > 0 do delete(s.bearer, allocator)
+    if len(s.oauth_client_id) > 0 do delete(s.oauth_client_id, allocator)
+    if len(s.oauth_client_secret) > 0 do delete(s.oauth_client_secret, allocator)
     for t in s.tools {
-        delete(t.name)
-        delete(t.description)
-        delete(t.schema_json)
+        delete(t.name, allocator)
+        delete(t.description, allocator)
+        delete(t.schema_json, allocator)
     }
-    for c in s.command do delete(c)
-    delete(s.command)
+    for c in s.command do delete(c, allocator)
+    delete(s.command, allocator)
     delete(s.tools)
-    if len(s.last_error) > 0 do delete(s.last_error)
-    // `dead_reason` NÃO é liberada: ver a nota em `mark_dead`.
+    if len(s.last_error) > 0 do delete(s.last_error, allocator)
+    if len(s.dead_reason) > 0 do delete(s.dead_reason, allocator)
     for _, pending in s.pending {
-        if len(pending.line) > 0 do delete(pending.line)
+        if len(pending.line) > 0 do delete(pending.line, allocator)
     }
     delete(s.pending)
-    free(s)
+    free(s, allocator)
 }

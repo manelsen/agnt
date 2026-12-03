@@ -42,12 +42,13 @@ mcp_prefixed_name :: proc(server: string, tool: string, allocator := context.all
 mcp_tool_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_Result {
     data := cast(^MCP_Tool_Data)self
     if data == nil || data.server == nil {
-        return {false, "", "Servidor MCP indisponível."}
+        return {false, "", strings.clone("Servidor MCP indisponível.")}
     }
 
     text, is_error, ok := mcp.server_call_tool(data.server, data.remote_name, args_json)
     if !ok {
         reason := mcp.server_last_error(data.server)
+        defer if len(reason) > 0 do delete(reason)
         if len(reason) == 0 do reason = "sem resposta do servidor"
         msg := fmt.aprintf("Falha ao chamar '%s' no servidor MCP '%s': %s", data.remote_name, data.server.name, reason)
         return {false, "", msg}
@@ -56,7 +57,10 @@ mcp_tool_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_Result
     // `isError` é o modelo podendo ler o erro e se corrigir, não uma falha
     // de transporte: devolve como saída normal para não abortar o turno.
     if is_error {
-        return {false, text, text}
+        // Exclusividade do contrato: só `error` carrega a alocação; repetir o
+        // mesmo texto em `output` faria o chamador liberar o mesmo ponteiro
+        // duas vezes.
+        return {false, "", text}
     }
     return {true, text, ""}
 }
@@ -81,18 +85,39 @@ make_mcp_tools :: proc(servers: []^mcp.Server, configs: []mcp.Server_Config) -> 
 
             data := new(MCP_Tool_Data)
             data.server = server
-            data.remote_name = remote.name
+            data.remote_name = strings.clone(remote.name)
             prefixed := mcp_prefixed_name(server.name, remote.name)
 
+            // Cópias: `mcp_refresh_tools` pode liberar o catálogo antigo sem
+            // invalidar as tools já montadas.
             append(&tools, agnt_ports.Tool {
                 data = data,
                 name = prefixed,
-                description = remote.description,
-                parameters_json = remote.schema_json,
+                description = strings.clone(remote.description),
+                parameters_json = strings.clone(remote.schema_json),
                 execute = mcp_tool_exec,
             })
         }
     }
 
     return tools
+}
+
+// Libera tudo que `make_mcp_tools` alocou: strings da tool, nome remoto e o
+// `data` compartilhado por nenhuma outra tool (cada tool tem o seu).
+destroy_mcp_tools :: proc(tools: ^[dynamic]agnt_ports.Tool) {
+    if tools == nil do return
+    for &tool in tools^ {
+        delete(tool.name)
+        delete(tool.description)
+        delete(tool.parameters_json)
+        if tool.data != nil {
+            data := cast(^MCP_Tool_Data)tool.data
+            if len(data.remote_name) > 0 do delete(data.remote_name)
+            free(data)
+        }
+        tool = {}
+    }
+    delete(tools^)
+    tools^ = nil
 }

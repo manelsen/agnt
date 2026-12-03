@@ -1,5 +1,6 @@
 package mcp
 
+import "core:mem"
 import "core:os"
 import "core:sync"
 import "core:thread"
@@ -39,12 +40,17 @@ Transport :: enum {
 // Uma requisição em voo: quem chamou espera neste semáforo a thread leitora
 // depositar a resposta correspondente ao `id`.
 Pending :: struct {
-    done:  sync.Sema,
     line:  string, // linha JSON-RPC crua (dono: quem espera)
+    ready: bool,   // leitora publicou a linha e sinalizou, sob `pending_lock`
+    done:  sync.Sema,
 }
 
 // Servidor MCP conectado (stdio ou Streamable HTTP).
 Server :: struct {
+    // Alocador de tudo que o `Server` possui: nome, comando, catálogo, linha
+    // entregue ao waiter e tokens OAuth. Precisa ser thread-safe porque a
+    // leitora e o waiter compartilham a linha.
+    allocator: mem.Allocator,
     name:      string,
     transport: Transport,
 
@@ -97,6 +103,10 @@ Server :: struct {
     oauth_client_secret: string,
     authorize_attempted: bool, // evita abrir o navegador em laço
     oauth_tokens:        OAuth_Tokens,
+    // Serializa leitura/renovação dos tokens (tools MCP rodam em paralelo).
+    oauth_lock:          sync.Mutex,
+    // Serializa a autorização interativa (uma por servidor).
+    authorize_lock:      sync.Mutex,
 
     next_id:   i64,
     tools:     [dynamic]Remote_Tool,

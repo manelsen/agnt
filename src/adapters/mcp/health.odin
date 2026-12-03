@@ -12,8 +12,8 @@ import "core:strings"
 @(private)
 set_error :: proc(s: ^Server, msg: string) {
     sync.mutex_lock(&s.error_lock)
-    if len(s.last_error) > 0 do delete(s.last_error)
-    s.last_error = strings.clone(msg)
+    if len(s.last_error) > 0 do delete(s.last_error, s.allocator)
+    s.last_error = strings.clone(msg, s.allocator)
     sync.mutex_unlock(&s.error_lock)
 }
 // Compat com o nome antigo.
@@ -26,7 +26,7 @@ server_last_error :: proc(s: ^Server) -> string {
     if s == nil do return ""
     sync.mutex_lock(&s.error_lock)
     defer sync.mutex_unlock(&s.error_lock)
-    return len(s.last_error) > 0 ? strings.clone(s.last_error) : ""
+    return len(s.last_error) > 0 ? strings.clone(s.last_error, s.allocator) : ""
 }
 
 // Quanto tempo o leitor dorme antes de reavaliar `reader_stop`.

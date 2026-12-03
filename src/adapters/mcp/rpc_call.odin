@@ -23,12 +23,9 @@ slice_index_byte :: proc(data: []byte, needle: byte) -> int {
 @(private)
 mark_dead :: proc(s: ^Server, reason: string) {
     sync.mutex_lock(&s.error_lock)
-    // Não clonar: `mark_dead` roda na THREAD LEITORA e `server_destroy` na
-    // principal. Cada thread tem o seu heap no runtime do Odin, então uma
-    // string alocada na leitora e liberada na principal é "bad free" — era
-    // exatamente o que o leak detector acusava nas 3 suítes de morte de
-    // servidor. Os dois chamadores passam literal, cuja vida é estática.
-    if len(s.dead_reason) == 0 do s.dead_reason = reason
+    // O motivo é clonado com o alocador do Server (thread-safe): a leitora
+    // aloca e a thread principal libera no destroy.
+    if len(s.dead_reason) == 0 do s.dead_reason = strings.clone(reason, s.allocator)
     s.dead = true
     s.alive = false
     sync.mutex_unlock(&s.error_lock)
@@ -90,12 +87,12 @@ server_request :: proc(s: ^Server, method: string, params: Maybe(json.Value)) ->
 
     // stdio: registra o pendente ANTES de escrever; a resposta pode chegar
     // antes de voltarmos da escrita.
-    pending := new(Pending)
-    defer free(pending)
+    pending := new(Pending, s.allocator)
 
     sync.mutex_lock(&s.pending_lock)
     if s.dead {
         sync.mutex_unlock(&s.pending_lock)
+        free(pending, s.allocator)
         return nil, false
     }
     s.pending[id] = pending
@@ -105,23 +102,49 @@ server_request :: proc(s: ^Server, method: string, params: Maybe(json.Value)) ->
         sync.mutex_lock(&s.pending_lock)
         delete_key(&s.pending, id)
         sync.mutex_unlock(&s.pending_lock)
+        free(pending, s.allocator)
         return nil, false
     }
 
     if !sync.sema_wait_with_timeout(&pending.done, REQUEST_TIMEOUT) {
+        // O timeout pode competir com a entrega: a leitora marca `ready` e
+        // faz `sema_post` DENTRO do lock. Tomar o lock aqui garante que ela
+        // terminou antes de qualquer leitura ou free.
         sync.mutex_lock(&s.pending_lock)
-        delete_key(&s.pending, id)
+        ready := pending.ready
+        if !ready do delete_key(&s.pending, id)
+        response_line := pending.line
         sync.mutex_unlock(&s.pending_lock)
-        set_error(s, "tempo esgotado esperando resposta do servidor MCP")
-        return nil, false
+
+        free(pending, s.allocator)
+        if !ready {
+            if len(response_line) > 0 do delete(response_line, s.allocator)
+            set_error(s, "tempo esgotado esperando resposta do servidor MCP")
+            return nil, false
+        }
+        // A resposta chegou no limite: entrega normal.
+        return decode_line(s, response_line)
     }
 
-    // Servidor morreu: acorda sem linha.
-    if len(pending.line) == 0 {
+    response_line := pending.line
+    // O `sema_post` acontece dentro do lock; adquirir e soltar aqui espera a
+    // leitora sair dele. Depois disso ela não toca mais no `Pending`.
+    sync.mutex_lock(&s.pending_lock)
+    sync.mutex_unlock(&s.pending_lock)
+    free(pending, s.allocator)
+    return decode_line(s, response_line)
+}
+// Decodifica a linha entregue pela leitora e libera a posse com o alocador do
+// Server em TODOS os caminhos. Linha vazia é o sinal de servidor morto.
+@(private="file")
+decode_line :: proc(s: ^Server, line: string) -> (result: json.Value, ok: bool) {
+    defer if len(line) > 0 do delete(line, s.allocator)
+
+    if len(line) == 0 {
         sync.mutex_lock(&s.error_lock)
-        reason := len(s.dead_reason) > 0 ? strings.clone(s.dead_reason) : ""
+        reason := len(s.dead_reason) > 0 ? strings.clone(s.dead_reason, s.allocator) : ""
         sync.mutex_unlock(&s.error_lock)
-        defer if len(reason) > 0 do delete(reason)
+        defer if len(reason) > 0 do delete(reason, s.allocator)
         if len(reason) > 0 {
             set_error(s, reason)
         } else {
@@ -130,12 +153,7 @@ server_request :: proc(s: ^Server, method: string, params: Maybe(json.Value)) ->
         return nil, false
     }
 
-    // A posse da linha continua com o `Pending`: é ele que a libera em
-    // `server_destroy` se esta requisição morrer no meio. Liberar aqui também
-    // seria double free — o `Pending` ainda referencia o buffer.
-    response_line := pending.line
-
-    msg, decoded := rpc_decode(response_line)
+    msg, decoded := rpc_decode(line, s.allocator)
     if !decoded {
         set_error(s, "resposta inválida do servidor MCP")
         return nil, false
@@ -147,14 +165,14 @@ server_request :: proc(s: ^Server, method: string, params: Maybe(json.Value)) ->
 finish_response :: proc(s: ^Server, msg: ^RPC_Message) -> (result: json.Value, ok: bool) {
     if err_value, has_error := msg.error.?; has_error {
         set_error(s, fmt.tprintf("erro do servidor: %s (código %d)", err_value.message, err_value.code))
-        rpc_message_destroy(msg)
+        rpc_message_destroy(msg, s.allocator)
         return nil, false
     }
 
     result, _ = msg.result.?
     // `msg` deixa de ser dono do resultado a partir daqui.
     msg.result = nil
-    rpc_message_destroy(msg)
+    rpc_message_destroy(msg, s.allocator)
     return result, true
 }
 // Envia uma notificação (sem `id`), por qualquer transporte.
