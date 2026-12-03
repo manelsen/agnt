@@ -21,9 +21,9 @@ fechar essa lacuna está no fim.
 
 | | antes | depois |
 |---|---|---|
-| rede no shell | sempre a do host | cortada; `network: true` sob pedido |
-| escrita | toda a `$HOME` | só o workspace |
-| leitura | todo o filesystem | `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/etc` (ro) + estado (ro) |
+| rede no shell | sempre a do host | cortada; `network: true` só com `AGNT_SHELL_NETWORK=1` |
+| escrita | toda a `$HOME` | só o workspace; `memory.db`/`telegram_offset` ficam ro |
+| leitura | todo o filesystem | `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/etc` (ro) + estado (ro); `/tmp` é tmpfs privado |
 | config do agente | gravável pelo shell | `/agnt` somente leitura |
 | órfão do sandbox | possível | `--die-with-parent` |
 | sem `bwrap` | rodava sem isolamento, em silêncio | **recusa o comando** com instrução |
@@ -105,7 +105,7 @@ Sem `--share-net`: rede cortada. E o comando chegou ao `--` sem interpolação �
    `bwrap` falhar com erro obscuro. A lista é filtrada por `os.exists`, com
    teste.
 
-## Testes (12 novos em `tests/sandbox_test.odin`)
+## Testes (13 novos em `tests/sandbox_test.odin`)
 
 | Teste | Garante |
 |---|---|
@@ -113,7 +113,8 @@ Sem `--share-net`: rede cortada. E o comando chegou ao `--` sem interpolação �
 | `test_sandbox_mode_le_os_tres_valores` | `off`/`required`/`auto` |
 | `test_sandbox_mode_valor_lixo_cai_em_auto` | typo não desliga o sandbox em silêncio |
 | `test_sandbox_argv_corta_rede_por_padrao` | `--unshare-all` sim, `--share-net` não |
-| `test_sandbox_argv_rede_sob_pedido` | `network: true` → `--share-net` |
+| `test_sandbox_argv_rede_sob_pedido` | `network: true` → `--share-net`; `/run/systemd/resolve` quando existe |
+| `test_sandbox_argv_tmp_privado_e_estado_do_workspace_ro` | `/tmp` privado e estado do workspace ro |
 | `test_sandbox_argv_monta_workspace_rw_e_estado_ro` | bind rw só no workspace; `/agnt` ro; `HOME=/workspace`; comando depois de `--` |
 | `test_sandbox_argv_nao_monta_diretorio_inexistente` | filtro por existência |
 | `test_sandbox_argv_omite_estado_quando_dentro_do_workspace` | sem bind conflitante |
@@ -139,8 +140,8 @@ touch /workspace/prova.txt              # dentro de um run_shell_command
 # 4. rede cortada (deve falhar com DNS)
 curl -sS https://api.github.com        # dentro de um run_shell_command
 
-# 5. rede sob pedido
-                                      # mesma chamada com "network": true → 200
+# 5. rede sob pedido (boot com AGNT_SHELL_NETWORK=1)
+                                      # "network": true → 200
 
 # 6. $HOME real não é visível
 ls ~/.ssh                              # deve dar "No such file or directory"

@@ -116,6 +116,37 @@ test_web_fetch_libera_em_erro :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(track.bad_free_array), 0)
 }
 
+// `web_fetch` roda `curl` no host, fora do bwrap. `file://` leria arquivos
+// do host; a validação de esquema tem que recusar antes de executar o curl.
+@(test)
+test_web_fetch_rejeita_esquema_fora_de_http :: proc(t: ^testing.T) {
+	data := tools.Web_Tool_Data{ workspace_path = "/tmp/agnt_web_fetch_esquema" }
+	res := tools.web_fetch_exec(&data, `{"url":"file:///etc/hostname"}`)
+	testing.expect(t, !res.success)
+	testing.expect(t, strings.contains(res.error, "http:// ou https://"))
+	agnt_ports.tool_result_destroy(&res)
+}
+
+@(test)
+test_web_fetch_rejeita_host_local_e_privado :: proc(t: ^testing.T) {
+	data := tools.Web_Tool_Data{ workspace_path = "/tmp/agnt_web_fetch_ssrf" }
+	urls := [?]string{
+		`http://localhost/`,
+		`http://127.0.0.1/`,
+		`http://192.168.0.1/`,
+		`http://169.254.169.254/latest/meta-data/`,
+		`http://[::1]/`,
+	}
+	for url in urls {
+		args := fmt.aprintf(`{{"url":%q}}`, url)
+		res := tools.web_fetch_exec(&data, args)
+		delete(args)
+		testing.expectf(t, !res.success, "deveria recusar %s", url)
+		testing.expect(t, strings.contains(res.error, "local/privada"))
+		agnt_ports.tool_result_destroy(&res)
+	}
+}
+
 // --- Ownership do web_search em erro ---
 //
 // O caminho de erro da busca já libera `stdout`/`stderr`, mas as strings
