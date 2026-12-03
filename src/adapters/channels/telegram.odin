@@ -87,16 +87,8 @@ telegram_send_message_destroy :: proc(r: ^SendMessage_Response) {
 
 // Auxiliar para escapar strings JSON mantendo UTF-8 (emojis/acentos) brutos
 
-// Envia um pedaço de texto (já sem risco de estourar o limite do Telegram).
-telegram_post :: proc(s: ^Telegram_Channel, url: string, text: string) -> bool {
-    escaped_text := agnt_util.json_escape(text)
-    defer delete(escaped_text)
-
-    // Sem parse_mode: Markdown do Telegram quebra com texto comum
-    // (ex: "_" ou "*" soltos) e a mensagem inteira é rejeitada.
-    payload := fmt.aprintf(`{{"chat_id": %d, "text": "%s"}}`, s.chat_id, escaped_text)
-    defer delete(payload)
-
+@(private)
+telegram_post_payload :: proc(s: ^Telegram_Channel, url: string, payload: string) -> (ok: bool, status: int) {
     // O corpo vai em memória. Antes era arquivo temporário porque `curl` só
     // lia corpo de arquivo — e passar o JSON por argv estourava o E2BIG em
     // mensagens longas.
@@ -111,15 +103,16 @@ telegram_post :: proc(s: ^Telegram_Channel, url: string, text: string) -> bool {
 
     if http_err != .None {
         fmt.printf("[Telegram Error] Falha de rede no sendMessage: %v\n", http_err)
-        return false
+        return false, 0
     }
 
+    status = resp.status
     if resp.status >= 400 {
         fmt.printf("[Telegram Error] sendMessage falhou com HTTP %d\n", resp.status)
         if len(resp.body) > 0 {
             fmt.printf("Corpo: %s\n", string(resp.body))
         }
-        return false
+        return false, status
     }
 
     resp_data: SendMessage_Response
@@ -128,12 +121,43 @@ telegram_post :: proc(s: ^Telegram_Channel, url: string, text: string) -> bool {
     if unmarshal_err == nil {
         if resp_data.ok {
             fmt.printf("[Telegram API] Mensagem #%d enviada com sucesso.\n", resp_data.result.message_id)
-            return true
+            return true, status
         }
         fmt.printf("[Telegram API Error] %s\n", resp_data.description)
-        return false
+        return false, status
     }
-    return false
+    return false, status
+}
+
+// Envia um pedaço. `html` é o resultado de `Markdown_To_Telegram_HTML`;
+// `raw` é o Markdown original e serve de fallback literal se o Telegram
+// recusar as entidades HTML com 400.
+telegram_post :: proc(s: ^Telegram_Channel, url, raw, html: string) -> bool {
+    escaped_html := agnt_util.json_escape(html)
+    defer delete(escaped_html)
+    payload := fmt.aprintf(`{{"chat_id": %d, "text": "%s", "parse_mode": "HTML"}}`, s.chat_id, escaped_html)
+    defer delete(payload)
+
+    ok, status := telegram_post_payload(s, url, payload)
+    if ok do return true
+    if status != 400 do return false
+
+    // Fallback estrito: se o parser HTML recusar, manda o texto cru sem
+    // parse_mode. Perder formatação é melhor que perder a resposta.
+    fmt.println("[Telegram] HTML recusado; reenviando como texto puro.")
+    escaped_raw := agnt_util.json_escape(raw)
+    defer delete(escaped_raw)
+    plain := fmt.aprintf(`{{"chat_id": %d, "text": "%s"}}`, s.chat_id, escaped_raw)
+    defer delete(plain)
+    plain_ok, _ := telegram_post_payload(s, url, plain)
+    return plain_ok
+}
+
+@(private)
+telegram_send_chunk :: proc(s: ^Telegram_Channel, url, raw: string) -> bool {
+    html := Markdown_To_Telegram_HTML(raw)
+    defer delete(html)
+    return telegram_post(s, url, raw, html)
 }
 
 telegram_send :: proc(self: rawptr, msg: agnt_types.Message) -> bool {
@@ -162,12 +186,18 @@ telegram_send :: proc(self: rawptr, msg: agnt_types.Message) -> bool {
                 break
             }
         }
-        if !telegram_post(s, url, content[:cut]) do ok = false
+        if cut < len(content) {
+            // Não corte uma sequência UTF-8 no meio; o Telegram recusa o
+            // texto e o fallback perderia a mensagem inteira.
+            for cut > 0 && (content[cut] & 0xC0) == 0x80 do cut -= 1
+            if cut == 0 do cut = limit
+        }
+        if !telegram_send_chunk(s, url, content[:cut]) do ok = false
         content = content[cut:]
         first = false
     }
     if len(content) > 0 || first {
-        if !telegram_post(s, url, content) do ok = false
+        if !telegram_send_chunk(s, url, content) do ok = false
     }
     return ok
 }
