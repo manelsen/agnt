@@ -1,5 +1,11 @@
 # Verificação do nome no certificado TLS
 
+> **Nota (2026-12):** a implementação migrou do OpenSSL `dlopen` para mbedTLS
+> 3.x linkado estaticamente. A checagem equivalente é
+> `mbedtls_ssl_set_hostname`, que faz SNI e valida SAN/CN. O experimento abaixo
+> registra a medição original com OpenSSL e continua sendo a referência do
+> comportamento esperado.
+
 Documento de medição. Tudo aqui foi **executado** — e a partir desta rodada,
 **em Odin**, com o código real de `src/agnt_util/http_client.odin`. Data: 2026-11-28.
 

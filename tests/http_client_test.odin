@@ -711,22 +711,16 @@ test_http_streaming_nao_acumula :: proc(t: ^testing.T) {
 
 // --- verificação de NOME no certificado (regressão de segurança) ---
 //
-// O defeito: `SSL_VERIFY_PEER` só confere a ASSINATURA e a validade. Sem
-// `X509_VERIFY_PARAM_set1_host`, qualquer certificado emitido por uma CA
-// confiável vale para qualquer domínio — um proxy com CA corporativa
-// intercepta tudo e o cliente não reclama. Foi provado fora da suíte: com um
-// certificado emitido para `wrong.example` servido em `localhost`, o
-// `verify_result` voltava 0 e o corpo era lido.
-//
-// Este teste cobre a PRÉ-CONDIÇÃO, não o efeito: confirma que a biblioteca
-// resolveu os dois símbolos sem os quais a verificação de nome não existe.
-// Sem eles `tls_load()` falha e `https` fica indisponível — falha fechada.
-// O efeito (recusar certificado de outro domínio) está medido em
-// docs/tls-nome-do-certificado.md.
+// No mbedTLS, `mbedtls_ssl_set_hostname` faz SNI e exige SAN/CN compatível na
+// validação; errar isso aceitaria certificado de outro domínio. O teste cobre
+// a pré-condição: TLS linkado e CA embutida presente. O efeito (recusar nome
+// errado) foi medido contra `wrong.host.badssl.com` fora da suíte.
 @(test)
-test_tls_carrega_simbolos_de_verificacao_de_nome :: proc(t: ^testing.T) {
+test_tls_configurado_para_verificar_nome :: proc(t: ^testing.T) {
     if !agnt_util.tls_available() do return
 
     testing.expect(t, agnt_util.tls_name_check_ready(),
-        "SSL_get0_param/set1_host ausentes: nenhum certificado seria recusado por nome")
+        "verificação de hostname do mbedTLS não está ativa")
+    testing.expect(t, len(agnt_util.CA_BUNDLE) > 0,
+        "CA bundle embutido ausente: HTTPS falharia em máquina limpa")
 }

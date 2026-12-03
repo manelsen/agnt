@@ -3,7 +3,7 @@ package agnt_core
 import "core:c"
 
 // Bindings minimalistas para libsqlite3
-foreign import sqlite3 "system:sqlite3"
+foreign import sqlite3 "../../build/libsqlite3.a"
 
 // Tipos básicos do SQLite
 sqlite3_ptr :: rawptr

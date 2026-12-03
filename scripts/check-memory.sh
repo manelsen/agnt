@@ -8,6 +8,11 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
+if [ ! -f build/libagnt_tls.a ] || [ ! -f build/libsqlite3.a ]; then
+	echo "[gate] construindo dependências C vendorizadas..." >&2
+	./scripts/build-deps.sh glibc
+fi
+
 odin check src -vet -strict-style
 odin test tests
 odin test tests -sanitize:address \
