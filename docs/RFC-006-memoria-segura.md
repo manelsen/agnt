@@ -803,9 +803,11 @@ que todas usem os mesmos helpers.
 - [x] P0/P1 tools, delegação e memória.
 - [x] P1 MCP stdio, OAuth e catálogo.
 - [x] P1 agente, agenda, Telegram e SSE.
-- [x] Integração: suíte completa (252 testes), `-vet -strict-style` e ASan (24 testes do gate).
+- [x] Integração: suíte completa (253 testes), `-vet -strict-style` e ASan (25 testes do gate).
 
-Gate de 2026-12-02: `scripts/check-memory.sh` verde. O leak detector ainda
+Gate de 2026-12-02: `scripts/check-memory.sh` verde. `Server` usa
+`runtime.heap_allocator()` para buffers que cruzam threads; o tracking allocator
+do `odin test` não é thread-safe. O leak detector ainda
 mostra três WARN: o teste que documenta bad free entre threads (intencional),
 buffers de OAuth por autorização (70 B) e a chave do cofre em cache global
 (32 B). Nenhum é bad free nem cresce por turno; o gate ASan cobre os caminhos
