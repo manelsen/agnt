@@ -953,3 +953,17 @@ test_oauth_dois_refreshes :: proc(t: ^testing.T) {
 
     for i in 0..<N do delete(ctxs[i].token, heap)
 }
+
+@(test)
+test_mcp_server_usa_heap_para_estado_cross_thread :: proc(t: ^testing.T) {
+    // O leitor do stdio e os waiters tocam o estado do Server em threads
+    // diferentes. O `context.allocator` do teste é um tracking allocator (não
+    // thread-safe); o Server precisa registrar o heap.
+    server, ok := mcp.server_start("fake", FAKE_CMD)
+    testing.expect(t, ok, "servidor falso deveria subir")
+    if !ok do return
+    defer mcp.server_destroy(server)
+
+    testing.expect(t, server.allocator.procedure == runtime.heap_allocator().procedure,
+        "Server deve usar heap para buffers que cruzam threads")
+}
