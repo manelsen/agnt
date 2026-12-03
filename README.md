@@ -136,7 +136,8 @@ As ferramentas aparecem para o modelo com o prefixo `mcp__<servidor>__<tool>`
   oficial, Google). O Figma desktop, em `http://127.0.0.1:3845/mcp`, não exige
   auth e funciona sem nenhuma configuração extra.
 - **HTTP em processo:** as chamadas usam o cliente HTTP/1.1 próprio (TLS via
-  `dlopen` de `libssl`, com verificação estrita de hostname), sem subprocesso externo.
+  mbedTLS estático, com CA embutida e verificação estrita de hostname), sem
+  subprocesso externo.
 
 | Ecossistema | Transporte | Opção |
 | --- | --- | --- |

@@ -2,7 +2,7 @@ package agnt_util
 
 // Utilitários sem estado do cliente HTTP: conversão de inteiro e resolução de
 // `Location` relativo. (`c_int` fica em http_conn.odin: só o transporte fala
-// com a libssl.)
+// com o TLS.)
 
 import "core:strings"
 

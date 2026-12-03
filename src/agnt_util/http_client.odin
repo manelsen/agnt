@@ -47,7 +47,7 @@ Http_Error :: enum {
 	None,
 	Bad_Url,
 	Unsupported_Scheme, // ex.: ftp://
-	Tls_Unavailable,    // libssl ausente e a URL é https
+	Tls_Unavailable,    // TLS não linkado e a URL é https
 	Dns,                // não resolveu o host
 	Connect,            // recusado, sem rota, timeout de conexão
 	Tls_Handshake,      // certificado, protocolo, hostname

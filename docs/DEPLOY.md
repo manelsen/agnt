@@ -159,7 +159,7 @@ Não há como rodar dois agentes no mesmo workspace com segurança: o
 
 | Item | Situação |
 |---|---|
-| `libsqlite3.so` | dependência dinâmica do sistema — imagem `scratch`/`distroless` não roda sem ela |
+| SQLite/mbedTLS | vendorizados; `build/agnt-static` é estático e não depende de `libsqlite3`/`libssl` |
 | `curl` | obrigatório em runtime (provider, Telegram, web, MCP HTTP, OAuth) |
 | `python3` | só para `run_python_script` (degrada com erro claro se faltar) |
 | `systemd --user` | `agnt service install` assume Linux com systemd |
@@ -272,10 +272,10 @@ Arquivos novos:
   `Transfer-Encoding: chunked`, redirects e limites de tamanho.
 - `src/agnt_util/http_url.odin` — parser de URL (recusa credenciais embutidas,
   esquemas que não sejam http/https, portas inválidas).
-- `src/agnt_util/tls.odin` — TLS via `dlopen` de `libssl`. **Não** é `foreign
-  import`: o binário continua compilando sem headers de OpenSSL e roda em
-  máquina sem OpenSSL (só `https` deixa de funcionar, com mensagem clara).
-  `ldd agnt` não mostra `libssl` — confirmado.
+- `src/agnt_util/tls.odin` — TLS via mbedTLS 3.x, linkado estaticamente. A
+  ponte em C fica em `vendor/tls/tls_mbedtls.c`; a CA é embutida no binário.
+  O build estático (`scripts/build-static.sh`) não mostra `libssl` nem
+  `libsqlite3` no `ldd`, e não depende da glibc do alvo.
 
 ### Verificação
 

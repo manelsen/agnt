@@ -2,7 +2,7 @@ package agnt_core
 
 import "core:c"
 
-// Bindings minimalistas para libsqlite3
+// Bindings minimalistas para o SQLite vendorizado
 foreign import sqlite3 "../../build/libsqlite3.a"
 
 // Tipos básicos do SQLite
