@@ -10,6 +10,32 @@ Memory_DB :: struct {
     path:   string,
 }
 
+// Resultado de recall com dono. `delete` no array não libera as strings de
+// cada entrada; use `memory_entries_destroy`.
+Memory_Entries :: struct {
+    items: [dynamic]Memory_Entry,
+}
+
+memory_entries_destroy :: proc(entries: ^Memory_Entries, allocator := context.allocator) {
+    for entry in entries.items {
+        if len(entry.key) > 0 do delete(entry.key, allocator)
+        if len(entry.content) > 0 do delete(entry.content, allocator)
+    }
+    delete(entries.items)
+    entries^ = {}
+}
+
+// Resultado de trace com dono. Cada relação é uma alocação própria.
+Relation_List :: struct {
+    items: [dynamic]string,
+}
+
+relations_destroy :: proc(relations: ^Relation_List, allocator := context.allocator) {
+    for relation in relations.items do delete(relation, allocator)
+    delete(relations.items)
+    relations^ = {}
+}
+
 memory_db_init :: proc(workspace_path: string) -> (^Memory_DB, bool) {
     db_path, _ := filepath.join({workspace_path, "memory.db"}, context.allocator)
     
@@ -22,6 +48,9 @@ memory_db_init :: proc(workspace_path: string) -> (^Memory_DB, bool) {
     res := sqlite3_open(db_path_cstr, &db.handle)
     if res != OK {
         fmt.printf("[SQLite Error] Falha ao abrir banco: %s\n", sqlite3_errmsg(db.handle))
+        if db.handle != nil do sqlite3_close(db.handle)
+        delete(db.path)
+        free(db)
         return nil, false
     }
 
@@ -38,6 +67,7 @@ memory_db_init :: proc(workspace_path: string) -> (^Memory_DB, bool) {
     if sqlite3_exec(db.handle, pragmas_cstr, nil, nil, &pragma_err) != OK {
         // Não é fatal: sem WAL o banco continua utilizável.
         fmt.printf("[Memory] Aviso: não foi possível ativar WAL: %s\n", pragma_err)
+        if pragma_err != nil do sqlite3_free(pragma_err)
     }
 
     // Cria tabela de memória se não existir
@@ -62,6 +92,10 @@ memory_db_init :: proc(workspace_path: string) -> (^Memory_DB, bool) {
     errmsg: cstring
     if sqlite3_exec(db.handle, sql_cstr, nil, nil, &errmsg) != OK {
         fmt.printf("[SQLite Error] Erro ao criar tabela: %s\n", errmsg)
+        if errmsg != nil do sqlite3_free(errmsg)
+        sqlite3_close(db.handle)
+        delete(db.path)
+        free(db)
         return nil, false
     }
 
@@ -162,6 +196,7 @@ memory_db_store :: proc(db: ^Memory_DB, key, content, category: string) -> bool 
 // --- Graph (Relações) ---
 
 memory_db_connect :: proc(db: ^Memory_DB, subject, predicate, object: string) -> bool {
+    if db == nil || db.handle == nil do return false
     // Relação idêntica já existente não é duplicada.
     stmt_dup: sqlite3_stmt_ptr
     sql_dup := "SELECT 1 FROM relations WHERE subject = ? AND predicate = ? AND object = ? LIMIT 1;"
@@ -215,8 +250,9 @@ memory_db_connect :: proc(db: ^Memory_DB, subject, predicate, object: string) ->
 }
 
 // Busca relações ligadas a uma entidade
-memory_db_trace :: proc(db: ^Memory_DB, entity: string) -> [dynamic]string {
-    results := make([dynamic]string)
+memory_db_trace :: proc(db: ^Memory_DB, entity: string) -> Relation_List {
+    results := Relation_List{ items = make([dynamic]string) }
+    if db == nil || db.handle == nil do return results
 
     sql := "SELECT subject, predicate, object FROM relations WHERE subject LIKE ? OR object LIKE ? ORDER BY timestamp DESC LIMIT 10;"
     sql_cstr := strings.clone_to_cstring(sql, context.allocator)
@@ -233,11 +269,13 @@ memory_db_trace :: proc(db: ^Memory_DB, entity: string) -> [dynamic]string {
         stmt: sqlite3_stmt_ptr
         if sqlite3_prepare_v2(db.handle, sql_cstr, -1, &stmt, nil) != OK do continue
 
-        pattern_cstr := strings.clone_to_cstring(fmt.tprintf("%%%s%%", term))
+        pattern := fmt.aprintf("%%%s%%", term)
+        pattern_cstr := strings.clone_to_cstring(pattern)
+        delete(pattern)
         sqlite3_bind_text(stmt, 1, pattern_cstr, -1, nil)
         sqlite3_bind_text(stmt, 2, pattern_cstr, -1, nil)
 
-        for sqlite3_step(stmt) == ROW && len(results) < 10 {
+        for sqlite3_step(stmt) == ROW && len(results.items) < 10 {
             s_ptr := sqlite3_column_text(stmt, 0)
             p_ptr := sqlite3_column_text(stmt, 1)
             o_ptr := sqlite3_column_text(stmt, 2)
@@ -248,7 +286,7 @@ memory_db_trace :: proc(db: ^Memory_DB, entity: string) -> [dynamic]string {
 
             relation := fmt.aprintf("(%s) --[%s]--> (%s)", s_val, p_val, o_val)
             duplicate := false
-            for existing in results {
+            for existing in results.items {
                 if existing == relation {
                     duplicate = true
                     break
@@ -258,7 +296,7 @@ memory_db_trace :: proc(db: ^Memory_DB, entity: string) -> [dynamic]string {
                 delete(relation)
                 continue
             }
-            append(&results, relation)
+            append(&results.items, relation)
         }
 
         sqlite3_finalize(stmt)
@@ -308,8 +346,9 @@ query_terms :: proc(query: string, limit := 6) -> [dynamic]string {
     return terms
 }
 
-memory_db_recall :: proc(db: ^Memory_DB, query: string) -> [dynamic]Memory_Entry {
-    results := make([dynamic]Memory_Entry)
+memory_db_recall :: proc(db: ^Memory_DB, query: string) -> Memory_Entries {
+    results := Memory_Entries{ items = make([dynamic]Memory_Entry) }
+    if db == nil || db.handle == nil do return results
 
     sql := "SELECT key, content, category FROM memory WHERE content LIKE ? OR key LIKE ? ORDER BY timestamp DESC LIMIT 5;"
     sql_cstr := strings.clone_to_cstring(sql, context.allocator)
@@ -326,17 +365,19 @@ memory_db_recall :: proc(db: ^Memory_DB, query: string) -> [dynamic]Memory_Entry
         stmt: sqlite3_stmt_ptr
         if sqlite3_prepare_v2(db.handle, sql_cstr, -1, &stmt, nil) != OK do continue
 
-        pattern_cstr := strings.clone_to_cstring(fmt.tprintf("%%%s%%", term))
+        pattern := fmt.aprintf("%%%s%%", term)
+        pattern_cstr := strings.clone_to_cstring(pattern)
+        delete(pattern)
         sqlite3_bind_text(stmt, 1, pattern_cstr, -1, nil)
         sqlite3_bind_text(stmt, 2, pattern_cstr, -1, nil)
 
-        for sqlite3_step(stmt) == ROW && len(results) < 5 {
+        for sqlite3_step(stmt) == ROW && len(results.items) < 5 {
             key_ptr := sqlite3_column_text(stmt, 0)
             content_ptr := sqlite3_column_text(stmt, 1)
 
             key := key_ptr != nil ? string(key_ptr) : ""
             duplicate := false
-            for existing in results {
+            for existing in results.items {
                 if existing.key == key {
                     duplicate = true
                     break
@@ -349,7 +390,7 @@ memory_db_recall :: proc(db: ^Memory_DB, query: string) -> [dynamic]Memory_Entry
             if content_ptr != nil do entry.content = strings.clone(string(content_ptr))
             entry.category = .Conversation // Padrão para recuperados do banco
             entry.timestamp = time.now()
-            append(&results, entry)
+            append(&results.items, entry)
         }
 
         sqlite3_finalize(stmt)
@@ -373,7 +414,7 @@ memory_db_close :: proc(db: ^Memory_DB) {
 
 // Lista fatos e relações para o comando /memory do canal CLI.
 memory_db_dump :: proc(db: ^Memory_DB, allocator := context.allocator) -> string {
-    if db == nil do return "Memória persistente indisponível."
+    if db == nil || db.handle == nil do return strings.clone("Memória persistente indisponível.", allocator)
 
     sb := strings.builder_make(allocator)
     defer strings.builder_destroy(&sb)
@@ -422,5 +463,5 @@ memory_db_dump :: proc(db: ^Memory_DB, allocator := context.allocator) -> string
     }
     if rcount == 0 do strings.write_string(&sb, "  (nenhuma relação registrada)\n")
 
-    return strings.clone(strings.to_string(sb))
+    return strings.clone(strings.to_string(sb), allocator)
 }
