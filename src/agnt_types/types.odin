@@ -40,6 +40,7 @@ Session :: struct {
 // Libera todas as strings e tool calls pertencentes a uma `Message`.
 message_destroy :: proc(msg: ^Message) {
     if len(msg.content) > 0 do delete(msg.content)
+    if len(msg.id) > 0 do delete(msg.id)
     if len(msg.tool_call_id) > 0 do delete(msg.tool_call_id)
     for tc in msg.tool_calls {
         if len(tc.id) > 0 do delete(tc.id)
@@ -49,4 +50,15 @@ message_destroy :: proc(msg: ^Message) {
     }
     delete(msg.tool_calls)
     msg^ = {}
+}
+
+// Libera o `session.metadata` e as strings que ele guardou. `Session` é dona do
+// mapa; quem constrói a sessão não precisa decompor a ordem.
+session_metadata_destroy :: proc(s: ^Session) {
+    for key, value in s.metadata {
+        if len(key) > 0 do delete(key)
+        if len(value) > 0 do delete(value)
+    }
+    delete(s.metadata)
+    s.metadata = nil
 }

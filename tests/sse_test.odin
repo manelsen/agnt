@@ -3,6 +3,7 @@ package tests
 import "core:testing"
 import "core:strings"
 import "core:fmt"
+import "core:mem"
 
 import util "../src/agnt_util"
 
@@ -152,4 +153,33 @@ data: [DONE]
         testing.expect_value(t, strings.to_string(a.tool_calls[1].name), "run_shell_command")
         testing.expect_value(t, strings.to_string(a.tool_calls[1].arguments), `{"command":"echo ok"}`)
     }
+}
+
+// RFC 006 §3.8: o bloco de limpeza do `Chunk_Obj` existe mesmo quando o
+// `json.unmarshal` falha no meio. Um evento com `tool_calls` parcialmente
+// válido já alocou strings e arrays; sem o `defer` registrado antes do parse,
+// essas alocações ficam para o próximo poll — num daemon, para sempre.
+@(test)
+test_sse_erro_parcial :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+
+	orig := context.allocator
+	context.allocator = mem.tracking_allocator(&track)
+
+	a: util.SSE_Accumulator
+	// O segundo item de `choices` é um inteiro: o primeiro já foi decodificado
+	// (com id/type/name/arguments alocados) quando o unmarshal falha.
+	payload := `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read_file","arguments":"{}"}}]}}, 123]}` + "\n\n"
+	text, done := util.sse_feed(&a, transmute([]byte)payload)
+	testing.expect(t, !done)
+	testing.expect_value(t, text, "")
+	delete(text)
+	util.sse_destroy(&a)
+
+	context.allocator = orig
+
+	testing.expect_value(t, track.current_memory_allocated, i64(0))
+	testing.expect_value(t, len(track.allocation_map), 0)
 }

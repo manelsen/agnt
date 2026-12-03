@@ -228,9 +228,8 @@ sse_accumulate_tool_calls :: proc(a: ^SSE_Accumulator, payload: string) {
     }
 
     chunk: Chunk_Obj
-    if json.unmarshal(transmute([]byte)payload, &chunk) != nil {
-        return
-    }
+    // Antes do unmarshal: o valor zero é seguro de percorrer e um parse que
+    // falha no meio deixa strings/arrays já alocados em `chunk`.
     defer {
         for &ch in chunk.choices {
             for &tc in ch.delta.tool_calls {
@@ -242,6 +241,10 @@ sse_accumulate_tool_calls :: proc(a: ^SSE_Accumulator, payload: string) {
             if len(ch.delta.tool_calls) > 0 do delete(ch.delta.tool_calls)
         }
         if len(chunk.choices) > 0 do delete(chunk.choices)
+    }
+    if unmarshal_err := json.unmarshal(transmute([]byte)payload, &chunk); unmarshal_err != nil {
+        sse_json_error_destroy(unmarshal_err)
+        return
     }
 
     for ch in chunk.choices {
@@ -269,5 +272,16 @@ sse_accumulate_tool_calls :: proc(a: ^SSE_Accumulator, payload: string) {
             if len(tc.function.name) > 0 do strings.write_string(&slot.name, tc.function.name)
             if len(tc.function.arguments) > 0 do strings.write_string(&slot.arguments, tc.function.arguments)
         }
+    }
+}
+
+// O erro de campo do `encoding/json` carrega uma string alocada pelo parser
+// (`field`); quem recebe o erro é o dono dela.
+sse_json_error_destroy :: proc(err: json.Unmarshal_Error) {
+    #partial switch e in err {
+    case json.Unsupported_Type_Error:
+        if raw_data(e.field) != nil do delete(e.field)
+    case json.Unknown_Field_Error:
+        if raw_data(e.field) != nil do delete(e.field)
     }
 }

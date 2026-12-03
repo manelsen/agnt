@@ -12,6 +12,8 @@ package tests
 //
 // Ver docs/PRD-002-deploy-seguro.md §4 e docs/RFC-002-deadline-e-parada-limpa.md.
 
+import "core:fmt"
+import "core:mem"
 import "core:testing"
 import "core:os"
 import "core:time"
@@ -19,6 +21,7 @@ import "core:strings"
 
 import agnt_core "../src/agnt_core"
 import config "../src/config"
+import providers "../src/adapters/providers"
 
 // --- R1: prazo de turno ---
 
@@ -103,7 +106,9 @@ test_state_root_usa_home_por_padrao :: proc(t: ^testing.T) {
 	root, ok := config.resolve_state_root()
 	defer delete(root)
 	testing.expect(t, ok, "com HOME definido, o caminho precisa resolver")
-	testing.expect_value(t, root, strings.concatenate({home, "/.agnt"}))
+	want := strings.concatenate({home, "/.agnt"})
+	defer delete(want)
+	testing.expect_value(t, root, want)
 }
 
 @(test)
@@ -199,4 +204,188 @@ test_unidade_systemd_tem_parada_e_log :: proc(t: ^testing.T) {
 		testing.expectf(t, strings.contains(unit, needle),
 			"unidade sem '%s'; systemd não vai respeitar a parada limpa", needle)
 	}
+}
+
+// --- RFC 006 §3.8/§3.9: `process_exec`, descoberta de modelos e `to_lower` ---
+//
+// A descoberta roda `curl` e decodifica o JSON. Nos dois caminhos de erro o
+// `process_exec` já alocou stdout/stderr; no sucesso o `json.unmarshal` aloca o
+// array e cada string. Tudo isso precisa sair junto com a chamada.
+
+Provider_Discovery_Fixture :: struct {
+	dir:  string,
+	path: string,
+}
+
+provider_discovery_fixture :: proc(t: ^testing.T) -> (Provider_Discovery_Fixture, bool) {
+	dir := fmt.aprintf("/tmp/agnt-discovery-%d", os.get_pid())
+	_ = os.remove_all(dir)
+	if err := os.make_directory(dir); err != nil {
+		testing.expectf(t, false, "mkdir falhou: %v", err)
+		return {}, false
+	}
+	bin := strings.concatenate({dir, "/bin"})
+	_ = os.make_directory(bin)
+	script := `#!/bin/sh
+if [ "$AGNT_FAKE_CURL_FAIL" = "1" ]; then
+  printf 'corpo de erro do curl'
+  printf 'erro simulado\n' >&2
+  exit 7
+fi
+printf '%s' '{"data":[{"id":"modelo-a","name":"Modelo A","pricing":{"prompt":"0"}},{"id":"modelo-b","name":"Modelo B","pricing":{"prompt":"1"}}]}'
+`
+	path := strings.concatenate({bin, "/curl"})
+	if os.write_entire_file(path, transmute([]byte)script) != nil {
+		testing.expect(t, false, "não consegui escrever o curl falso")
+		delete(bin)
+		delete(path)
+		return {dir = dir}, false
+	}
+	_ = os.chmod(path, os.Permissions{.Read_User, .Write_User, .Execute_User})
+	delete(path)
+	return Provider_Discovery_Fixture{dir = dir, path = bin}, true
+}
+
+provider_discovery_cleanup :: proc(f: Provider_Discovery_Fixture) {
+	_ = os.remove_all(f.dir)
+	delete(f.dir)
+	delete(f.path)
+}
+
+provider_models_free :: proc(models: [dynamic]providers.Provider_Model_Info) {
+	for m in models {
+		delete(m.id)
+		delete(m.name)
+	}
+	delete(models)
+}
+
+@(test)
+test_provider_discovery_libera_processos_e_json :: proc(t: ^testing.T) {
+	fixture, fixture_ok := provider_discovery_fixture(t)
+	if !fixture_ok do return
+	defer provider_discovery_cleanup(fixture)
+
+	old_path, had_path := os.lookup_env("PATH", context.allocator)
+	path_env := strings.concatenate({fixture.path, ":", had_path ? old_path : ""})
+	os.set_env("PATH", path_env)
+	delete(path_env)
+	os.unset_env("AGNT_FAKE_CURL_FAIL")
+	defer {
+		if had_path {
+			os.set_env("PATH", old_path)
+			delete(old_path)
+		} else {
+			os.unset_env("PATH")
+		}
+	}
+
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+	alloc := mem.tracking_allocator(&track)
+
+	orig := context.allocator
+	context.allocator = alloc
+
+	// Sucesso: `process_exec` e o JSON decodificado.
+	models := providers.fetch_generic_models("http://127.0.0.1:1/v1/chat/completions", "chave")
+	testing.expect_value(t, len(models), 2)
+	provider_models_free(models)
+
+	// Mesmo caminho no catálogo do OpenRouter (filtra `pricing.prompt == "0"`).
+	free_models := providers.fetch_openrouter_free_models()
+	testing.expect_value(t, len(free_models), 1)
+	provider_models_free(free_models)
+
+	// Erro: o `curl` sai com código != 0, e stdout/stderr já foram alocados.
+	os.set_env("AGNT_FAKE_CURL_FAIL", "1")
+	failed := providers.fetch_generic_models("http://127.0.0.1:1/v1", "chave")
+	os.unset_env("AGNT_FAKE_CURL_FAIL")
+	testing.expect_value(t, len(failed), 0)
+	provider_models_free(failed)
+
+	context.allocator = orig
+
+	testing.expect_value(t, track.current_memory_allocated, i64(0))
+	testing.expect_value(t, len(track.allocation_map), 0)
+}
+
+Setup_Env_Saved :: struct {
+	key:   string,
+	value: string,
+	had:   bool,
+}
+
+@(test)
+test_setup_libera_to_lower :: proc(t: ^testing.T) {
+	// O caminho "não alterar" do setup é o único que não depende de rede ou de
+	// digitação além da primeira resposta. `strings.to_lower(answer)` é
+	// alocado para comparar com "s" e precisa ser liberado.
+	keys := []string{
+		"OPENAI_COMPATIBLE_API_BASE",
+		"OPENAI_COMPATIBLE_API_KEY",
+		"ZAI_API_KEY",
+		"OPENROUTER_API_KEY",
+		"TELEGRAM_TOKEN",
+		"DEFAULT_MODEL",
+	}
+	saved := make([]Setup_Env_Saved, len(keys))
+	for key, i in keys {
+		value, had := os.lookup_env(key, context.allocator)
+		saved[i] = Setup_Env_Saved{key = key, value = value, had = had}
+		os.unset_env(key)
+	}
+	defer {
+		for entry in saved {
+			if entry.had {
+				os.set_env(entry.key, entry.value)
+				delete(entry.value)
+			} else {
+				os.unset_env(entry.key)
+			}
+		}
+		delete(saved)
+	}
+
+	input_path := fmt.aprintf("/tmp/agnt-setup-input-%d", os.get_pid())
+	defer delete(input_path)
+	if os.write_entire_file_from_string(input_path, "n\n") != nil {
+		testing.expect(t, false, "não consegui escrever a entrada do setup")
+		return
+	}
+	defer os.remove(input_path)
+
+	input, open_err := os.open(input_path)
+	if open_err != nil {
+		testing.expect(t, false, "não consegui abrir a entrada do setup")
+		return
+	}
+	defer os.close(input)
+
+	old_stdin := os.stdin
+	os.stdin = input
+	defer os.stdin = old_stdin
+
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+
+	// `interactive_setup` imprime pelo `fmt`, que usa o temp allocator. Dá a ele
+	// uma arena e recicla no fim para o teste não herdar o buffer de saída.
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena, context.allocator)
+	defer mem.dynamic_arena_destroy(&arena)
+
+	orig := context.allocator
+	orig_temp := context.temp_allocator
+	context.allocator = mem.tracking_allocator(&track)
+	context.temp_allocator = mem.dynamic_arena_allocator(&arena)
+	config.interactive_setup()
+	free_all(context.temp_allocator)
+	context.temp_allocator = orig_temp
+	context.allocator = orig
+
+	testing.expect_value(t, track.current_memory_allocated, i64(0))
+	testing.expect_value(t, len(track.allocation_map), 0)
 }

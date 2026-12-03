@@ -180,6 +180,10 @@ schedule_reader_loop :: proc(t: ^thread.Thread) {
     s := cast(^Schedule_Channel)t.data
     if s == nil do return
     for !stop_requested() && !s.reader_stop {
+        // O corpo do `for` é um bloco: o `defer` roda a cada poll. As
+        // formatações do Telegram (`fmt.tprintf`) morrem aqui, não no fim da
+        // thread.
+        defer free_all(context.temp_allocator)
         if queue_is_full(s) {
             if !s.backpressure_warned {
                 s.backpressure_warned = true
@@ -395,21 +399,9 @@ schedule_channel_destroy :: proc(c: ^agnt_ports.Channel) {
     if c.data == nil do return
     s := cast(^Schedule_Channel)c.data
 
-    // Jobs: `schedule_destroy` já libera id/prompt de cada um.
-    schedule_destroy(s.jobs)
-    delete(s.state_root)
-
-    // Filas: o que sobrou é dono deste canal (o laço pode ter saído no meio de
-    // um turno, com mensagem na fila). Liberar aqui evita vazar por canal.
-    // Destruir o canal só depois que as threads pararam — o `shutdown` é quem
-    // garante isso.
-    for i in 0 ..< s.queue_count {
-        free_message_strings(&s.queue[i])
-    }
-    s.queue_count = 0
-
-    // Para as threads antes de liberar: uma leitora viva continuaria chamando
-    // `poll` num canal já liberado.
+    // Para e junta ANTES de liberar qualquer coisa: a leitora pode estar dentro
+    // de `fallback.poll` e entregar uma mensagem depois deste ponto. Se a fila
+    // já tivesse sido limpa, essa mensagem ficaria órfã.
     s.reader_stop = true
     s.outbox_stop = true
     if s.reader != nil {
@@ -422,10 +414,27 @@ schedule_channel_destroy :: proc(c: ^agnt_ports.Channel) {
         thread.destroy(s.outbox)
         s.outbox = nil
     }
+
+    // Jobs: `schedule_destroy` já libera id/prompt de cada um.
+    schedule_destroy(s.jobs)
+    delete(s.state_root)
+
+    // Filas: o que sobrou é dono deste canal (o laço pode ter saído no meio de
+    // um turno, com mensagem na fila, ou a leitora pode ter entregado a última
+    // durante o join).
+    sync.mutex_lock(&s.queue_lock)
+    for i in 0 ..< s.queue_count {
+        free_message_strings(&s.queue[i])
+    }
+    s.queue_count = 0
+    sync.mutex_unlock(&s.queue_lock)
+
+    sync.mutex_lock(&s.outbox_lock)
     for i in 0 ..< s.outbox_count {
         delete(s.outbox_buf[i])
     }
     s.outbox_count = 0
+    sync.mutex_unlock(&s.outbox_lock)
 
     free(s)
     c.data = nil
