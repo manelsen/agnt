@@ -83,3 +83,17 @@ test_telegram_html_fence_preserva_quebra :: proc(t: ^testing.T) {
     defer delete(out)
     testing.expect_value(t, out, "<pre>codigo</pre>\ndepois")
 }
+
+@(test)
+test_telegram_html_tabela_regular_achata :: proc(t: ^testing.T) {
+    out := channels.Markdown_To_Telegram_HTML("| A | B |\n|---|---|\n| 1 | 2 |")
+    defer delete(out)
+    testing.expect_value(t, out, "A • B\n1 • 2\n")
+}
+
+@(test)
+test_telegram_rich_tabela_html :: proc(t: ^testing.T) {
+    out := channels.Markdown_To_Telegram_Rich_HTML("| A | B |\n|---|---|\n| **1** | `2` |")
+    defer delete(out)
+    testing.expect_value(t, out, "<table><tr><th>A</th><th>B</th></tr><tr><td><b>1</b></td><td><code>2</code></td></tr></table>")
+}

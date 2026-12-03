@@ -154,7 +154,27 @@ telegram_post :: proc(s: ^Telegram_Channel, url, raw, html: string) -> bool {
 }
 
 @(private)
+telegram_post_rich :: proc(s: ^Telegram_Channel, url, html: string) -> bool {
+    escaped_html := agnt_util.json_escape(html)
+    defer delete(escaped_html)
+    payload := fmt.aprintf(`{{"chat_id": %d, "rich_message": {{"html": "%s"}}}}`, s.chat_id, escaped_html)
+    defer delete(payload)
+    ok, _ := telegram_post_payload(s, url, payload)
+    return ok
+}
+
+@(private)
 telegram_send_chunk :: proc(s: ^Telegram_Channel, url, raw: string) -> bool {
+    if markdown_has_table(raw) {
+        rich_url := strings.concatenate({s.api_base, s.token, "/sendRichMessage"})
+        defer delete(rich_url)
+        rich := Markdown_To_Telegram_Rich_HTML(raw)
+        defer delete(rich)
+        if telegram_post_rich(s, rich_url, rich) do return true
+        // Se o servidor não suportar rich message, o HTML normal achata a
+        // tabela e ainda entrega o conteúdo.
+    }
+
     html := Markdown_To_Telegram_HTML(raw)
     defer delete(html)
     return telegram_post(s, url, raw, html)
