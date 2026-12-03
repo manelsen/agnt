@@ -60,6 +60,31 @@ Update_Response :: struct {
     },
 }
 
+// `json.unmarshal` aloca `result` e o texto de cada update. O valor zero é
+// seguro, então este destroy também serve para o caminho de erro parcial.
+telegram_update_destroy :: proc(r: ^Update_Response) {
+    for &update in r.result {
+        if len(update.message.text) > 0 do delete(update.message.text)
+    }
+    delete(r.result)
+    r^ = {}
+}
+
+SendMessage_Response :: struct {
+    ok:          bool,
+    description: string,
+    result: struct {
+        message_id: int,
+        text:       string,
+    },
+}
+
+telegram_send_message_destroy :: proc(r: ^SendMessage_Response) {
+    if len(r.description) > 0 do delete(r.description)
+    if len(r.result.text) > 0 do delete(r.result.text)
+    r^ = {}
+}
+
 // Auxiliar para escapar strings JSON mantendo UTF-8 (emojis/acentos) brutos
 
 // Envia um pedaço de texto (já sem risco de estourar o limite do Telegram).
@@ -97,17 +122,10 @@ telegram_post :: proc(s: ^Telegram_Channel, url: string, text: string) -> bool {
         return false
     }
 
-    SendMessage_Response :: struct {
-        ok:          bool,
-        description: string,
-        result: struct {
-            message_id: int,
-            text:       string,
-        },
-    }
-
     resp_data: SendMessage_Response
-    if json.unmarshal(resp.body, &resp_data) == nil {
+    unmarshal_err := json.unmarshal(resp.body, &resp_data)
+    defer telegram_send_message_destroy(&resp_data)
+    if unmarshal_err == nil {
         if resp_data.ok {
             fmt.printf("[Telegram API] Mensagem #%d enviada com sucesso.\n", resp_data.result.message_id)
             return true
@@ -220,6 +238,9 @@ telegram_poll_once :: proc(s: ^Telegram_Channel) -> (agnt_types.Message, bool) {
 
     resp_data: Update_Response
     unmarshal_err := json.unmarshal(resp.body, &resp_data)
+    // Registrado antes de qualquer retorno: um unmarshal que falha no meio já
+    // deixou `result` e textos alocados.
+    defer telegram_update_destroy(&resp_data)
     if unmarshal_err != nil {
         fmt.println("[Telegram Error] Failed to parse JSON from getUpdates:", unmarshal_err)
         // fmt.printf("Raw Output: %s\n", string(stdout)) // Descomente para debug pesado
@@ -275,6 +296,7 @@ make_telegram_channel :: proc(token: string, api_base_override: string = "") -> 
     data.offset = 0
     data.chat_id = 0
     if home, home_ok := os.lookup_env("HOME", context.allocator); home_ok {
+        defer delete(home)
         p, _ := filepath.join({home, ".agnt/workspace/telegram_offset"}, context.allocator)
         data.state_path = p
         telegram_load_offset(data)

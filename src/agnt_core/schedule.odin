@@ -89,9 +89,9 @@ parse_hhmm :: proc(text: string) -> (minute_of_day: int, ok: bool) {
     return hour * 60 + minute, true
 }
 
-format_hhmm :: proc(minute_of_day: int) -> string {
+format_hhmm :: proc(minute_of_day: int, allocator := context.allocator) -> string {
     if minute_of_day < 0 do return ""
-    return fmt.aprintf("%02d:%02d", minute_of_day / 60, minute_of_day % 60)
+    return fmt.aprintf("%02d:%02d", minute_of_day / 60, minute_of_day % 60, allocator = allocator)
 }
 
 // Lê a agenda. Arquivo ausente = agenda vazia (não é erro). Entrada inválida é
@@ -335,7 +335,7 @@ schedule_write :: proc(state_root: string, jobs: []Schedule_Job) -> bool {
             prompt        = job.prompt,
             enabled       = job.enabled,
             every_seconds = job.every_seconds > 0 ? job.every_seconds : 0,
-            at_hhmm       = job.at_hhmm >= 0 ? format_hhmm(job.at_hhmm) : "",
+            at_hhmm       = job.at_hhmm >= 0 ? format_hhmm(job.at_hhmm, context.temp_allocator) : "",
             last_run_unix = job.last_run_unix,
         }
     }

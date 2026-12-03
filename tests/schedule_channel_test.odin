@@ -11,7 +11,11 @@ package tests
 //    aviso, não falha mascarada.
 
 import "core:fmt"
+import "core:mem"
+import "core:net"
+import "core:sync"
 import "core:testing"
+import "core:thread"
 import "core:os"
 import "core:strings"
 import "core:time"
@@ -251,6 +255,7 @@ test_schedule_grace_skips_long_gap_without_catch_up_storm :: proc(t: ^testing.T)
     // o que se evita é a rajada de execuções atrasadas.
     now: i64 = 1_000 + 3 * 86_400
     due, reason := agnt_core.schedule_job_due(&job, i64(now), 0, i64(3600))
+    defer if len(reason) > 0 do delete(reason)
     testing.expect(t, !due, "atraso maior que a janela não dispara")
     testing.expect(t, strings.contains(reason, "atras"), "motivo deveria citar o atraso")
 }
@@ -550,4 +555,248 @@ test_schedule_channel_outbox_delivers_without_channel :: proc(t: ^testing.T) {
 
     // E o encerramento não pode perder o que está pendente.
     agnt_core.schedule_channel_flush(&ch, 500)
+}
+
+// --- RFC 006 §3.7: destruição do canal de agenda ---
+//
+// `destroy` precisa parar e juntar a leitora ANTES de liberar a fila: uma
+// mensagem que a leitora entrega durante o poll não pode ficar órfã. A leitora
+// também recicla o `context.temp_allocator` a cada iteração — sem isso, cada
+// poll de Telegram deixa uma alocação temporária viva até o fim da thread.
+
+Schedule_Poll_Guard :: struct {
+	lock:    sync.Mutex,
+	started: bool,
+	delay:   time.Duration,
+}
+
+schedule_guard_poll :: proc(self: rawptr) -> (agnt_types.Message, bool) {
+	g := cast(^Schedule_Poll_Guard)self
+	sync.mutex_lock(&g.lock)
+	g.started = true
+	sync.mutex_unlock(&g.lock)
+
+	time.sleep(g.delay)
+
+	// Alocação temporária típica do poll de Telegram.
+	_ = fmt.tprintf("temporario-da-leitora")
+	return agnt_types.Message {
+		role       = .User,
+		content    = fmt.aprintf("mensagem entregue durante o destroy"),
+		timestamp  = time.now(),
+		tool_calls = make([dynamic]agnt_types.Tool_Call),
+	}, true
+}
+
+schedule_guard_is_closed :: proc(self: rawptr) -> bool {
+	return true
+}
+
+schedule_guard_send :: proc(self: rawptr, msg: agnt_types.Message) -> bool {
+	return true
+}
+
+@(test)
+test_schedule_destroy_durante_poll :: proc(t: ^testing.T) {
+	root := make_temp_root(t, "destroy-poll")
+	defer { os.remove_all(root); delete(root) }
+
+	alloc_track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&alloc_track, context.allocator)
+	defer mem.tracking_allocator_destroy(&alloc_track)
+
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena, context.allocator)
+	defer mem.dynamic_arena_destroy(&arena)
+	temp_track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&temp_track, mem.dynamic_arena_allocator(&arena), context.allocator)
+	defer mem.tracking_allocator_destroy(&temp_track)
+
+	orig_alloc := context.allocator
+	orig_temp := context.temp_allocator
+	context.allocator = mem.tracking_allocator(&alloc_track)
+	context.temp_allocator = mem.tracking_allocator(&temp_track)
+
+	guard := Schedule_Poll_Guard{delay = 300 * time.Millisecond}
+	ch := agnt_core.make_schedule_channel(root, agnt_ports.Channel{
+		data      = &guard,
+		poll      = schedule_guard_poll,
+		send      = schedule_guard_send,
+		is_closed = schedule_guard_is_closed,
+	})
+
+	// A primeira chamada sobe a leitora e, como o canal emprestado se declara
+	// fechado, volta na hora. A leitora fica dentro do poll.
+	_, ok := ch.poll(ch.data)
+	testing.expect(t, !ok)
+
+	// Espera a leitora entrar no poll, e limpa o que a chamada principal deixou
+	// no temp allocator. A leitora ainda está dormindo: nada concorre aqui.
+	for {
+		sync.mutex_lock(&guard.lock)
+		started := guard.started
+		sync.mutex_unlock(&guard.lock)
+		if started do break
+		time.sleep(time.Millisecond)
+	}
+	free_all(context.temp_allocator)
+
+	agnt_core.schedule_channel_destroy(&ch)
+	context.allocator = orig_alloc
+	context.temp_allocator = orig_temp
+
+	// Fila: a mensagem que a leitora entregou depois do início do destroy tem
+	// que ser liberada por ele.
+	testing.expect_value(t, alloc_track.current_memory_allocated, i64(0))
+	testing.expect_value(t, len(alloc_track.allocation_map), 0)
+	// Temp da leitora: reciclado a cada iteração.
+	testing.expect_value(t, temp_track.current_memory_allocated, i64(0))
+	testing.expect_value(t, len(temp_track.allocation_map), 0)
+}
+
+// --- RFC 006 §3.8: Telegram libera as respostas JSON ---
+//
+// Servidor Bot API mínimo, sem dependências: responde getUpdates/sendMessage
+// na ordem em que o teste chama. A terceira requisição é um erro HTTP para
+// exercitar também o caminho de erro.
+
+Telegram_Mock :: struct {
+	listener: net.TCP_Socket,
+	port:     int,
+	requests: int,
+}
+
+telegram_mock_loop :: proc(m: ^Telegram_Mock) {
+	for i in 0 ..< m.requests {
+		sock, _, err := net.accept_tcp(m.listener)
+		if err != nil do return
+		telegram_mock_handle(m, sock, i)
+		net.close(sock)
+	}
+}
+
+telegram_mock_handle :: proc(m: ^Telegram_Mock, sock: net.TCP_Socket, index: int) {
+	buf: [8192]byte
+	total := 0
+	for total < len(buf) {
+		n, err := net.recv(sock, buf[total:])
+		if n <= 0 || err != nil do break
+		total += n
+		text := string(buf[:total])
+		if strings.contains(text, "\r\n\r\n") do break
+	}
+
+	request := string(buf[:total])
+	status := "200 OK"
+	body: string
+	switch {
+	case strings.contains(request, "sendMessage"):
+		body = `{"ok":true,"description":"","result":{"message_id":8,"text":"resposta"}}`
+	case index >= 2:
+		status = "500 Internal Server Error"
+		body = `{"ok":false,"description":"falha simulada do Telegram"}`
+	case:
+		body = `{"ok":true,"result":[{"update_id":1,"message":{"message_id":7,"from":{"id":42},"chat":{"id":99},"text":"oi do telegram"}}]}`
+	}
+
+	reply := fmt.tprintf(
+		"HTTP/1.1 %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+		status, len(body), body)
+	sent := 0
+	bytes := transmute([]byte)reply
+	for sent < len(bytes) {
+		n, err := net.send(sock, bytes[sent:])
+		if n <= 0 || err != nil do return
+		sent += n
+	}
+}
+
+telegram_mock_start :: proc(t: ^testing.T) -> (^Telegram_Mock, ^thread.Thread) {
+	ep, parsed := net.parse_endpoint("127.0.0.1:0")
+	if !parsed {
+		testing.expect(t, false, "endpoint inválido")
+		return nil, nil
+	}
+	listener, listen_err := net.listen_tcp(ep)
+	if listen_err != nil {
+		testing.expectf(t, false, "listen falhou: %v", listen_err)
+		return nil, nil
+	}
+	bound, _ := net.bound_endpoint(listener)
+
+	m := new(Telegram_Mock)
+	m.listener = listener
+	m.port = bound.port
+	m.requests = 3
+
+	th := thread.create_and_start_with_poly_data(m, telegram_mock_loop)
+	return m, th
+}
+
+telegram_mock_stop :: proc(m: ^Telegram_Mock, th: ^thread.Thread) {
+	if th != nil {
+		thread.join(th)
+		thread.destroy(th)
+	}
+	if m != nil {
+		net.close(m.listener)
+		free(m)
+	}
+}
+
+@(test)
+test_telegram_response_destroy :: proc(t: ^testing.T) {
+	root := make_temp_root(t, "telegram")
+	defer { os.remove_all(root); delete(root) }
+
+	mock, th := telegram_mock_start(t)
+	if mock == nil do return
+	defer telegram_mock_stop(mock, th)
+
+	api := fmt.aprintf("http://127.0.0.1:%d/bot", mock.port)
+	defer delete(api)
+
+	// O canal deriva `state_path` de HOME na construção. Mantém HOME trocado
+	// só nessa chamada: o offset escrito nos polls vai para o diretório
+	// temporário, sem tocar no estado real do usuário.
+	old_home, had_home := os.lookup_env("HOME", context.allocator)
+	os.set_env("HOME", root)
+	ch := channels.make_telegram_channel("TOKEN", api)
+	if had_home {
+		os.set_env("HOME", old_home)
+		delete(old_home)
+	} else {
+		os.unset_env("HOME")
+	}
+	telegram := cast(^channels.Telegram_Channel)ch.data
+	defer {
+		delete(telegram.state_path)
+		free(ch.data)
+	}
+
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+
+	orig := context.allocator
+	context.allocator = mem.tracking_allocator(&track)
+
+	msg, poll_ok := ch.poll(ch.data)
+	testing.expect(t, poll_ok)
+	testing.expect_value(t, msg.content, "oi do telegram")
+	agnt_types.message_destroy(&msg)
+
+	send_ok := ch.send(ch.data, agnt_types.Message{
+		role    = .Assistant,
+		content = "resposta",
+	})
+	testing.expect(t, send_ok)
+
+	_, error_poll_ok := ch.poll(ch.data)
+	testing.expect(t, !error_poll_ok, "HTTP 500 do getUpdates não entrega mensagem")
+
+	context.allocator = orig
+
+	testing.expect_value(t, track.current_memory_allocated, i64(0))
+	testing.expect_value(t, len(track.allocation_map), 0)
 }

@@ -117,7 +117,9 @@ interactive_setup :: proc() {
 
     fmt.print("\nDeseja alterar as configurações? (s/N): ")
     answer, got_answer := agnt_util.read_line_trimmed()
-    if !got_answer || strings.to_lower(answer) != "s" {
+    // Comparação sem alocar: `to_lower` tinha um buffer que precisava de um
+    // dono; `equal_fold` resolve sem criar string intermediária.
+    if !got_answer || !strings.equal_fold(answer, "s") {
         fmt.println("Setup finalizado sem alterações.")
         return
     }
@@ -236,10 +238,11 @@ interactive_setup :: proc() {
             fmt.printf("Modelo:   %s\n", new_model)
             fmt.printf("Telegram: %s\n", len(new_tg) > 0 ? "[Configurado]" : "[Vazio]")
             fmt.print("\nSalvar estas configurações? (s/N/b para voltar): ")
-            confirm := strings.to_lower(read_line_stdin())
-            if confirm == "s" {
+            confirm_input := read_line_stdin()
+            defer delete(confirm_input)
+            if strings.equal_fold(confirm_input, "s") {
                 step += 1 // Vai para o salvamento
-            } else if confirm == "b" {
+            } else if strings.equal_fold(confirm_input, "b") {
                 step -= 1
             } else {
                 fmt.println("Setup cancelado.")

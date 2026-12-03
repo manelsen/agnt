@@ -79,11 +79,13 @@ fetch_openrouter_free_models :: proc() -> [dynamic]Provider_Model_Info {
     }
 
     state, stdout, stderr, err := os.process_exec(desc, context.allocator)
+    // Imediatamente depois da chamada: o caminho de erro também alocou os
+    // buffers de stdout/stderr.
+    defer delete(stdout)
+    defer delete(stderr)
     if err != nil || state.exit_code != 0 {
         return models
     }
-    defer delete(stdout)
-    defer delete(stderr)
 
     JSON_Data :: struct {
         data: []struct {
@@ -96,7 +98,17 @@ fetch_openrouter_free_models :: proc() -> [dynamic]Provider_Model_Info {
     }
 
     resp: JSON_Data
-    if json.unmarshal(stdout, &resp) == nil {
+    defer {
+        for &m in resp.data {
+            if len(m.id) > 0 do delete(m.id)
+            if len(m.name) > 0 do delete(m.name)
+            if len(m.pricing.prompt) > 0 do delete(m.pricing.prompt)
+        }
+        delete(resp.data)
+    }
+    if unmarshal_err := json.unmarshal(stdout, &resp); unmarshal_err != nil {
+        discovery_json_error_destroy(unmarshal_err)
+    } else {
         for m in resp.data {
             if m.pricing.prompt == "0" {
                 append(&models, Provider_Model_Info{
@@ -150,11 +162,11 @@ fetch_generic_models :: proc(api_base: string, api_key: string) -> [dynamic]Prov
     }
 
     state, stdout, stderr, err := os.process_exec(desc, context.allocator)
+    defer delete(stdout)
+    defer delete(stderr)
     if err != nil || state.exit_code != 0 {
         return models
     }
-    defer delete(stdout)
-    defer delete(stderr)
 
     JSON_Data :: struct {
         data: []struct {
@@ -163,7 +175,15 @@ fetch_generic_models :: proc(api_base: string, api_key: string) -> [dynamic]Prov
     }
 
     resp: JSON_Data
-    if json.unmarshal(stdout, &resp) == nil {
+    defer {
+        for &m in resp.data {
+            if len(m.id) > 0 do delete(m.id)
+        }
+        delete(resp.data)
+    }
+    if unmarshal_err := json.unmarshal(stdout, &resp); unmarshal_err != nil {
+        discovery_json_error_destroy(unmarshal_err)
+    } else {
         for m in resp.data {
             append(&models, Provider_Model_Info{
                 id   = strings.clone(m.id),
@@ -245,4 +265,15 @@ parse_retry_after :: proc(headers_raw: string) -> time.Duration {
         }
     }
     return 0
+}
+
+// O erro de campo do `encoding/json` carrega `field` alocado pelo parser. A
+// descoberta só consulta o JSON, então libera o erro no mesmo lugar.
+discovery_json_error_destroy :: proc(err: json.Unmarshal_Error) {
+    #partial switch e in err {
+    case json.Unsupported_Type_Error:
+        if raw_data(e.field) != nil do delete(e.field)
+    case json.Unknown_Field_Error:
+        if raw_data(e.field) != nil do delete(e.field)
+    }
 }

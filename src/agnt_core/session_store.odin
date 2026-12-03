@@ -301,13 +301,14 @@ session_load :: proc(state_root: string) -> (session: agnt_types.Session, ok: bo
     return session, true
 }
 
-// Libera a sessão inteira (mensagens e id). O `metadata` é liberado à parte por
-// quem o preencheu, como no resto do agente.
+// Libera a sessão inteira: mensagens, id e metadata. O dono é a `Session`, não
+// cada chamador.
 session_destroy :: proc(s: ^agnt_types.Session) {
     for i in 0 ..< len(s.messages) {
         free_message_strings(&s.messages[i])
     }
     delete(s.messages)
     if len(s.id) > 0 do delete(s.id)
+    agnt_types.session_metadata_destroy(s)
     s^ = {}
 }
