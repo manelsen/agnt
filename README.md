@@ -18,19 +18,32 @@
 
 ### Prerequisites
 - **Odin Compiler** (dev-2026-12 ou mais recente)
-- **libsqlite3** (`sudo apt install libsqlite3-dev`)
-- **OpenSSL (`libssl`)** em runtime (carregada via `dlopen` para HTTPS; `ldd agnt` não exige headers no build)
+- **C compiler + CMake** para construir as dependências vendorizadas
+- **musl-tools** apenas para o binário 100% estático
+
+SQLite e mbedTLS são compilados a partir de `vendor/`; não é necessário
+`libsqlite3-dev` nem OpenSSL em runtime.
 
 ### Installation
 ```bash
 git clone https://github.com/manelsen/agnt
 cd agnt
-# Build normal
+./scripts/build-deps.sh          # mbedTLS + SQLite para glibc (dev/testes)
 odin build src -out:agnt
-# Build otimizado
+./agnt --setup
+
+# Binário único, estático (musl): build/agnt-static
+./scripts/build-static.sh
+```
+
+O build estático usa mbedTLS 3.x, SQLite amalgamation e musl; detalhes em
+[`docs/build-estatico.md`](docs/build-estatico.md).
+
+Para um build otimizado em glibc:
+
+```bash
 odin build src -out:agnt -o:speed
 strip agnt
-./agnt --setup
 ```
 
 > **Nota:** o Odin usa `clang` no passo de link. Se você só tem `gcc` instalado,
@@ -123,7 +136,8 @@ As ferramentas aparecem para o modelo com o prefixo `mcp__<servidor>__<tool>`
   oficial, Google). O Figma desktop, em `http://127.0.0.1:3845/mcp`, não exige
   auth e funciona sem nenhuma configuração extra.
 - **HTTP em processo:** as chamadas usam o cliente HTTP/1.1 próprio (TLS via
-  `dlopen` de `libssl`, com verificação estrita de hostname), sem subprocesso externo.
+  mbedTLS estático, com CA embutida e verificação estrita de hostname), sem
+  subprocesso externo.
 
 | Ecossistema | Transporte | Opção |
 | --- | --- | --- |
@@ -196,6 +210,7 @@ Para revogar o acesso, apague a entrada do servidor em
 ## 🧪 Tests
 
 ```bash
+./scripts/build-deps.sh   # uma vez, ou quando mudar vendor/
 odin test tests
 ```
 

@@ -4,7 +4,7 @@ package agnt_util
 // requisição e leitura da resposta.
 //
 // Separado de `http_client.odin` porque é a única parte que fala com o sistema
-// operacional e com a libssl — e porque era a maior fatia do arquivo original
+// operacional e com o TLS — e porque era a maior fatia do arquivo original
 // (`conn_exchange` sozinho tinha 240 linhas).
 
 import "core:c"
@@ -12,11 +12,12 @@ import "core:net"
 import "core:strings"
 import "core:time"
 
+Size_T :: c.size_t
+
 // Conexão aberta — TCP puro ou TCP + TLS.
 Conn :: struct {
-	sock:  net.TCP_Socket,
-	tls:   SSL,
-	ctx:   SSL_CTX,
+	sock:   net.TCP_Socket,
+	tls:    rawptr,
 	using_: bool,
 	secure: bool,
 }
@@ -45,83 +46,23 @@ conn_open :: proc(u: Url, timeout_in: time.Duration) -> (c: Conn, err: Http_Erro
 	c.sock = sock
 
 	if u.scheme == "https" {
-		if !tls_load() {
-			net.close(sock)
-			return {}, .Tls_Unavailable
-		}
-		// Um cstring só, compartilhado entre SNI e verificação de nome.
+		// O mbedTLS faz SNI e verificação do nome do servidor em
+		// `mbedtls_ssl_set_hostname`; a CA é o bundle embutido no binário.
 		host_c := strings.clone_to_cstring(u.host, context.temp_allocator)
-		lib := &ssl_state.lib
-		meth := lib.TLS_client_method()
-		ctx := lib.SSL_CTX_new(meth)
-		if ctx == nil {
+		errbuf: [512]u8
+		tls := agnt_tls_connect_pem(
+			c_int(int(sock)),
+			host_c,
+			raw_data(CA_BUNDLE),
+			Size_T(len(CA_BUNDLE)),
+			&errbuf[0],
+			Size_T(len(errbuf)),
+		)
+		if tls == nil {
 			net.close(sock)
 			return {}, .Tls_Handshake
 		}
-		// Verificação de certificado ligada. `set_default_verify_paths` usa o
-		// bundle do sistema (/etc/ssl/certs); sem ele, todo handshake falharia.
-		lib.SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, nil)
-		lib.SSL_CTX_set_default_verify_paths(ctx)
-
-		ssl := lib.SSL_new(ctx)
-		if ssl == nil {
-			lib.SSL_CTX_free(ctx)
-			net.close(sock)
-			return {}, .Tls_Handshake
-		}
-		// --- verificação do NOME no certificado ---
-		//
-		// `SSL_VERIFY_PEER` confirma só que o certificado foi assinado por uma
-		// CA confiável e não está expirado. NÃO confirma que ele é do host
-		// pedido: qualquer CA do sistema vale para qualquer domínio. Sem esta
-		// checagem, um proxy com CA corporativa instala um certificado emitido
-		// para `outro.dominio` e a conexão passa — comprovado antes da
-		// correção (`verify_result=0` com certificado de outro nome).
-		//
-		// É obrigatória, não opcional: sem os símbolos, o handshake falha em vez
-		// de degradar para "confia em qualquer certificado".
-		param := lib.SSL_get0_param(ssl)
-		// NÃO ligar `NO_PARTIAL_WILDCARDS` aqui: medido contra o OpenSSL,
-		// ele recusa `api.exemplo.com` para um certificado `*.exemplo.com`
-		// (que é válido e é o que CDNs usam) e ainda recusa `a.a.exemplo.com`.
-		// Sem a flag, o comportamento padrão já é o seguro: `a.a.exemplo.com`
-		// para certificado `*.a.exemplo.com` é rejeitado — ele só permitiria
-		// o caso "curinga parcial", que nenhuma CA emite.
-		//
-		// Qualquer falha daqui em diante libera ssl, ctx e socket.
-		if param == nil || lib.X509_VERIFY_PARAM_set1_host(param, host_c, 0) != 1 {
-			lib.SSL_free(ssl)
-			lib.SSL_CTX_free(ctx)
-			net.close(sock)
-			return {}, .Tls_Handshake
-		}
-
-		// SNI: sem isto, servidores com vários hosts no mesmo IP (a maioria dos
-		// CDNs) devolvem o certificado errado. Reusa o mesmo cstring.
-		lib.SSL_ctrl(ssl, SSL_CTRL_SET_TLSEXT_HOSTNAME, TLSEXT_NAMETYPE_host_name, rawptr(host_c))
-
-		fd := c_int(int(sock))
-		if lib.SSL_set_fd(ssl, fd) != 1 {
-			lib.SSL_free(ssl)
-			lib.SSL_CTX_free(ctx)
-			net.close(sock)
-			return {}, .Tls_Handshake
-		}
-		if lib.SSL_connect(ssl) != 1 {
-			lib.SSL_free(ssl)
-			lib.SSL_CTX_free(ctx)
-			net.close(sock)
-			return {}, .Tls_Handshake
-		}
-		if lib.SSL_get_verify_result(ssl) != 0 {
-			lib.SSL_free(ssl)
-			lib.SSL_CTX_free(ctx)
-			net.close(sock)
-			return {}, .Tls_Handshake
-		}
-
-		c.tls = ssl
-		c.ctx = ctx
+		c.tls = tls
 		c.secure = true
 	}
 
@@ -133,10 +74,7 @@ conn_open :: proc(u: Url, timeout_in: time.Duration) -> (c: Conn, err: Http_Erro
 conn_close :: proc(c: ^Conn) {
 	if !c.using_ do return
 	if c.secure && c.tls != nil {
-		ssl_state.lib.SSL_free(c.tls)
-	}
-	if c.ctx != nil {
-		ssl_state.lib.SSL_CTX_free(c.ctx)
+		agnt_tls_close(c.tls)
 	}
 	net.close(c.sock)
 	c.using_ = false
@@ -148,7 +86,15 @@ conn_write :: proc(c: ^Conn, data: []byte) -> Http_Error {
 	for offset < len(data) {
 		n: int
 		if c.secure {
-			written := ssl_state.lib.SSL_write(c.tls, rawptr(&data[offset]), c_int(len(data) - offset))
+			errbuf: [256]u8
+			written := agnt_tls_write(
+				c.tls,
+				rawptr(&data[offset]),
+				Size_T(int(len(data)) - offset),
+				&errbuf[0],
+				Size_T(len(errbuf)),
+			)
+			if written == -2 do return .Timeout
 			if written <= 0 do return .Closed
 			n = int(written)
 		} else {
@@ -164,14 +110,17 @@ conn_write :: proc(c: ^Conn, data: []byte) -> Http_Error {
 @(private)
 conn_read :: proc(c: ^Conn, buf: []byte) -> (n: int, err: Http_Error) {
 	if c.secure {
-		got := ssl_state.lib.SSL_read(c.tls, rawptr(raw_data(buf)), c_int(len(buf)))
+		errbuf: [256]u8
+		got := agnt_tls_read(
+			c.tls,
+			rawptr(raw_data(buf)),
+			Size_T(len(buf)),
+			&errbuf[0],
+			Size_T(len(errbuf)),
+		)
 		if got > 0 do return int(got), .None
-		switch ssl_state.lib.SSL_get_error(c.tls, got) {
-		case SSL_ERROR_ZERO_RETURN:
-			return 0, .None
-		case SSL_ERROR_WANT_READ, SSL_ERROR_WANT_WRITE:
-			return 0, .Timeout
-		}
+		if got == 0 do return 0, .None
+		if got == -2 do return 0, .Timeout
 		return 0, .Closed
 	}
 	got, recv_err := net.recv(c.sock, buf)

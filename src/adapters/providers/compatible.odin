@@ -262,7 +262,7 @@ describe_network_error :: proc(e: agnt_util.Http_Error) -> (hint: string, retrya
     switch e {
     case .Bad_Url:            return " (URL inválida — confira api_base)", false
     case .Unsupported_Scheme: return " (só http:// e https:// são suportados)", false
-    case .Tls_Unavailable:    return " (libssl não encontrada nesta máquina)", false
+    case .Tls_Unavailable:    return " (TLS não linkado neste binário)", false
     case .Dns:                return " (não foi possível resolver o host)", true
     case .Connect:            return " (conexão recusada — o servidor está no ar?)", true
     case .Tls_Handshake:      return " (falha de TLS — certificado ou protocolo)", false

@@ -803,7 +803,7 @@ que todas usem os mesmos helpers.
 - [x] P0/P1 tools, delegação e memória.
 - [x] P1 MCP stdio, OAuth e catálogo.
 - [x] P1 agente, agenda, Telegram e SSE.
-- [x] Integração: suíte completa (253 testes), `-vet -strict-style` e ASan (25 testes do gate).
+- [x] Integração: suíte completa (253 testes), `-vet -strict-style` e ASan (26 testes do gate).
 
 Gate de 2026-12-02: `scripts/check-memory.sh` verde. `Server` usa
 `runtime.heap_allocator()` para buffers que cruzam threads; o tracking allocator

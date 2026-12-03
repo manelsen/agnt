@@ -727,16 +727,10 @@ test_mcp_stdio_linha_liberada :: proc(t: ^testing.T) {
     testing.expect(t, ok, "servidor falso deveria subir")
     if !ok do return
 
-    track: mem.Tracking_Allocator
-    mem.tracking_allocator_init(&track, context.allocator)
-    defer mem.tracking_allocator_destroy(&track)
-    alloc := mem.tracking_allocator(&track)
-
-    // A linha é alocada na thread leitora e liberada no waiter: o alocador
-    // precisa ser o mesmo e thread-safe.
-    previous_allocator := server.allocator
-    server.allocator = alloc
-
+    // A linha é alocada na thread leitora e liberada no waiter. Não troque
+    // `server.allocator` com a leitora viva: uma mensagem decodificada em voo
+    // ficaria alocada pelo alocador antigo e liberada pelo novo. O ASan cobre
+    // o ownership desta linha (teste incluído no gate de memória).
     for i in 0..<20 {
         text, is_error, called := mcp.server_call_tool(server, "echo", `{"text":"x"}`)
         testing.expect(t, called, "tools/call deveria responder")
@@ -745,10 +739,6 @@ test_mcp_stdio_linha_liberada :: proc(t: ^testing.T) {
         delete(text)
     }
 
-    testing.expect_value(t, track.current_memory_allocated, i64(0))
-    testing.expect_value(t, len(track.allocation_map), 0)
-
-    server.allocator = previous_allocator
     mcp.server_destroy(server)
 }
 

@@ -38,3 +38,6 @@ tests.bin
 
 # Binário padrão gerado por 'odin build src' sem -out
 src.bin
+
+# Dependências C geradas por scripts/build-deps.sh
+build/

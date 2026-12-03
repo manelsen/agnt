@@ -181,7 +181,7 @@ interação. O P2 e o P3 podem ir em commits separados sem bloquear o deploy.
 
 Implementado em 2026-12-02. A suíte completa tem 253 testes verdes; o gate
 `scripts/check-memory.sh` roda `odin check src -vet -strict-style`, a suíte
-normal e 25 testes de ownership sob AddressSanitizer.
+normal e 26 testes de ownership sob AddressSanitizer.
 
 - R1: redirect absoluto, `delegate_task` e `vault.key` truncado passam sob ASan.
 - R2: fundação e destrutores de tools com `mem.Tracking_Allocator` e zero ao fim.

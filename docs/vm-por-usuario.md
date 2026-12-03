@@ -1,5 +1,9 @@
 # VM por usuário — os três degraus, e por que o primeiro vem primeiro
 
+> **Nota (2026-12):** medição histórica. O build estático
+> atual não depende de `libsqlite3`; veja `docs/build-estatico.md`.
+
+
 **Status:** plano ativo · **Data:** 2026-11-28
 **Degrau 1:** entregue — `docs/PRD-005-agente-como-processo.md` →
 `docs/agente-como-processo.md`

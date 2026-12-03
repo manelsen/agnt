@@ -1,5 +1,10 @@
 # Toolchain Odin, montada do zero neste sandbox
 
+> **Nota (2026-12):** registro histórico. O build atual vendoriza SQLite
+> e mbedTLS; use `./scripts/build-deps.sh` e não precisa de `libsqlite3-dev`
+> nem OpenSSL.
+
+
 Não havia `odin`, e os caminhos óbvios estavam bloqueados. Isto é o que
 funcionou, para não ser redescoberto. **Tudo abaixo foi executado.**
 
