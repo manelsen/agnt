@@ -1,5 +1,6 @@
 package mcp
 
+import "base:runtime"
 import "core:fmt"
 import "core:os"
 import "core:strconv"
@@ -365,7 +366,9 @@ Http_Options :: struct {
 server_start_http :: proc(name: string, url: string, opts: Http_Options = {}) -> (s: ^Server, ok: bool) {
     if len(url) == 0 do return nil, false
 
-    allocator := context.allocator
+    // Sem leitora stdio, mas o Server ainda pode ser usado por várias tools.
+    // Heap mantém o mesmo contrato thread-safe do transporte stdio.
+    allocator := runtime.heap_allocator()
     s = new(Server, allocator)
     s.allocator = allocator
     s.name = strings.clone(name, allocator)

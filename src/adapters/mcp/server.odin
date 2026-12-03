@@ -1,5 +1,6 @@
 package mcp
 
+import "base:runtime"
 import "core:os"
 import "core:thread"
 import "core:strings"
@@ -12,7 +13,10 @@ import "core:strings"
 server_start :: proc(name: string, command: []string) -> (s: ^Server, ok: bool) {
     if len(command) == 0 do return nil, false
 
-    allocator := context.allocator
+    // O leitor do stdio aloca e libera em outra thread. O `context.allocator`
+    // do chamador pode ser um tracking allocator de teste, não thread-safe;
+    // o estado do Server usa o heap, que é o alocador de produção.
+    allocator := runtime.heap_allocator()
     s = new(Server, allocator)
     s.allocator = allocator
     s.name = strings.clone(name, allocator)

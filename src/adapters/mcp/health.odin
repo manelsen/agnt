@@ -21,12 +21,15 @@ set_error :: proc(s: ^Server, msg: string) {
 server_set_error :: proc(s: ^Server, msg: string) {
     set_error(s, msg)
 }
-// Último erro do servidor (cópia: quem chama libera). Só leitura.
+// Último erro do servidor (cópia: quem chama libera com o alocador do
+// chamador). Só leitura. `s.last_error` pertence ao Server (heap, thread-safe);
+// a cópia devolvida usa `context.allocator` para que main/tools/testes a
+// liberem sem precisar consultar o alocador interno.
 server_last_error :: proc(s: ^Server) -> string {
     if s == nil do return ""
     sync.mutex_lock(&s.error_lock)
     defer sync.mutex_unlock(&s.error_lock)
-    return len(s.last_error) > 0 ? strings.clone(s.last_error, s.allocator) : ""
+    return len(s.last_error) > 0 ? strings.clone(s.last_error, context.allocator) : ""
 }
 
 // Quanto tempo o leitor dorme antes de reavaliar `reader_stop`.
