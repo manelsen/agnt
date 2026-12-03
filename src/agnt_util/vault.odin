@@ -76,14 +76,14 @@ vault_load_or_create_key :: proc(
 	path := vault_key_path(config_dir, context.temp_allocator)
 
 	if data, read_err := os.read_entire_file(path, allocator); read_err == nil {
-		defer if len(data) != VAULT_KEY_SIZE do delete(data)
 		if len(data) != VAULT_KEY_SIZE {
-			delete(data)
+			size := len(data)
+			delete(data, allocator)
 			return nil, false, fmt.aprintf(
 				"chave do cofre em %s tem %d bytes, esperava %d — recusando usar. "+
 				"Apague o arquivo para gerar outra (os segredos cifrados com a antiga "+
 				"deixam de abrir).",
-				path, len(data), VAULT_KEY_SIZE,
+				path, size, VAULT_KEY_SIZE,
 			)
 		}
 		return data, false, ""
@@ -95,12 +95,12 @@ vault_load_or_create_key :: proc(
 
 	raw := make([]byte, VAULT_KEY_SIZE, allocator)
 	if err_rand := vault_fill_random(raw); err_rand != "" {
-		delete(raw)
+		delete(raw, allocator)
 		return nil, false, err_rand
 	}
 
 	if write_err := os.write_entire_file(path, raw); write_err != nil {
-		delete(raw)
+		delete(raw, allocator)
 		return nil, false, fmt.aprintf("não consegui gravar a chave em %s: %v", path, write_err)
 	}
 	// 0600 ANTES de qualquer segredo ser cifrado com ela. `write_entire_file`
@@ -151,7 +151,7 @@ vault_seal :: proc(key: []byte, plaintext: []byte, allocator := context.allocato
 	chacha20poly1305.seal(&ctx, cipher, tag, nonce, aad, plaintext)
 
 	encoded, _ := base64.encode(blob, base64.ENC_TABLE, allocator)
-	defer delete(encoded)
+	defer delete(encoded, allocator)
 
 	return strings.concatenate({VAULT_MAGIC, "\n", encoded, "\n"}, allocator), ""
 }
@@ -178,7 +178,7 @@ vault_open :: proc(key: []byte, raw: string, allocator := context.allocator) -> 
 	if dec_err != nil {
 		return nil, true, fmt.aprintf("cofre corrompido: base64 inválido (%v)", dec_err)
 	}
-	defer delete(blob)
+	defer delete(blob, allocator)
 
 	if len(blob) < VAULT_NONCE_SIZE + VAULT_TAG_SIZE {
 		return nil, true, fmt.aprintf(
@@ -198,7 +198,7 @@ vault_open :: proc(key: []byte, raw: string, allocator := context.allocator) -> 
 	aad := VAULT_AAD_CHARS[:]
 
 	if !chacha20poly1305.open(&ctx, out, nonce, aad, cipher, tag) {
-		delete(out)
+		delete(out, allocator)
 		// Mensagem que diz o que fazer. "Erro de autenticação" sozinho manda o
 		// usuário procurar bug no código em vez de olhar a chave.
 		return nil, true, "não consegui abrir o cofre: chave errada ou arquivo alterado " +
@@ -227,11 +227,11 @@ vault_read_file :: proc(
 
 	plain, is_vault, open_err := vault_open(key, string(data), allocator)
 	if open_err != "" {
-		delete(data)
+		delete(data, allocator)
 		return nil, open_err
 	}
 	if is_vault {
-		delete(data)
+		delete(data, allocator)
 		return plain, ""
 	}
 
@@ -239,7 +239,7 @@ vault_read_file :: proc(
 	// segue com o segredo em mãos e tenta de novo na próxima; perder o acesso
 	// por causa de disco cheio seria pior que ficar um boot em claro.
 	if sealed, seal_err := vault_seal(key, data, allocator); seal_err == "" {
-		defer delete(sealed)
+		defer delete(sealed, allocator)
 		if write_err := os.write_entire_file(path, transmute([]byte)sealed); write_err == nil {
 			os.chmod(path, os.Permissions{.Read_User, .Write_User})
 			fmt.printf("[Cofre] %s cifrado (migração automática).\n", path)
@@ -261,7 +261,7 @@ vault_write_file :: proc(
 ) -> string {
 	sealed, seal_err := vault_seal(key, plaintext, allocator)
 	if seal_err != "" do return seal_err
-	defer delete(sealed)
+	defer delete(sealed, allocator)
 
 	return write_file_atomic(path, transmute([]byte)sealed, {.Read_User, .Write_User}, allocator)
 }

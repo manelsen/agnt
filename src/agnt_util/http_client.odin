@@ -28,6 +28,7 @@ package agnt_util
 //   http_body.odin    leitura de corpo: `Response_Reader`, chunked
 //   http_util.odin    utilitários: `url_resolve`, `int_to_string`, `c_int`
 
+import "core:mem"
 import "core:strings"
 import "core:time"
 
@@ -71,23 +72,40 @@ Header :: struct {
 }
 
 Http_Response :: struct {
-	status:  int,
-	headers: []Header, // todos os headers da resposta final, com strings clonadas
-	body:    []byte,
-	// URL final, depois de redirects — útil para resolver `Location` relativo.
-	final_url: string,
+	status:    int,
+	headers:   []Header, // todos os headers da resposta final, com strings clonadas
+	body:      []byte,
+	// Alocador que criou corpo, headers e as strings deles. Guardado para que
+	// `http_response_destroy` libere com o mesmo, sem depender do
+	// `context.allocator` de quem chama.
+	allocator: mem.Allocator,
 }
 
-// Libera corpo, headers e as strings dos headers. Quem recebe uma
-// `Http_Response` deve chamar isto (ou dar free equivalente) — `delete` no
-// corpo sozinho deixaria os nomes e valores dos headers vazando.
-http_response_destroy :: proc(resp: ^Http_Response) {
-	delete(resp.body)
-	for h in resp.headers {
-		delete(h.name)
-		delete(h.value)
+// Libera as strings de um array dinâmico de headers e o próprio array.
+headers_destroy :: proc(headers: ^[dynamic]Header, allocator := context.allocator) {
+	for h in headers^ {
+		delete(h.name, allocator)
+		delete(h.value, allocator)
 	}
-	delete(resp.headers)
+	delete(headers^)
+	headers^ = nil
+}
+
+// Libera corpo e headers com o alocador que os criou. Quem recebe uma
+// `Http_Response` deve chamar isto — `delete` no corpo sozinho deixaria os
+// nomes e valores dos headers vazando.
+http_response_destroy :: proc(resp: ^Http_Response) {
+	allocator := resp.allocator
+	// Resposta zero (devolvida em erro) não tem alocador gravado: os slices são
+	// vazios e qualquer alocador serve para o no-op.
+	if allocator.procedure == nil do allocator = context.allocator
+
+	delete(resp.body, allocator)
+	for h in resp.headers {
+		delete(h.name, allocator)
+		delete(h.value, allocator)
+	}
+	delete(resp.headers, allocator)
 	resp^ = {}
 }
 
@@ -122,6 +140,9 @@ http_do :: proc(
 	}
 	resp, err = http_do_stream(req, opts, &state, http_collect_chunk, allocator)
 	if state.over {
+		// A leitura parou no teto, mas os headers da resposta já estão
+		// alocados: ninguém mais os recebe.
+		http_response_destroy(&resp)
 		return {}, .Too_Large
 	}
 	if err == .None {
@@ -159,13 +180,16 @@ http_do_stream :: proc(
 ) -> (resp: Http_Response, err: Http_Error) {
 	req := req_in
 	url := req.url
+	url_owned := false
+	defer if url_owned do delete(url, allocator)
 	redirects := 0
 
 	for {
-		u, ok := url_parse(url)
+		u, ok := url_parse(url, allocator)
 		if !ok {
 			return {}, .Bad_Url
 		}
+		defer url_destroy(&u, allocator)
 
 		conn: Conn
 		switch u.scheme {
@@ -185,24 +209,28 @@ http_do_stream :: proc(
 		// Um redirect vira outra requisição: o corpo original só pode ser
 		// reenviado quando o método não muda.
 		headers_out: [dynamic]Header
-		status, location, location_owned, rerr := conn_exchange(&conn, u, req, !opts.no_redirect, user, on_chunk, &headers_out)
+		headers_out.allocator = allocator
+		// `location` sai com posse única de `conn_exchange`, mesmo em erro.
+		status, location, rerr := conn_exchange(&conn, u, req, !opts.no_redirect, user, on_chunk, &headers_out, allocator)
 		conn_close(&conn)
 
-		switch {
-		case rerr == .Too_Large:
-			return {}, .Too_Large
-		case rerr != .None:
+		if rerr != .None {
+			delete(location, allocator)
+			headers_destroy(&headers_out, allocator)
 			return {}, rerr
 		}
 
 		if status >= 300 && status < 400 && len(location) > 0 && !opts.no_redirect {
 			redirects += 1
 			if redirects > Http_Max_Redirects {
-				delete(location_owned)
+				delete(location, allocator)
+				headers_destroy(&headers_out, allocator)
 				return {}, .Too_Many_Redirects
 			}
-			next, resolve_ok := url_resolve(u, location)
-			delete(location_owned)
+			next, resolve_ok := url_resolve(u, location, allocator)
+			delete(location, allocator)
+			// O hop de redirect não transfere `headers_out` para `resp`.
+			headers_destroy(&headers_out, allocator)
 			if !resolve_ok {
 				return {}, .Protocol
 			}
@@ -211,14 +239,16 @@ http_do_stream :: proc(
 				req.method = "GET"
 				req.body = ""
 			}
+			if url_owned do delete(url, allocator)
 			url = next
+			url_owned = true
 			continue
 		}
 
-		delete(location_owned)
+		delete(location, allocator)
 		resp.status = status
-		resp.final_url = url
 		resp.headers = headers_out[:]
+		resp.allocator = allocator
 		return resp, .None
 	}
 }

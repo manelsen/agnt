@@ -11,6 +11,8 @@ package tests
 // estado na mesma máquina. Ele não resiste — a chave mora ao lado. Ver
 // docs/cofre-de-segredos.md §modelo de ameaça.
 
+import "base:runtime"
+import "core:mem"
 import "core:os"
 import "core:strings"
 import "core:testing"
@@ -163,8 +165,36 @@ test_cofre_chave_com_tamanho_errado_e_recusada :: proc(t: ^testing.T) {
 	_ = os.write_entire_file(path, transmute([]byte)string("curta"))
 
 	_, _, err := agnt_util.vault_load_or_create_key(dir)
+	defer if len(err) > 0 do delete(err)
 	testing.expect(t, len(err) > 0, "chave truncada deveria ser recusada, não usada")
 	testing.expect(t, strings.contains(err, "bytes"), "mensagem deveria falar de tamanho: %s", err)
+}
+
+@(test)
+test_cofre_chave_truncada_sem_double_free :: proc(t: ^testing.T) {
+	// Regressão: `vault_load_or_create_key` tinha `defer delete(data)` e um
+	// segundo `delete(data)` no caminho de tamanho errado. O tracking allocator
+	// tolera o double free; o heap real (e o ASan) não.
+	dir := vault_tmp_dir(t, "truncada_heap")
+	defer os.remove_all(dir)
+	defer delete(dir)
+
+	path := agnt_util.vault_key_path(dir, context.temp_allocator)
+	_ = os.write_entire_file(path, transmute([]byte)string("curta"))
+
+	// O alocador padrão do runner é uma rollback stack: free vira no-op e o
+	// double free passaria despercebido. Com o heap real, ASan aborta no
+	// segundo free. O `context.allocator` também precisa ser o heap porque o
+	// caminho defeituoso libera com ele, não com o alocador da leitura.
+	orig := context.allocator
+	context.allocator = runtime.heap_allocator()
+	key, created, err := agnt_util.vault_load_or_create_key(dir, runtime.heap_allocator())
+	context.allocator = orig
+	defer if len(err) > 0 do delete(err, runtime.heap_allocator())
+
+	testing.expect(t, key == nil, "chave truncada não pode ser usada")
+	testing.expect(t, !created, "não deveria criar outra chave")
+	testing.expect(t, len(err) > 0, "deveria explicar o erro")
 }
 
 @(test)

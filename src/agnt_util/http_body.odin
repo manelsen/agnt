@@ -6,6 +6,7 @@ package agnt_util
 // Está separada do transporte porque é a parte que erra com servidor malformado
 // (chunk sem terminador, tamanho não numérico) e precisa de teste próprio.
 
+import "core:mem"
 import "core:strings"
 
 // Buffer de leitura com "empurra de volta": o parser precisa ler linha a linha
@@ -17,14 +18,16 @@ Response_Reader :: struct {
 	end:        int,
 	user:       rawptr,
 	on_chunk:   Http_Chunk_Cb,
+	allocator:  mem.Allocator,
 	eof:        bool,
 }
 
 @(private)
-reader_init :: proc(r: ^Response_Reader, c: ^Conn, user: rawptr, on_chunk: Http_Chunk_Cb) {
+reader_init :: proc(r: ^Response_Reader, c: ^Conn, user: rawptr, on_chunk: Http_Chunk_Cb, allocator := context.allocator) {
 	r.conn = c
 	r.user = user
 	r.on_chunk = on_chunk
+	r.allocator = allocator
 }
 
 // Próximo byte, ou -1 no fim.
@@ -53,7 +56,7 @@ reader_byte :: proc(r: ^Response_Reader) -> (b: byte, ok: bool) {
 // `session_id` chegava corrompido no servidor.
 @(private)
 reader_read_until :: proc(r: ^Response_Reader, delim: byte) -> (line: []byte, err: Http_Error) {
-	acc := make([dynamic]byte, context.allocator)
+	acc := make([dynamic]byte, r.allocator)
 	for {
 		b, ok := reader_byte(r)
 		if !ok {
@@ -98,10 +101,10 @@ read_chunked :: proc(r: ^Response_Reader) -> Http_Error {
 	for {
 		size_line, err := reader_read_until(r, '\n')
 		if err != .None {
-			delete(size_line)
+			delete(size_line, r.allocator)
 			return err
 		}
-		defer delete(size_line)
+		defer delete(size_line, r.allocator)
 		text := strings.trim_space(string(size_line))
 		// Extensão de chunk depois de ';' não interessa.
 		if semi := strings.index_byte(text, ';'); semi >= 0 do text = text[:semi]
@@ -126,11 +129,11 @@ read_chunked :: proc(r: ^Response_Reader) -> Http_Error {
 			for {
 				t, terr := reader_read_until(r, '\n')
 				if terr != .None {
-					delete(t)
+					delete(t, r.allocator)
 					return terr
 				}
 				done_trailer := len(strings.trim_space(string(t))) == 0
-				delete(t)
+				delete(t, r.allocator)
 				if done_trailer do return .None
 			}
 		}
@@ -149,7 +152,7 @@ read_chunked :: proc(r: ^Response_Reader) -> Http_Error {
 
 		// CRLF depois do chunk.
 		crlf, cerr := reader_read_until(r, '\n')
-		delete(crlf)
+		delete(crlf, r.allocator)
 		if cerr != .None do return cerr
 	}
 }
