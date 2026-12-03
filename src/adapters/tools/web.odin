@@ -1,10 +1,10 @@
 package tools
 
 import "../../agnt_ports"
+import "../../agnt_util"
 import "core:os"
 import "core:fmt"
 import "core:strings"
-import "core:encoding/json"
 import "core:path/filepath"
 import "core:time"
 import "core:strconv"
@@ -16,29 +16,32 @@ Web_Tool_Data :: struct {
 // --- Web Fetch (Lê uma página e salva no workspace) ---
 web_fetch_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_Result {
     data := cast(^Web_Tool_Data)self
-    
-    Args :: struct { url: string }
-    args: Args
-    if json.unmarshal(transmute([]byte)args_json, &args) != nil {
-        return {false, "", "URL inválida"}
-    }
 
-    fmt.printf("[Tool] Fetching URL: %s\n", args.url)
+    args := agnt_util.args_parse(args_json)
+    defer agnt_util.args_destroy(&args)
+    if !args.ok {
+        return {false, "", strings.clone("URL inválida")}
+    }
+    url := agnt_util.args_string(&args, "url")
+
+    fmt.printf("[Tool] Fetching URL: %s\n", url)
 
     desc := os.Process_Desc {
         command = []string{
-            "curl", "-sL", "--max-time", "30", "-A", "Mozilla/5.0", args.url,
+            "curl", "-sL", "--max-time", "30", "-A", "Mozilla/5.0", url,
             // status HTTP ao final, para diferenciar 404 de página vazia
             "-w", "\n%{http_code}",
         },
     }
 
     state, stdout, stderr, err := os.process_exec(desc, context.allocator)
-    if err != nil || state.exit_code != 0 {
-        return {false, "", "Falha ao acessar a página (rede ou URL inválida)"}
-    }
+    // O processo pode falhar antes do status: os buffers voltam alocados e
+    // precisam ser liberados em TODOS os caminhos, inclusive no erro.
     defer delete(stdout)
     defer delete(stderr)
+    if err != nil || state.exit_code != 0 {
+        return {false, "", strings.clone("Falha ao acessar a página (rede ou URL inválida)")}
+    }
 
     raw := string(stdout)
     http_status := 0
@@ -49,10 +52,10 @@ web_fetch_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_Resul
         }
     }
     if http_status >= 400 {
-        return {false, "", fmt.tprintf("A página respondeu HTTP %d", http_status)}
+        return {false, "", fmt.aprintf("A página respondeu HTTP %d", http_status)}
     }
     if len(raw) == 0 {
-        return {false, "", "A página retornou conteúdo vazio"}
+        return {false, "", strings.clone("A página retornou conteúdo vazio")}
     }
 
     // Gera um nome de arquivo baseado no timestamp
@@ -102,15 +105,16 @@ web_fetch_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_Resul
 // --- Web Search ---
 web_search_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_Result {
     // (Lógica permanece similar, mas agora usa data.workspace_path se necessário)
-    Args :: struct { query: string }
-    args: Args
-    if json.unmarshal(transmute([]byte)args_json, &args) != nil {
-        return {false, "", "Query inválida"}
+    args := agnt_util.args_parse(args_json)
+    defer agnt_util.args_destroy(&args)
+    if !args.ok {
+        return {false, "", strings.clone("Query inválida")}
     }
+    query := agnt_util.args_string(&args, "query")
 
-    fmt.printf("[Tool] Searching: %s\n", args.query)
+    fmt.printf("[Tool] Searching: %s\n", query)
 
-    encoded := url_encode(args.query)
+    encoded := url_encode(query)
     defer delete(encoded)
     search_url := fmt.tprintf("https://duckduckgo.com/html/?q=%s", encoded)
 
@@ -122,16 +126,14 @@ web_search_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_Resu
     }
 
     state, stdout, stderr, err := os.process_exec(desc, context.allocator)
+    defer delete(stdout)
+    defer delete(stderr)
     if err != nil || state.exit_code != 0 {
-        delete(stdout)
-        delete(stderr)
         detail := err != nil ? fmt.aprintf("%v", err) : fmt.aprintf("curl saiu com código %d", state.exit_code)
         msg := fmt.aprintf("Falha na busca (rede indisponível ou serviço bloqueado): %s", detail)
         delete(detail)
         return {false, "", msg}
     }
-    defer delete(stdout)
-    defer delete(stderr)
 
     raw := string(stdout)
     http_status := 0
@@ -149,14 +151,14 @@ web_search_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_Resu
         if len(err_detail) > 0 {
             return {false, "", fmt.aprintf("Falha de rede na busca: %s", err_detail)}
         }
-        return {false, "", "Falha de rede na busca (sem conexão com o DuckDuckGo)"}
+        return {false, "", strings.clone("Falha de rede na busca (sem conexão com o DuckDuckGo)")}
     }
     if http_status >= 400 {
         return {false, "", fmt.aprintf("O DuckDuckGo respondeu HTTP %d (busca bloqueada ou indisponível)", http_status)}
     }
 
     if len(raw) == 0 {
-        return {false, "", "A busca não retornou conteúdo"}
+        return {false, "", strings.clone("A busca não retornou conteúdo")}
     }
 
     // O modelo não deve receber o HTML inteiro da página de resultados:
@@ -310,4 +312,18 @@ clean_search_url :: proc(url: string, allocator := context.allocator) -> string 
         encoded = encoded[:amp]
     }
     return url_decode(encoded, allocator)
+}
+
+// O destrutor é dono do `data` compartilhado (as duas tools usam o mesmo
+// `Web_Tool_Data`) e do array.
+destroy_web_tools :: proc(tools: ^[dynamic]agnt_ports.Tool) {
+    if tools == nil do return
+    if len(tools^) > 0 {
+        if data := cast(^Web_Tool_Data)tools[0].data; data != nil {
+            if len(data.workspace_path) > 0 do delete(data.workspace_path)
+            free(data)
+        }
+    }
+    delete(tools^)
+    tools^ = nil
 }

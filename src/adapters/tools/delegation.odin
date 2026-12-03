@@ -2,10 +2,10 @@ package tools
 
 import "../../agnt_ports"
 import "../../agnt_types"
+import "../../agnt_util"
 import "../providers"
 import "core:strings"
 import "core:time"
-import "core:encoding/json"
 
 // --- One-Shot Channel (Para Sub-Agentes) ---
 OneShot_Channel :: struct {
@@ -54,36 +54,35 @@ Delegation_Tool_Data :: struct {
 delegate_task_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_Result {
     data := cast(^Delegation_Tool_Data)self
     
-    Args :: struct { identity: string, task: string }
-    args: Args
-    if json.unmarshal(transmute([]byte)args_json, &args) != nil {
-        return {false, "", "Argumentos inválidos. Esperado: {\"identity\": \"...\", \"task\": \"...\"}"}
+    args := agnt_util.args_parse(args_json)
+    defer agnt_util.args_destroy(&args)
+    if !args.ok {
+        return {false, "", strings.clone("Argumentos inválidos. Esperado: {\"identity\": \"...\", \"task\": \"...\"}")}
     }
+    identity := agnt_util.args_string(&args, "identity")
+    task := agnt_util.args_string(&args, "task")
 
     // Cria a sessão isolada
     session := new(agnt_types.Session)
     session.id = "sub-agent-session"
     session.messages = make([dynamic]agnt_types.Message)
     defer {
-        for m in session.messages {
-            delete(m.content)
-            delete(m.tool_calls)
-        }
+        for &m in session.messages do agnt_types.message_destroy(&m)
         delete(session.messages)
         free(session)
     }
 
     // Configura o Provider para o sub-agente
     provider := providers.make_compatible_provider(data.api_base, data.api_key, data.model)
+    defer providers.destroy_compatible_provider(&provider)
 
     // Configura ferramentas base (Sem recursão de delegação para evitar loops infinitos)
     workspace_tools := make_workspace_tools(data.workspace)
-    defer delete(workspace_tools)
+    defer destroy_workspace_tools(&workspace_tools)
     web_tools := make_web_tools(data.workspace)
-    defer delete(web_tools)
+    defer destroy_web_tools(&web_tools)
     exec_tools := make_execution_tools(data.workspace, data.state_root)
-    defer destroy_execution_tools(exec_tools)
-    defer delete(exec_tools)
+    defer destroy_execution_tools(&exec_tools)
 
     sub_tools := make([dynamic]agnt_ports.Tool)
     defer delete(sub_tools)
@@ -94,7 +93,7 @@ delegate_task_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_R
     // Injeta a identidade como System prompt
     append(&session.messages, agnt_types.Message{
         role = .System,
-        content = strings.clone(args.identity),
+        content = strings.clone(identity),
         timestamp = time.now(),
         tool_calls = make([dynamic]agnt_types.Tool_Call),
     })
@@ -102,7 +101,7 @@ delegate_task_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_R
     // Adiciona a tarefa como User prompt
     append(&session.messages, agnt_types.Message{
         role = .User,
-        content = strings.clone(args.task),
+        content = strings.clone(task),
         timestamp = time.now(),
         tool_calls = make([dynamic]agnt_types.Tool_Call),
     })
@@ -114,7 +113,7 @@ delegate_task_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_R
     for _ in 0..<10 { // Máximo de 10 passos para evitar loops infinitos
         reply, success := provider.complete(provider.data, session, sub_tools[:], extra_system)
         if !success {
-            return {false, "", "Falha na inferência do sub-agente."}
+            return {false, "", strings.clone("Falha na inferência do sub-agente.")}
         }
 
         if len(reply.tool_calls) > 0 {
@@ -127,10 +126,15 @@ delegate_task_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_R
                         tool_msg := agnt_types.Message {
                             role = .Tool,
                             content = strings.clone(result.success ? result.output : result.error),
-                            tool_call_id = tc.id,
+                            // `tc.id` pertence à reply, que entra na sessão e é
+                            // liberada no defer: o tool message precisa da cópia.
+                            tool_call_id = strings.clone(tc.id),
                             timestamp = time.now(),
                             tool_calls = make([dynamic]agnt_types.Tool_Call),
                         }
+                        // Contrato de `Tool_Result`: o chamador libera as strings
+                        // depois de copiar o texto escolhido.
+                        agnt_ports.tool_result_destroy(&result)
                         append(&session.messages, tool_msg)
                         tool_found = true
                         break
@@ -140,7 +144,7 @@ delegate_task_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_R
                     append(&session.messages, agnt_types.Message {
                         role = .Tool,
                         content = strings.clone("Erro: Ferramenta não encontrada."),
-                        tool_call_id = tc.id,
+                        tool_call_id = strings.clone(tc.id),
                         timestamp = time.now(),
                         tool_calls = make([dynamic]agnt_types.Tool_Call),
                     })
@@ -149,11 +153,15 @@ delegate_task_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_R
             continue // Próximo ciclo para enviar resultados
         }
 
-        // Se não houver tool calls, é a resposta final
-        return {true, reply.content, ""}
+        // Se não houver tool calls, é a resposta final. O conteúdo é
+        // transferido para o resultado; o resto da `reply` é liberado aqui.
+        content := reply.content
+        reply.content = ""
+        agnt_types.message_destroy(&reply)
+        return {true, content, ""}
     }
 
-    return {false, "", "Sub-agente excedeu o limite máximo de turnos (10)."}
+    return {false, "", strings.clone("Sub-agente excedeu o limite máximo de turnos (10).")}
 }
 
 make_delegation_tools :: proc(api_base: string, api_key: string, model: string, workspace: string, state_root := "") -> [dynamic]agnt_ports.Tool {
@@ -176,4 +184,22 @@ make_delegation_tools :: proc(api_base: string, api_key: string, model: string, 
     })
 
     return tools
+}
+
+// O construtor clona todos os campos; o destrutor é dono do `data` e do array.
+// O chamador registra UM defer, na ordem inversa da criação.
+destroy_delegation_tools :: proc(tools: ^[dynamic]agnt_ports.Tool) {
+    if tools == nil do return
+    if len(tools^) > 0 {
+        if data := cast(^Delegation_Tool_Data)tools[0].data; data != nil {
+            if len(data.api_base) > 0 do delete(data.api_base)
+            if len(data.api_key) > 0 do delete(data.api_key)
+            if len(data.model) > 0 do delete(data.model)
+            if len(data.workspace) > 0 do delete(data.workspace)
+            if len(data.state_root) > 0 do delete(data.state_root)
+            free(data)
+        }
+    }
+    delete(tools^)
+    tools^ = nil
 }

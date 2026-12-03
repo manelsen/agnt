@@ -81,9 +81,14 @@ test_tool_runner_preserva_ordem :: proc(t: ^testing.T) {
 	slow := Fake_Data{race = &race, sleep_ms = 120, lock = &shared}
 	mid := Fake_Data{race = &race, sleep_ms = 60, lock = &shared}
 	fast := Fake_Data{race = &race, sleep_ms = 10, lock = &shared}
-	// `seen` guarda o argumento RECEBIDO, que o teste passou como literal:
-	// não veio do alocador, então `delete` nele é bad free. Só o array é nosso.
-	defer { delete(slow.seen); delete(mid.seen); delete(fast.seen) }
+	// `fake_exec` clona o argumento recebido em `seen`; libere cada elemento
+	// antes do array. O argumento original do teste é literal e não é liberado.
+	defer {
+		for &seen in slow.seen do delete(seen)
+		for &seen in mid.seen do delete(seen)
+		for &seen in fast.seen do delete(seen)
+		delete(slow.seen); delete(mid.seen); delete(fast.seen)
+	}
 
 	tools := []agnt_ports.Tool {
 		make_fake_tool("lento", &slow),
@@ -100,9 +105,11 @@ test_tool_runner_preserva_ordem :: proc(t: ^testing.T) {
 	outcomes := agnt_core.run_tool_calls(calls, tools)
 	elapsed := time.since(start)
 	defer {
-		// `output`/`error` vêm do `fake_exec` e são literais ("primeiro!"):
-		// não são alocação do runner. O que é nosso é o array `outcomes`.
-		_ = outcomes
+		// Contrato de `Tool_Result`: a saída é alocação da tool; o chamador
+		// libera depois de copiar. `fake_exec` devolve `strings.concatenate`.
+		for o in outcomes {
+			if len(o.result.output) > 0 do delete(o.result.output)
+		}
 		delete(outcomes)
 	}
 
@@ -138,9 +145,11 @@ test_tool_runner_mesmo_recurso_serializa :: proc(t: ^testing.T) {
 
 	outcomes := agnt_core.run_tool_calls(calls, tools)
 	defer {
-		// `output`/`error` vêm do `fake_exec` e são literais ("primeiro!"):
-		// não são alocação do runner. O que é nosso é o array `outcomes`.
-		_ = outcomes
+		// Contrato de `Tool_Result`: a saída é alocação da tool; o chamador
+		// libera depois de copiar. `fake_exec` devolve `strings.concatenate`.
+		for o in outcomes {
+			if len(o.result.output) > 0 do delete(o.result.output)
+		}
 		delete(outcomes)
 	}
 
@@ -170,9 +179,11 @@ test_tool_runner_recursos_diferentes_paralelizam :: proc(t: ^testing.T) {
 	outcomes := agnt_core.run_tool_calls(calls, tools)
 	elapsed := time.since(start)
 	defer {
-		// `output`/`error` vêm do `fake_exec` e são literais ("primeiro!"):
-		// não são alocação do runner. O que é nosso é o array `outcomes`.
-		_ = outcomes
+		// Contrato de `Tool_Result`: a saída é alocação da tool; o chamador
+		// libera depois de copiar. `fake_exec` devolve `strings.concatenate`.
+		for o in outcomes {
+			if len(o.result.output) > 0 do delete(o.result.output)
+		}
 		delete(outcomes)
 	}
 
@@ -192,9 +203,11 @@ test_tool_runner_tool_inexistente :: proc(t: ^testing.T) {
 
 	outcomes := agnt_core.run_tool_calls(calls, tools)
 	defer {
-		// `output`/`error` vêm do `fake_exec` e são literais ("primeiro!"):
-		// não são alocação do runner. O que é nosso é o array `outcomes`.
-		_ = outcomes
+		// Contrato de `Tool_Result`: a saída é alocação da tool; o chamador
+		// libera depois de copiar. `fake_exec` devolve `strings.concatenate`.
+		for o in outcomes {
+			if len(o.result.output) > 0 do delete(o.result.output)
+		}
 		delete(outcomes)
 	}
 
@@ -276,9 +289,11 @@ test_runner_trunca_saida_de_tool :: proc(t: ^testing.T) {
 
 	outcomes := agnt_core.run_tool_calls(calls, tools)
 	defer {
-		// `output`/`error` vêm do `fake_exec` e são literais ("primeiro!"):
-		// não são alocação do runner. O que é nosso é o array `outcomes`.
-		_ = outcomes
+		// Contrato de `Tool_Result`: a saída é alocação da tool; o chamador
+		// libera depois de copiar. `fake_exec` devolve `strings.concatenate`.
+		for o in outcomes {
+			if len(o.result.output) > 0 do delete(o.result.output)
+		}
 		delete(outcomes)
 	}
 
@@ -432,4 +447,22 @@ test_orcamento_e_debito_concorrente_correto :: proc(t: ^testing.T) {
 		"%d chamadas concorrentes guardaram %d bytes; orçamento era %d",
 		n, total, agnt_core.MAX_TURN_OUTPUT)
 	testing.expect_value(t, len(outcomes), n)
+}
+
+@(test)
+test_tool_runner_1000_calls_sem_vazamento :: proc(t: ^testing.T) {
+	race: Race
+	data := Fake_Data{race = &race}
+	tools := []agnt_ports.Tool{make_fake_tool("eco", &data)}
+	call := make_call("unico", "eco", "x")
+
+	for _ in 0..<1000 {
+		outcomes := agnt_core.run_tool_calls([]agnt_types.Tool_Call{call}, tools)
+		testing.expect_value(t, len(outcomes), 1)
+		if len(outcomes) == 1 {
+			testing.expect_value(t, outcomes[0].result.output, "x!")
+			delete(outcomes[0].result.output)
+		}
+		delete(outcomes)
+	}
 }
