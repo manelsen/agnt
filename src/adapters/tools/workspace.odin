@@ -1,10 +1,10 @@
 package tools
 
 import "../../agnt_ports"
+import "../../agnt_util"
 import "core:os"
 import "core:fmt"
 import "core:strings"
-import "core:encoding/json"
 
 Workspace_Tool_Data :: struct {
     workspace_path: string,
@@ -13,6 +13,19 @@ Workspace_Tool_Data :: struct {
     sandbox:    Sandbox_Plan,
     // Tetos de recurso do `run_shell_command`. Zero = sem teto.
     limits:     Resource_Limits,
+}
+
+// Libera um `Workspace_Tool_Data` completo. Chamado pelos destrutores de
+// tools: o `data` é compartilhado por todas as tools do conjunto, então ele é
+// liberado uma vez, aqui.
+workspace_tool_data_destroy :: proc(data: ^Workspace_Tool_Data) {
+    if data == nil do return
+    if len(data.workspace_path) > 0 do delete(data.workspace_path)
+    if len(data.state_root) > 0 do delete(data.state_root)
+    if len(data.sandbox.bwrap) > 0 do delete(data.sandbox.bwrap)
+    if len(data.sandbox.reason) > 0 do delete(data.sandbox.reason)
+    if len(data.sandbox.prlimit) > 0 do delete(data.sandbox.prlimit)
+    free(data)
 }
 
 
@@ -160,18 +173,19 @@ root_normalized :: proc(p: string, allocator := context.allocator) -> string {
 list_files_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_Result {
     data := cast(^Workspace_Tool_Data)self
 
-    Args :: struct { path: string }
-    args: Args
-    // `path` é opcional: sem ele, lista a raiz do workspace.
-    if len(strings.trim_space(args_json)) > 0 {
-        _ = json.unmarshal(transmute([]byte)args_json, &args)
+    args := agnt_util.args_parse(args_json)
+    defer agnt_util.args_destroy(&args)
+    // `path` é opcional: sem argumentos, lista a raiz do workspace.
+    if len(strings.trim_space(args_json)) > 0 && !args.ok {
+        return {false, "", strings.clone("Argumentos inválidos")}
     }
+    requested := agnt_util.args_string(&args, "path")
 
     target := data.workspace_path
     target_owned := false
     defer if target_owned do delete(target)
-    if len(args.path) > 0 {
-        resolved, resolved_ok, reason := workspace_resolve(data.workspace_path, args.path)
+    if len(requested) > 0 {
+        resolved, resolved_ok, reason := workspace_resolve(data.workspace_path, requested)
         if !resolved_ok {
             return {false, "", fmt.aprintf("Erro: %s", reason)}
         }
@@ -187,7 +201,7 @@ list_files_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_Resu
 
     infos, read_err := os.read_dir(handle, -1, context.allocator)
     if read_err != nil {
-        return {false, "", "Erro ao ler diretório"}
+        return {false, "", strings.clone("Erro ao ler diretório")}
     }
     defer {
         for info in infos {
@@ -209,15 +223,15 @@ list_files_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_Resu
 // --- Read File ---
 read_file_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_Result {
     data := cast(^Workspace_Tool_Data)self
-    
-    // Parse args
-    Args :: struct { path: string }
-    args: Args
-    if json.unmarshal(transmute([]byte)args_json, &args) != nil {
-        return {false, "", "Argumentos inválidos"}
-    }
 
-    full_path, resolved, reason := workspace_resolve(data.workspace_path, args.path)
+    args := agnt_util.args_parse(args_json)
+    defer agnt_util.args_destroy(&args)
+    if !args.ok {
+        return {false, "", strings.clone("Argumentos inválidos")}
+    }
+    requested := agnt_util.args_string(&args, "path")
+
+    full_path, resolved, reason := workspace_resolve(data.workspace_path, requested)
     if !resolved {
         return {false, "", fmt.aprintf("Erro: %s", reason)}
     }
@@ -225,7 +239,7 @@ read_file_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_Resul
 
     content, ok := os.read_entire_file(full_path, context.allocator)
     if ok != nil {
-        return {false, "", "Arquivo não encontrado ou erro de leitura"}
+        return {false, "", strings.clone("Arquivo não encontrado ou erro de leitura")}
     }
     defer delete(content)
 
@@ -235,14 +249,16 @@ read_file_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_Resul
 // --- Write File ---
 write_file_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_Result {
     data := cast(^Workspace_Tool_Data)self
-    
-    Args :: struct { path: string, content: string }
-    args: Args
-    if json.unmarshal(transmute([]byte)args_json, &args) != nil {
-        return {false, "", "Argumentos inválidos"}
-    }
 
-    full_path, resolved, reason := workspace_resolve(data.workspace_path, args.path)
+    args := agnt_util.args_parse(args_json)
+    defer agnt_util.args_destroy(&args)
+    if !args.ok {
+        return {false, "", strings.clone("Argumentos inválidos")}
+    }
+    requested := agnt_util.args_string(&args, "path")
+    content := agnt_util.args_string(&args, "content")
+
+    full_path, resolved, reason := workspace_resolve(data.workspace_path, requested)
     if !resolved {
         return {false, "", fmt.aprintf("Erro: %s", reason)}
     }
@@ -253,11 +269,11 @@ write_file_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_Resu
         _ = os.make_directory_all(full_path[:slash])
     }
 
-    if err := os.write_entire_file(full_path, transmute([]byte)args.content); err != nil {
+    if err := os.write_entire_file(full_path, transmute([]byte)content); err != nil {
         return {false, "", fmt.aprintf("Erro ao escrever arquivo: %v", err)}
     }
 
-    return {true, strings.clone(fmt.tprintf("Arquivo '%s' escrito com sucesso.", args.path)), ""}
+    return {true, strings.clone(fmt.tprintf("Arquivo '%s' escrito com sucesso.", requested)), ""}
 }
 
 make_workspace_tools :: proc(workspace_path: string) -> [dynamic]agnt_ports.Tool {
@@ -292,4 +308,15 @@ make_workspace_tools :: proc(workspace_path: string) -> [dynamic]agnt_ports.Tool
     })
 
     return tools
+}
+
+// O destrutor é dono do `data` compartilhado e do array. O chamador registra
+// UM defer; nunca `delete(tools)` separado.
+destroy_workspace_tools :: proc(tools: ^[dynamic]agnt_ports.Tool) {
+    if tools == nil do return
+    if len(tools^) > 0 {
+        workspace_tool_data_destroy(cast(^Workspace_Tool_Data)tools[0].data)
+    }
+    delete(tools^)
+    tools^ = nil
 }

@@ -12,9 +12,11 @@ package tests
 // Ver docs/RFC-003-sandbox-do-shell.md §5.
 
 import "core:testing"
+import "core:mem"
 import "core:os"
 import "core:strings"
 
+import agnt_util "../src/agnt_util"
 import agnt_tools "../src/adapters/tools"
 
 // --- R1: modo por variável de ambiente ---
@@ -92,7 +94,7 @@ test_sandbox_argv_corta_rede_por_padrao :: proc(t: ^testing.T) {
 	defer { os.remove_all(dir); os.remove_all(state) }
 
 	argv := agnt_tools.sandbox_build_argv(make_plan(), "echo oi", profile_para(dir, state))
-	defer delete(argv)
+	defer agnt_util.strings_slice_destroy(argv)
 
 	testing.expect_value(t, argv[0], "/usr/bin/bwrap")
 	testing.expect(t, contains(argv, "--unshare-all"), "sem --unshare-all não há isolamento")
@@ -113,7 +115,7 @@ test_sandbox_argv_rede_sob_pedido :: proc(t: ^testing.T) {
 	defer { os.remove_all(dir); os.remove_all(state) }
 
 	argv := agnt_tools.sandbox_build_argv(make_plan(), "curl https://exemplo", profile_para(dir, state, true))
-	defer delete(argv)
+	defer agnt_util.strings_slice_destroy(argv)
 
 	testing.expect(t, contains(argv, "--share-net"), "network=true precisa liberar a rede")
 }
@@ -127,7 +129,7 @@ test_sandbox_argv_monta_workspace_rw_e_estado_ro :: proc(t: ^testing.T) {
 	defer { os.remove_all(dir); os.remove_all(state) }
 
 	argv := agnt_tools.sandbox_build_argv(make_plan(), "ls", profile_para(dir, state))
-	defer delete(argv)
+	defer agnt_util.strings_slice_destroy(argv)
 
 	// O workspace é o ÚNICO caminho gravável.
 	testing.expect(t, contains_pair(argv, "--bind", dir), "workspace precisa ser --bind (rw)")
@@ -173,7 +175,7 @@ test_sandbox_argv_nao_monta_diretorio_inexistente :: proc(t: ^testing.T) {
 		host_dirs  = []string{ "/usr", "/nao_existe_agnt_xyz" },
 	}
 	argv := agnt_tools.sandbox_build_argv(make_plan(), "true", profile)
-	defer delete(argv)
+	defer agnt_util.strings_slice_destroy(argv)
 
 	testing.expect(t, contains(argv, "/usr"))
 	testing.expect(t, !contains(argv, "/nao_existe_agnt_xyz"),
@@ -191,7 +193,7 @@ test_sandbox_argv_omite_estado_quando_dentro_do_workspace :: proc(t: ^testing.T)
 	defer os.remove_all(root)
 
 	argv := agnt_tools.sandbox_build_argv(make_plan(), "true", profile_para(dir, root))
-	defer delete(argv)
+	defer agnt_util.strings_slice_destroy(argv)
 
 	testing.expect(t, !contains_pair(argv, "--ro-bind", root),
 		"estado dentro do workspace não pode ser montado ro por cima do bind rw")
@@ -252,7 +254,7 @@ test_sandbox_argv_nao_tem_argumento_vazio :: proc(t: ^testing.T) {
 	defer os.remove_all(dir)
 
 	argv := agnt_tools.sandbox_build_argv(make_plan(), "echo oi", profile_para(dir, ""))
-	defer delete(argv)
+	defer agnt_util.strings_slice_destroy(argv)
 
 	for a, i in argv {
 		testing.expectf(t, len(a) > 0, "argumento vazio na posição %d do argv", i)
@@ -288,7 +290,7 @@ profile_com_limites :: proc(ws, state: string, mem_mb, cpu_secs: int) -> agnt_to
 @(test)
 test_limites_argv_tem_teto_de_memoria_e_cpu :: proc(t: ^testing.T) {
 	argv := agnt_tools.sandbox_limits_argv(plan_com_prlimit(), {memory_mb = 512, cpu_secs = 60})
-	defer delete(argv)
+	defer agnt_util.strings_slice_destroy(argv)
 
 	testing.expect_value(t, len(argv), 5)
 	testing.expect_value(t, argv[0], "/usr/bin/prlimit")
@@ -305,7 +307,7 @@ test_limites_argv_sem_memoria_omite_as_e_data :: proc(t: ^testing.T) {
 	// `0` significa "sem teto", não "teto de zero byte" — que mataria qualquer
 	// comando na primeira alocação.
 	argv := agnt_tools.sandbox_limits_argv(plan_com_prlimit(), {memory_mb = 0, cpu_secs = 30})
-	defer delete(argv)
+	defer agnt_util.strings_slice_destroy(argv)
 
 	testing.expect_value(t, len(argv), 3)
 	testing.expect_value(t, argv[0], "/usr/bin/prlimit")
@@ -340,7 +342,7 @@ test_limites_prefixo_entra_no_argv_do_sandbox :: proc(t: ^testing.T) {
 		"echo oi",
 		profile_com_limites(dir, "", 256, 10),
 	)
-	defer delete(argv)
+	defer agnt_util.strings_slice_destroy(argv)
 
 	// prlimit vem ANTES do bwrap: o limite vale para o sandbox inteiro,
 	// incluindo o próprio bwrap.
@@ -438,4 +440,50 @@ except MemoryError:
 			}
 		}
 	}
+}
+
+// --- Ownership do argv do sandbox ---
+//
+// `sandbox_limits_argv` e `sandbox_build_argv` devolvem uma lista cujos
+// elementos precisam pertencer ao chamador: o `strings_slice_destroy` libera
+// cada string e depois o array. Enquanto os literais do plano forem devolvidos
+// por empréstimo, o destroy acusa bad free.
+@(test)
+test_sandbox_argv_elementos_pertencem_ao_chamador :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	track.bad_free_callback = mem.tracking_allocator_bad_free_callback_add_to_array
+	defer mem.tracking_allocator_destroy(&track)
+
+	orig := context.allocator
+	context.allocator = mem.tracking_allocator(&track)
+	defer context.allocator = orig
+
+	plan := make_plan() // literais fabricados: o destroy não pode tocá-los
+	profile := profile_para("/tmp/agnt_sb_mem_ws", "/tmp/agnt_sb_mem_state")
+	argv := agnt_tools.sandbox_build_argv(plan, "echo oi", profile)
+	testing.expect(t, len(argv) > 0)
+	agnt_util.strings_slice_destroy(argv)
+
+	testing.expect_value(t, track.current_memory_allocated, i64(0))
+	testing.expect_value(t, len(track.bad_free_array), 0)
+}
+
+@(test)
+test_sandbox_limites_argv_elementos_pertencem_ao_chamador :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	track.bad_free_callback = mem.tracking_allocator_bad_free_callback_add_to_array
+	defer mem.tracking_allocator_destroy(&track)
+
+	orig := context.allocator
+	context.allocator = mem.tracking_allocator(&track)
+	defer context.allocator = orig
+
+	argv := agnt_tools.sandbox_limits_argv(plan_com_prlimit(), {memory_mb = 512, cpu_secs = 60})
+	testing.expect_value(t, len(argv), 5)
+	agnt_util.strings_slice_destroy(argv)
+
+	testing.expect_value(t, track.current_memory_allocated, i64(0))
+	testing.expect_value(t, len(track.bad_free_array), 0)
 }

@@ -186,7 +186,10 @@ sandbox_limits_argv :: proc(plan: Sandbox_Plan, limits: Resource_Limits) -> []st
     if !plan.prlimit_found do return argv[:]
     if limits.memory_mb <= 0 && limits.cpu_secs <= 0 do return argv[:]
 
-    append(&argv, plan.prlimit)
+    // Todo elemento devolvido é do chamador: `strings_slice_destroy` libera
+    // cada string e depois o array. Emprestar `plan.prlimit` fazia o destroy
+    // tocar memória do plano (bad free).
+    append(&argv, strings.clone(plan.prlimit))
     if limits.memory_mb > 0 {
         // Bytes explícitos, NÃO sufixo `M`: medido, o `prlimit` do util-linux
         // 2.38 interpreta `--as=64M` como 64 BYTES. O processo morre com
@@ -203,8 +206,13 @@ sandbox_limits_argv :: proc(plan: Sandbox_Plan, limits: Resource_Limits) -> []st
     if limits.cpu_secs > 0 {
         append(&argv, fmt.aprintf("--cpu=%d", limits.cpu_secs))
     }
-    append(&argv, "--")
+    append(&argv, strings.clone("--"))
     return argv[:]
+}
+
+// Acrescenta uma cópia. O array devolvido é dono de cada elemento.
+argv_push_clone :: proc(argv: ^[dynamic]string, value: string) {
+    append(argv, strings.clone(value))
 }
 
 // Monta o argv do sandbox. Função pura: o teste compara a lista inteira sem
@@ -216,40 +224,58 @@ sandbox_build_argv :: proc(
 ) -> []string {
     argv := make([dynamic]string)
 
-    for arg in sandbox_limits_argv(plan, profile.limits) {
+    // `sandbox_limits_argv` já devolve elementos alocados: a posse dos
+    // elementos é transferida para o argv final, e só o array é liberado.
+    limits_argv := sandbox_limits_argv(plan, profile.limits)
+    defer delete(limits_argv)
+    for arg in limits_argv {
         append(&argv, arg)
     }
 
-    append(&argv, plan.bwrap)
-    append(&argv, "--unshare-all")     // net, pid, ipc, uts, cgroup, user
+    argv_push_clone(&argv, plan.bwrap)
+    argv_push_clone(&argv, "--unshare-all")     // net, pid, ipc, uts, cgroup, user
     if profile.network {
-        append(&argv, "--share-net")   // a rede do host volta, sob pedido
+        argv_push_clone(&argv, "--share-net")   // a rede do host volta, sob pedido
     }
-    append(&argv, "--die-with-parent") // agente morre → sandbox morre
-    append(&argv, "--new-session")     // TIOCSTI não injeta no pai
-    append(&argv, "--proc", "/proc")
-    append(&argv, "--dev", "/dev")
+    argv_push_clone(&argv, "--die-with-parent") // agente morre → sandbox morre
+    argv_push_clone(&argv, "--new-session")     // TIOCSTI não injeta no pai
+    argv_push_clone(&argv, "--proc")
+    argv_push_clone(&argv, "/proc")
+    argv_push_clone(&argv, "--dev")
+    argv_push_clone(&argv, "/dev")
 
     dirs := profile.host_dirs if len(profile.host_dirs) > 0 else DEFAULT_HOST_DIRS[:]
     for dir in dirs {
         if !os.exists(dir) do continue
-        append(&argv, "--ro-bind", dir, dir)
+        argv_push_clone(&argv, "--ro-bind")
+        argv_push_clone(&argv, dir)
+        argv_push_clone(&argv, dir)
     }
 
     // Workspace: o único caminho gravável.
     if len(profile.workspace) > 0 && os.exists(profile.workspace) {
-        append(&argv, "--bind", profile.workspace, "/workspace")
-        append(&argv, "--chdir", "/workspace")
-        append(&argv, "--setenv", "HOME", "/workspace")
+        argv_push_clone(&argv, "--bind")
+        argv_push_clone(&argv, profile.workspace)
+        argv_push_clone(&argv, "/workspace")
+        argv_push_clone(&argv, "--chdir")
+        argv_push_clone(&argv, "/workspace")
+        argv_push_clone(&argv, "--setenv")
+        argv_push_clone(&argv, "HOME")
+        argv_push_clone(&argv, "/workspace")
     }
 
     // Diretório de estado: SOMENTE LEITURA, e nunca por cima do workspace.
     if len(profile.state_root) > 0 && os.exists(profile.state_root) &&
        !strings.has_prefix(profile.workspace, profile.state_root) {
-        append(&argv, "--ro-bind", profile.state_root, "/agnt")
+        argv_push_clone(&argv, "--ro-bind")
+        argv_push_clone(&argv, profile.state_root)
+        argv_push_clone(&argv, "/agnt")
     }
 
-    append(&argv, "--", "bash", "-c", command)
+    argv_push_clone(&argv, "--")
+    argv_push_clone(&argv, "bash")
+    argv_push_clone(&argv, "-c")
+    argv_push_clone(&argv, command)
     return argv[:]
 }
 

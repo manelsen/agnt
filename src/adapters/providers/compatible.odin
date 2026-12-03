@@ -524,3 +524,17 @@ make_compatible_provider :: proc(api_base: string, api_key: string, model: strin
         status_hint = compatible_status_hint,
     }
 }
+
+// Libera o provedor criado por `make_compatible_provider`.
+//
+// `api_key`, `api_base` e `model` são empréstimos do chamador (o construtor
+// não os clona); o único dono aqui é `last_error`, escrito por
+// `compatible_set_error` a cada falha.
+destroy_compatible_provider :: proc(p: ^agnt_ports.Provider) {
+    if p == nil do return
+    if data := cast(^Compatible_Provider)p.data; data != nil {
+        if len(data.last_error) > 0 do delete(data.last_error)
+        free(data)
+    }
+    p^ = {}
+}

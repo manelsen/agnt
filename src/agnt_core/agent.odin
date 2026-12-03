@@ -148,40 +148,53 @@ agent_run_turn :: proc(a: ^Agent, msg: agnt_types.Message) -> (should_exit: bool
 
     fmt.printf("[Core] Nova msg: %s\n", msg.content)
 
+    // `Channel.send` empresta a mensagem: só a sessão (ou o destroy abaixo)
+    // assume a posse. A partir do `append`, o histórico é o dono.
+    owned_msg := msg
+    msg_owned := true
+    defer if msg_owned do agnt_types.message_destroy(&owned_msg)
+
     // Comandos especiais do canal CLI
     trimmed := strings.trim_space(msg.content)
     if trimmed == "/exit" || trimmed == "/quit" {
-        a.channel.send(a.channel.data, agnt_types.Message{
+        notice := agnt_types.Message{
             role = .Assistant,
-            content = "Até logo!",
+            content = strings.clone("Até logo!"),
             timestamp = time.now(),
             tool_calls = make([dynamic]agnt_types.Tool_Call, context.temp_allocator),
-        })
+        }
+        a.channel.send(a.channel.data, notice)
+        agnt_types.message_destroy(&notice)
         return true
     }
     if trimmed == "/help" {
-        a.channel.send(a.channel.data, agnt_types.Message{
+        notice := agnt_types.Message{
             role = .Assistant,
-            content = "Comandos disponíveis:\n" +
+            content = strings.clone("Comandos disponíveis:\n" +
                       "  /help      - mostra esta ajuda\n" +
                       "  /bootstrap - reativa o modo de configuração de identidade\n" +
                       "  /memory    - lista o que está na memória SQLite\n" +
                       "  /exit      - encerra o agente\n" +
-                      "Qualquer outra coisa é enviada ao modelo.",
+                      "Qualquer outra coisa é enviada ao modelo."),
             timestamp = time.now(),
             tool_calls = make([dynamic]agnt_types.Tool_Call, context.temp_allocator),
-        })
+        }
+        a.channel.send(a.channel.data, notice)
+        agnt_types.message_destroy(&notice)
         return false
     }
     if trimmed == "/memory" {
+        // O `content` da notificação é o próprio dump; `message_destroy` o
+        // libera, então não há `defer delete(dump)` paralelo.
         dump := memory_db_dump(a.persistent_memory)
-        defer delete(dump)
-        a.channel.send(a.channel.data, agnt_types.Message{
+        notice := agnt_types.Message{
             role = .Assistant,
             content = dump,
             timestamp = time.now(),
             tool_calls = make([dynamic]agnt_types.Tool_Call, context.temp_allocator),
-        })
+        }
+        a.channel.send(a.channel.data, notice)
+        agnt_types.message_destroy(&notice)
         return false
     }
 
@@ -189,18 +202,21 @@ agent_run_turn :: proc(a: ^Agent, msg: agnt_types.Message) -> (should_exit: bool
     if strings.has_prefix(msg.content, "/bootstrap") {
         a.is_first_run = true
         fmt.println("[Core] Modo Bootstrap reativado manualmente pelo usuário.")
-        a.channel.send(a.channel.data, agnt_types.Message{
+        notice := agnt_types.Message{
             role = .Assistant,
-            content = "Comando recebido. Modo Bootstrap reativado! Como posso ajudar na configuração da minha identidade?",
+            content = strings.clone("Comando recebido. Modo Bootstrap reativado! Como posso ajudar na configuração da minha identidade?"),
             timestamp = time.now(),
             tool_calls = make([dynamic]agnt_types.Tool_Call, context.temp_allocator),
-        })
+        }
+        a.channel.send(a.channel.data, notice)
+        agnt_types.message_destroy(&notice)
         return false
     }
 
         // Adiciona a mensagem do usuário à sessão
         dbg("[Debug Agent] Adicionando msg à sessão...")
-        append(&a.session.messages, msg)
+        append(&a.session.messages, owned_msg)
+        msg_owned = false
         when #config(DEBUG_MEM, false) {
             fmt.printf("[DBG mem] antes do trim: %d msgs, RSS? (build debug)\n", len(a.session.messages))
         }
@@ -250,8 +266,8 @@ agent_run_turn :: proc(a: ^Agent, msg: agnt_types.Message) -> (should_exit: bool
                 dbg("[Debug Agent] Buscando memória RAM...")
                 mem_results := memory_recall(a.memory, last_msg.content, 3)
 
-                db_results: [dynamic]Memory_Entry
-                graph_results: [dynamic]string
+                db_results: Memory_Entries
+                graph_results: Relation_List
                 if a.persistent_memory != nil {
                     dbg("[Debug Agent] Buscando memória SQLite...")
                     db_results = memory_db_recall(a.persistent_memory, last_msg.content)
@@ -260,11 +276,11 @@ agent_run_turn :: proc(a: ^Agent, msg: agnt_types.Message) -> (should_exit: bool
                     graph_results = memory_db_trace(a.persistent_memory, last_msg.content)
                 }
 
-                if len(mem_results) > 0 || len(db_results) > 0 || len(graph_results) > 0 {
+                if len(mem_results) > 0 || len(db_results.items) > 0 || len(graph_results.items) > 0 {
                     dbg("[Debug Agent] Gerando contexto de memória...")
                     append(&extra_system, agnt_types.Message {
                         role = .System,
-                        content = build_memory_context(mem_results[:], db_results[:], graph_results[:], context.temp_allocator),
+                        content = build_memory_context(mem_results[:], db_results.items[:], graph_results.items[:], context.temp_allocator),
                         timestamp = time.now(),
                     })
                 }
@@ -272,8 +288,8 @@ agent_run_turn :: proc(a: ^Agent, msg: agnt_types.Message) -> (should_exit: bool
                 // Liberação explícita: `defer` dentro de `if` só roda no retorno
                 // da função, o que acumularia memória a cada turno de tool.
                 delete(mem_results)
-                delete(db_results)
-                delete(graph_results)
+                memory_entries_destroy(&db_results)
+                relations_destroy(&graph_results)
             }
 
             // 3.0 Fronteira: prazo do turno.
@@ -284,7 +300,7 @@ agent_run_turn :: proc(a: ^Agent, msg: agnt_types.Message) -> (should_exit: bool
             if expired, elapsed := turn_clock_expired(&clock); expired {
                 fmt.printf("[Core] Turno excedeu %v (decorrido: %v); encerrando.\n",
                     clock.deadline, elapsed)
-                a.channel.send(a.channel.data, agnt_types.Message{
+                notice := agnt_types.Message{
                     role = .Assistant,
                     content = strings.clone(fmt.tprintf(
                         "Parei: este turno passou do prazo de %v (decorrido: %v) depois de %d ciclo(s) de ferramentas. " +
@@ -292,7 +308,9 @@ agent_run_turn :: proc(a: ^Agent, msg: agnt_types.Message) -> (should_exit: bool
                         clock.deadline, elapsed, tool_rounds)),
                     timestamp = time.now(),
                     tool_calls = make([dynamic]agnt_types.Tool_Call),
-                })
+                }
+                a.channel.send(a.channel.data, notice)
+                agnt_types.message_destroy(&notice)
                 break
             }
 
@@ -302,17 +320,25 @@ agent_run_turn :: proc(a: ^Agent, msg: agnt_types.Message) -> (should_exit: bool
             reply, success := a.provider.complete(a.provider.data, a.session, a.tools[:], extra_system[:])
             dbg(fmt.tprintf("[Debug Agent] Complete retornado. Success: %v", success))
 
+            // Enquanto não entrar na sessão, o `reply` é desta função. Um
+            // `break` no limite de tools ou uma falha no meio do turno não
+            // podem deixar as strings do provedor para trás.
+            reply_owned := true
+            defer if reply_owned do agnt_types.message_destroy(&reply)
+
             if !success {
                 reason := ""
                 if a.provider.last_error != nil do reason = a.provider.last_error(a.provider.data)
                 if len(reason) > 0 {
                     fmt.printf("[Core Error] Falha na resposta do LLM: %s\n", reason)
-                    a.channel.send(a.channel.data, agnt_types.Message{
+                    notice := agnt_types.Message{
                         role = .Assistant,
                         content = strings.clone(fmt.tprintf("Não consegui falar com o provedor.\n%s", reason)),
                         timestamp = time.now(),
                         tool_calls = make([dynamic]agnt_types.Tool_Call),
-                    })
+                    }
+                    a.channel.send(a.channel.data, notice)
+                    agnt_types.message_destroy(&notice)
                 } else {
                     fmt.println("[Core Error] Falha na resposta do LLM.")
                 }
@@ -324,7 +350,7 @@ agent_run_turn :: proc(a: ^Agent, msg: agnt_types.Message) -> (should_exit: bool
                 tool_rounds += 1
                 if tool_rounds > MAX_TOOL_ITERATIONS {
                     fmt.printf("[Core] Limite de %d ciclos de tools atingido; encerrando o turno.\n", MAX_TOOL_ITERATIONS)
-                    a.channel.send(a.channel.data, agnt_types.Message{
+                    notice := agnt_types.Message{
                         role = .Assistant,
                         content = strings.clone(fmt.tprintf(
                             "Parei após %d ciclos de ferramentas sem chegar a uma resposta final. " +
@@ -332,12 +358,15 @@ agent_run_turn :: proc(a: ^Agent, msg: agnt_types.Message) -> (should_exit: bool
                             MAX_TOOL_ITERATIONS)),
                         timestamp = time.now(),
                         tool_calls = make([dynamic]agnt_types.Tool_Call),
-                    })
+                    }
+                    a.channel.send(a.channel.data, notice)
+                    agnt_types.message_destroy(&notice)
                     break
                 }
 
                 fmt.printf("[Core] IA solicitou %d tool calls.\n", len(reply.tool_calls))
                 append(&a.session.messages, reply)
+                reply_owned = false
 
                 // Tools independentes do mesmo turno rodam em paralelo; a
                 // ordem dos resultados é preservada (a API exige).
@@ -373,8 +402,7 @@ agent_run_turn :: proc(a: ^Agent, msg: agnt_types.Message) -> (should_exit: bool
                     // `result.output` grande fica num bloco separado e não pode
                     // ser realocado depois de guardado na sessão.
                     content := strings.clone(result.success ? result.output : result.error)
-                    if len(result.output) > 0 do delete(result.output)
-                    if len(result.error) > 0 do delete(result.error)
+                    agnt_ports.tool_result_destroy(&result)
 
                     append(&a.session.messages, agnt_types.Message {
                         role = .Tool,
@@ -393,6 +421,7 @@ agent_run_turn :: proc(a: ^Agent, msg: agnt_types.Message) -> (should_exit: bool
             // 6. Resposta final sem ferramentas
             fmt.printf("[Core] Resposta gerada: %s\n", reply.content)
             append(&a.session.messages, reply)
+            reply_owned = false
             a.channel.send(a.channel.data, reply)
             break
         }

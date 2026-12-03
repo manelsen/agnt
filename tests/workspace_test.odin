@@ -1,6 +1,7 @@
 package tests
 
 import "core:fmt"
+import "core:mem"
 import "core:os"
 import "core:sync"
 import "core:testing"
@@ -149,13 +150,7 @@ test_tool_read_file_nao_escapa :: proc(t: ^testing.T) {
     defer ws_teardown(root)
 
     workspace_tools := tools.make_workspace_tools(root)
-    defer {
-        // `make_workspace_tools` cria UM `Workspace_Tool_Data` e o compartilha
-        // entre todos os tools: liberar por tool é double free (o leak
-        // detector apontava 2 bad frees por teste). Libera uma vez.
-        if len(workspace_tools) > 0 do free(workspace_tools[0].data)
-        delete(workspace_tools)
-    }
+    defer tools.destroy_workspace_tools(&workspace_tools)
 
     read_tool: agnt_ports.Tool
     for tool in workspace_tools {
@@ -187,13 +182,7 @@ test_tool_write_file_nao_escapa :: proc(t: ^testing.T) {
     _ = os.remove(outside)
 
     workspace_tools := tools.make_workspace_tools(root)
-    defer {
-        // `make_workspace_tools` cria UM `Workspace_Tool_Data` e o compartilha
-        // entre todos os tools: liberar por tool é double free (o leak
-        // detector apontava 2 bad frees por teste). Libera uma vez.
-        if len(workspace_tools) > 0 do free(workspace_tools[0].data)
-        delete(workspace_tools)
-    }
+    defer tools.destroy_workspace_tools(&workspace_tools)
 
     write_tool: agnt_ports.Tool
     for tool in workspace_tools {
@@ -229,6 +218,7 @@ test_temp_file_modo_e_nome_aleatorio :: proc(t: ^testing.T) {
     info, err := os.stat(path, context.allocator)
     testing.expect(t, err == nil, "arquivo deveria existir")
     if err == nil {
+        defer os.file_info_delete(info, context.allocator)
         testing.expect(t, .Read_Other not_in info.mode, "não pode ser legível por outros")
         testing.expect(t, .Read_Group not_in info.mode, "não pode ser legível pelo grupo")
         testing.expect(t, .Write_User in info.mode)
@@ -265,4 +255,74 @@ test_temp_file_nomes_distintos :: proc(t: ^testing.T) {
             testing.expect(t, many[i] != many[j], "mkstemp devolveu nome repetido")
         }
     }
+}
+
+// --- Argumentos das tools de workspace ---
+//
+// `read_file`, `write_file` e `list_files` decodificam os argumentos com
+// `json.unmarshal` e nunca liberam as strings. O tracking tem que voltar a zero
+// depois de cada resultado destruído.
+@(test)
+test_workspace_tools_liberam_argumentos :: proc(t: ^testing.T) {
+	R, ok := setup_ws(t)
+	if !ok do return
+	defer ws_teardown(R)
+
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	track.bad_free_callback = mem.tracking_allocator_bad_free_callback_add_to_array
+	defer mem.tracking_allocator_destroy(&track)
+
+	orig := context.allocator
+	context.allocator = mem.tracking_allocator(&track)
+	defer context.allocator = orig
+
+	data := tools.Workspace_Tool_Data{ workspace_path = R }
+
+	read := tools.read_file_exec(&data, `{"path":"sub/arquivo.txt"}`)
+	testing.expect(t, read.success)
+	testing.expect_value(t, read.output, "conteudo")
+	agnt_ports.tool_result_destroy(&read)
+
+	write := tools.write_file_exec(&data, `{"path":"novo.txt","content":"novo conteudo"}`)
+	testing.expect(t, write.success)
+	agnt_ports.tool_result_destroy(&write)
+
+	list := tools.list_files_exec(&data, `{"path":"sub"}`)
+	testing.expect(t, list.success)
+	agnt_ports.tool_result_destroy(&list)
+
+	testing.expect_value(t, track.current_memory_allocated, i64(0))
+	testing.expect_value(t, len(track.bad_free_array), 0)
+}
+
+// --- Destruição das tools de workspace ---
+//
+// O chamador cria por responsabilidade e o destrutor é dono do `data`
+// compartilhado e do array. Sem isso, `delegation.odin` tinha dois defers
+// concorrentes e o `data` vazava.
+@(test)
+test_workspace_tools_destroy_libera_data_e_array :: proc(t: ^testing.T) {
+	R, ok := setup_ws(t)
+	if !ok do return
+	defer ws_teardown(R)
+
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	track.bad_free_callback = mem.tracking_allocator_bad_free_callback_add_to_array
+	defer mem.tracking_allocator_destroy(&track)
+
+	orig := context.allocator
+	context.allocator = mem.tracking_allocator(&track)
+	defer context.allocator = orig
+
+	workspace_tools := tools.make_workspace_tools(R)
+	testing.expect(t, len(workspace_tools) > 0)
+
+	tools.destroy_workspace_tools(&workspace_tools)
+	testing.expect_value(t, len(workspace_tools), 0)
+	tools.destroy_workspace_tools(&workspace_tools)
+
+	testing.expect_value(t, track.current_memory_allocated, i64(0))
+	testing.expect_value(t, len(track.bad_free_array), 0)
 }

@@ -1,12 +1,12 @@
 package tools
 
 import "../../agnt_ports"
+import "../../agnt_util"
 import "core:os"
 import "core:fmt"
 import "core:strings"
 import "core:thread"
 import "core:time"
-import "core:encoding/json"
 import "core:sys/linux"
 
 // --- Run Shell Command ---
@@ -26,15 +26,17 @@ Shell_Timeout    :: 60 * time.Second
 Shell_Max_Output :: 256 * 1024   // o runner corta para 32 KB depois
 
 run_shell_command_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_Result {
-    args: Args
-    if json.unmarshal(transmute([]byte)args_json, &args) != nil {
-        return {false, "", "Argumentos inválidos. Esperado: {\"command\": \"...\"}"}
+    args := agnt_util.args_parse(args_json)
+    defer agnt_util.args_destroy(&args)
+    if !args.ok {
+        return {false, "", strings.clone("Argumentos inválidos. Esperado: {\"command\": \"...\"}")}
     }
-    if len(strings.trim_space(args.command)) == 0 {
-        return {false, "", "Comando vazio."}
+    command := agnt_util.args_string(&args, "command")
+    if len(strings.trim_space(command)) == 0 {
+        return {false, "", strings.clone("Comando vazio.")}
     }
-
-    Args :: struct { command: string, timeout_seconds: int, network: bool }
+    timeout_seconds := agnt_util.args_int(&args, "timeout_seconds")
+    network := agnt_util.args_bool(&args, "network")
 
     // O workspace vem no `data` do tool; nil em teste roda no cwd do agente.
     workspace := ""
@@ -68,34 +70,32 @@ run_shell_command_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.To
     }
 
     limit := Shell_Timeout
-    if args.timeout_seconds > 0 do limit = time.Duration(args.timeout_seconds) * time.Second
+    if timeout_seconds > 0 do limit = time.Duration(timeout_seconds) * time.Second
 
     out_r, out_w, pipe_err := os.pipe()
     if pipe_err != nil {
         return {false, "", fmt.aprintf("Falha ao criar pipe: %v", pipe_err)}
     }
 
-    // O `setsid` continua: o sandbox também precisa de grupo de processos
-    // próprio para `kill(-pgid)` no timeout.
-    //
-    // Com sandbox: `setsid bwrap ... -- bash -c <comando>`. Os argumentos vêm
-    // de `sandbox_build_argv`, testado como dado puro.
+    // O argv é montado com elementos próprios e liberado depois do
+    // `process_start` — que copia os argumentos antes do fork. Assim nenhum
+    // ponteiro do argv aponta para `limits_argv`/`inner` já liberados.
     argv: []string
     if plan.mode != .Off && plan.available {
         profile := Sandbox_Profile {
             workspace  = workspace,
             state_root = state_root,
-            network    = args.network,
+            network    = network,
             limits     = limits,
         }
-        inner := sandbox_build_argv(plan, args.command, profile)
-        defer delete(inner)
+        inner := sandbox_build_argv(plan, command, profile)
+        defer delete(inner) // elementos transferidos para `argv`
 
         // +1 pelo `setsid` — não +2: o slot extra virava um argumento VAZIO no
         // fim do argv, que o bwrap recebia como comando a mais. O `bwrap` de
         // mentira usou `$#` e mostrou 41 argumentos onde deveriam ser 40.
         argv = make([]string, len(inner) + 1, context.allocator)
-        argv[0] = "setsid"
+        argv[0] = strings.clone("setsid")
         copy(argv[1:], inner)
     } else {
         // Sem bwrap o comando ainda pode ter teto: `prlimit` não precisa de
@@ -104,17 +104,21 @@ run_shell_command_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.To
         if len(limits_argv) > 0 {
             n := len(limits_argv)
             argv = make([]string, n + 4, context.allocator)
-            copy(argv, limits_argv)
-            argv[n + 0] = "setsid"
-            argv[n + 1] = "bash"
-            argv[n + 2] = "-c"
-            argv[n + 3] = args.command
-            defer delete(limits_argv)
+            copy(argv, limits_argv) // elementos transferidos para `argv`
+            argv[n + 0] = strings.clone("setsid")
+            argv[n + 1] = strings.clone("bash")
+            argv[n + 2] = strings.clone("-c")
+            argv[n + 3] = strings.clone(command)
+            defer delete(limits_argv) // só o array; elementos são do `argv`
         } else {
-            argv = []string{"setsid", "bash", "-c", args.command}
+            argv = make([]string, 4, context.allocator)
+            argv[0] = strings.clone("setsid")
+            argv[1] = strings.clone("bash")
+            argv[2] = strings.clone("-c")
+            argv[3] = strings.clone(command)
         }
     }
-    defer if (plan.mode != .Off && plan.available) || len(argv) > 4 do delete(argv)
+    defer agnt_util.strings_slice_destroy(argv)
 
     desc := os.Process_Desc {
         command     = argv,
@@ -221,16 +225,13 @@ make_execution_tools :: proc(workspace_path := "", state_root := "") -> [dynamic
     return tools
 }
 
-// Libera o `data` compartilhado do `run_shell_command`. Chamar depois de
-// `delete(tools)`; quem usa as tools para o processo inteiro (`main.odin`) não
-// precisa, quem cria por chamada (`delegation.odin`) precisa.
-destroy_execution_tools :: proc(tools: [dynamic]agnt_ports.Tool) {
-    if len(tools) > 0 && tools[0].data != nil {
-        data := cast(^Workspace_Tool_Data)tools[0].data
-        delete(data.workspace_path)
-        delete(data.state_root)
-        if len(data.sandbox.bwrap) > 0 do delete(data.sandbox.bwrap)
-        if len(data.sandbox.reason) > 0 do delete(data.sandbox.reason)
-        free(data)
+// O destrutor é dono do `data` compartilhado e do array. O chamador registra
+// UM defer; `delete(tools)` separado libera o array antes e causa uso após free.
+destroy_execution_tools :: proc(tools: ^[dynamic]agnt_ports.Tool) {
+    if tools == nil do return
+    if len(tools^) > 0 {
+        workspace_tool_data_destroy(cast(^Workspace_Tool_Data)tools[0].data)
     }
+    delete(tools^)
+    tools^ = nil
 }
