@@ -68,9 +68,13 @@ web_fetch_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_Resul
         return {false, "", strings.clone("URL inválida: use http:// ou https://")}
     }
     local := host_is_local(parsed.host)
+    allowed_by_env := net_env_allows(parsed.host)
     agnt_util.url_destroy(&parsed)
     if local {
         return {false, "", strings.clone("URL local/privada não permitida (SSRF)")}
+    }
+    if !allowed_by_env {
+        return {false, "", strings.clone("Host não permitido pela AGNT_NET_ALLOW")}
     }
 
     fmt.printf("[Tool] Fetching URL: %s\n", url)
@@ -164,6 +168,9 @@ web_search_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_Resu
         return {false, "", strings.clone("Query inválida")}
     }
     query := agnt_util.args_string(&args, "query")
+    if !net_env_allows("duckduckgo.com") {
+        return {false, "", strings.clone("Busca bloqueada pela AGNT_NET_ALLOW")}
+    }
 
     fmt.printf("[Tool] Searching: %s\n", query)
 

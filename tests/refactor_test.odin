@@ -179,3 +179,29 @@ test_trim_history_keeps_history_valid :: proc(t: ^testing.T) {
     // E o rabo continua inteiro (o trim corta o começo, não o fim).
     testing.expect_value(t, session.messages[len(session.messages)-1].role, agnt_types.Role.Tool)
 }
+
+@(test)
+test_context_session_preserves_full_history_and_starts_on_user :: proc(t: ^testing.T) {
+    // Regressão do "acordar sem lembrar": a visão do provider pode ser
+    // limitada, mas não pode podar a sessão persistida nem começar no meio de
+    // um turno de tool.
+    session := agnt_types.Session {
+        id       = strings.clone("s"),
+        messages = make([dynamic]agnt_types.Message),
+        metadata = make(map[string]string),
+    }
+    defer agnt_core.session_destroy(&session)
+
+    append(&session.messages, msg_user("tarefa original"))
+    append(&session.messages, msg_assistant("", {fake_call("c1")}))
+    append(&session.messages, msg_tool("c1", "resultado"))
+    append(&session.messages, msg_user("continue"))
+
+    view := agnt_core.context_session(&session, 3)
+    defer delete(view.messages)
+
+    testing.expect_value(t, len(session.messages), 4)
+    testing.expect_value(t, len(view.messages), 4)
+    testing.expect_value(t, view.messages[0].role, agnt_types.Role.User)
+    testing.expect_value(t, view.messages[0].content, "tarefa original")
+}

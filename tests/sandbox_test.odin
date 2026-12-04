@@ -105,6 +105,8 @@ test_sandbox_argv_corta_rede_por_padrao :: proc(t: ^testing.T) {
 		"sem --die-with-parent um sleep sobrevive ao systemctl stop")
 	testing.expect(t, contains(argv, "--new-session"),
 		"sem --new-session o TIOCSTI injeta comandos no pai")
+	testing.expect(t, contains(argv, "--clearenv"),
+		"sem --clearenv o sandbox herda SSH_CONNECTION e o ambiente do operador")
 }
 
 @(test)

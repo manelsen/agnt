@@ -343,6 +343,22 @@ schedule_channel_send :: proc(self: rawptr, msg: agnt_types.Message) -> bool {
     return true
 }
 
+schedule_channel_progress :: proc(self: rawptr, update: agnt_ports.Tool_Progress) -> bool {
+    s := cast(^Schedule_Channel)self
+    if s.have_fallback && s.fallback.progress != nil {
+        return s.fallback.progress(s.fallback.data, update)
+    }
+    return false
+}
+
+schedule_channel_set_progress :: proc(self: rawptr, enabled: bool) -> bool {
+    s := cast(^Schedule_Channel)self
+    if s.have_fallback && s.fallback.set_progress != nil {
+        return s.fallback.set_progress(s.fallback.data, enabled)
+    }
+    return false
+}
+
 schedule_channel_is_closed :: proc(self: rawptr) -> bool {
     s := cast(^Schedule_Channel)self
     if stop_requested() do return true
@@ -377,6 +393,8 @@ make_schedule_channel :: proc(
         send = schedule_channel_send,
         poll = schedule_channel_poll,
         is_closed = schedule_channel_is_closed,
+        progress = schedule_channel_progress,
+        set_progress = schedule_channel_set_progress,
     }
 }
 

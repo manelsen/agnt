@@ -17,6 +17,7 @@ import "core:sync"
 import "core:testing"
 import "core:thread"
 import "core:os"
+import "core:path/filepath"
 import "core:strings"
 import "core:time"
 
@@ -661,9 +662,13 @@ test_schedule_destroy_durante_poll :: proc(t: ^testing.T) {
 // exercitar também o caminho de erro.
 
 Telegram_Mock :: struct {
-	listener: net.TCP_Socket,
-	port:     int,
-	requests: int,
+	listener:      net.TCP_Socket,
+	port:          int,
+	requests:      int,
+	two_updates:   bool,
+	split_burst:   bool,
+	file_document: bool,
+	file_path:     string,
 }
 
 telegram_mock_loop :: proc(m: ^Telegram_Mock) {
@@ -690,13 +695,35 @@ telegram_mock_handle :: proc(m: ^Telegram_Mock, sock: net.TCP_Socket, index: int
 	status := "200 OK"
 	body: string
 	switch {
+	case m.split_burst && strings.contains(request, "getUpdates"):
+		// Colagem longa que o cliente dividiu: cada parte chega num
+		// getUpdates diferente, e só depois a fila fica vazia.
+		switch index {
+		case 0: body = `{"ok":true,"result":[{"update_id":1,"message":{"message_id":7,"from":{"id":42},"chat":{"id":99},"text":"parte um"}}]}`
+		case 1: body = `{"ok":true,"result":[{"update_id":2,"message":{"message_id":8,"from":{"id":42},"chat":{"id":99},"text":"parte dois"}}]}`
+		case 2: body = `{"ok":true,"result":[{"update_id":3,"message":{"message_id":9,"from":{"id":42},"chat":{"id":99},"text":"parte três"}}]}`
+		case:   body = `{"ok":true,"result":[]}`
+		}
 	case strings.contains(request, "sendMessage"):
 		body = `{"ok":true,"description":"","result":{"message_id":8,"text":"resposta"}}`
-	case index >= 2:
+	case strings.contains(request, "getFile"):
+		body = fmt.aprintf(`{{"ok":true,"result":{{"file_id":"f1","file_path":"%s","file_size":4}}}}`, m.file_path)
+	case m.file_document && index == 0:
+		body = `{"ok":true,"result":[{"update_id":1,"message":{"message_id":7,"from":{"id":42},"chat":{"id":99},"document":{"file_id":"f1","file_name":"nota.txt","mime_type":"text/plain","file_size":4}}}]}`
+	case (m.file_document && index == 2) || (!m.file_document && index == 1):
+		// Janela de coalescência: nenhuma mensagem nova.
+		body = `{"ok":true,"result":[]}`
+	case index >= 3:
 		status = "500 Internal Server Error"
 		body = `{"ok":false,"description":"falha simulada do Telegram"}`
 	case:
-		body = `{"ok":true,"result":[{"update_id":1,"message":{"message_id":7,"from":{"id":42},"chat":{"id":99},"text":"oi do telegram"}}]}`
+		if m.two_updates {
+			body = `{"ok":true,"result":[` +
+				`{"update_id":1,"message":{"message_id":7,"from":{"id":42},"chat":{"id":99},"text":"primeira"}},` +
+				`{"update_id":2,"message":{"message_id":8,"from":{"id":42},"chat":{"id":99},"text":"segunda"}}]}`
+		} else {
+			body = `{"ok":true,"result":[{"update_id":1,"message":{"message_id":7,"from":{"id":42},"chat":{"id":99},"text":"oi do telegram"}}]}`
+		}
 	}
 
 	reply := fmt.tprintf(
@@ -711,7 +738,7 @@ telegram_mock_handle :: proc(m: ^Telegram_Mock, sock: net.TCP_Socket, index: int
 	}
 }
 
-telegram_mock_start :: proc(t: ^testing.T) -> (^Telegram_Mock, ^thread.Thread) {
+telegram_mock_start :: proc(t: ^testing.T, requests: int = 4, two_updates: bool = false) -> (^Telegram_Mock, ^thread.Thread) {
 	ep, parsed := net.parse_endpoint("127.0.0.1:0")
 	if !parsed {
 		testing.expect(t, false, "endpoint inválido")
@@ -727,7 +754,8 @@ telegram_mock_start :: proc(t: ^testing.T) -> (^Telegram_Mock, ^thread.Thread) {
 	m := new(Telegram_Mock)
 	m.listener = listener
 	m.port = bound.port
-	m.requests = 3
+	m.requests = requests
+	m.two_updates = two_updates
 
 	th := thread.create_and_start_with_poly_data(m, telegram_mock_loop)
 	return m, th
@@ -771,6 +799,7 @@ test_telegram_response_destroy :: proc(t: ^testing.T) {
 	telegram := cast(^channels.Telegram_Channel)ch.data
 	defer {
 		delete(telegram.state_path)
+		delete(telegram.workspace_path)
 		free(ch.data)
 	}
 
@@ -809,4 +838,153 @@ test_telegram_response_destroy :: proc(t: ^testing.T) {
 
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
 	testing.expect_value(t, len(track.allocation_map), 0)
+}
+
+
+@(test)
+test_telegram_coalesces_burst :: proc(t: ^testing.T) {
+	root := make_temp_root(t, "telegram-batch")
+	defer { os.remove_all(root); delete(root) }
+
+	mock, th := telegram_mock_start(t, 2, true)
+	if mock == nil do return
+	defer telegram_mock_stop(mock, th)
+
+	api := fmt.aprintf("http://127.0.0.1:%d/bot", mock.port)
+	defer delete(api)
+
+	old_home, had_home := os.lookup_env("HOME", context.allocator)
+	os.set_env("HOME", root)
+	ch := channels.make_telegram_channel("TOKEN", api)
+	if had_home {
+		os.set_env("HOME", old_home)
+		delete(old_home)
+	} else {
+		os.unset_env("HOME")
+	}
+	telegram := cast(^channels.Telegram_Channel)ch.data
+	defer {
+		delete(telegram.state_path)
+		delete(telegram.workspace_path)
+		free(ch.data)
+	}
+
+	msg, ok := ch.poll(ch.data)
+	testing.expect(t, ok)
+	testing.expect_value(t, msg.content, "primeira\nsegunda")
+	agnt_types.message_destroy(&msg)
+	testing.expect_value(t, telegram.offset, 3)
+}
+
+
+@(test)
+test_telegram_coalesces_split_paste :: proc(t: ^testing.T) {
+	root := make_temp_root(t, "telegram-split")
+	defer { os.remove_all(root); delete(root) }
+
+	mock, th := telegram_mock_start(t, 4)
+	if mock == nil do return
+	mock.split_burst = true
+	defer telegram_mock_stop(mock, th)
+
+	api := fmt.aprintf("http://127.0.0.1:%d/bot", mock.port)
+	defer delete(api)
+
+	old_home, had_home := os.lookup_env("HOME", context.allocator)
+	os.set_env("HOME", root)
+	ch := channels.make_telegram_channel("TOKEN", api)
+	if had_home {
+		os.set_env("HOME", old_home)
+		delete(old_home)
+	} else {
+		os.unset_env("HOME")
+	}
+	telegram := cast(^channels.Telegram_Channel)ch.data
+	defer {
+		delete(telegram.state_path)
+		delete(telegram.workspace_path)
+		free(ch.data)
+	}
+
+	// A janela se renova a cada parte nova: as três viram um único turno.
+	msg, ok := ch.poll(ch.data)
+	testing.expect(t, ok)
+	testing.expect_value(t, msg.content, "parte um\nparte dois\nparte três")
+	agnt_types.message_destroy(&msg)
+	testing.expect_value(t, telegram.offset, 4)
+}
+
+@(test)
+test_telegram_coalesce_wait :: proc(t: ^testing.T) {
+	// Parte curta: espera curta. Parte no tamanho de corte do cliente
+	// (4096): quase certamente há continuação, espera mais.
+	short := channels.telegram_coalesce_wait(200)
+	long := channels.telegram_coalesce_wait(4096)
+	testing.expect(t, short >= 1)
+	testing.expect(t, long > short)
+}
+
+@(test)
+test_telegram_downloads_document :: proc(t: ^testing.T) {
+	root := make_temp_root(t, "telegram-file")
+	defer { os.remove_all(root); delete(root) }
+
+	source_path, _ := filepath.join({root, "nota.txt"}, context.allocator)
+	defer delete(source_path)
+	_ = os.write_entire_file(source_path, "nota")
+
+	mock, th := telegram_mock_start(t, 3, false)
+	if mock == nil do return
+	mock.file_document = true
+	mock.file_path = source_path
+	defer telegram_mock_stop(mock, th)
+
+	api := fmt.aprintf("http://127.0.0.1:%d/bot", mock.port)
+	defer delete(api)
+
+	old_home, had_home := os.lookup_env("HOME", context.allocator)
+	os.set_env("HOME", root)
+	ch := channels.make_telegram_channel("TOKEN", api)
+	if had_home {
+		os.set_env("HOME", old_home)
+		delete(old_home)
+	} else {
+		os.unset_env("HOME")
+	}
+	telegram := cast(^channels.Telegram_Channel)ch.data
+	defer {
+		delete(telegram.state_path)
+		delete(telegram.workspace_path)
+		free(ch.data)
+	}
+
+	msg, ok := ch.poll(ch.data)
+	testing.expect(t, ok)
+	testing.expect(t, strings.contains(msg.content, "[Arquivo recebido]"))
+	testing.expect(t, strings.contains(msg.content, "nome: nota.txt"))
+	testing.expect(t, strings.contains(msg.content, "caminho: downloads/telegram/"))
+
+	downloads, _ := filepath.join({root, ".agnt/workspace/downloads/telegram"}, context.allocator)
+	defer delete(downloads)
+	handle, open_err := os.open(downloads)
+	testing.expect(t, open_err == nil, "diretório de downloads deveria existir")
+	if open_err == nil {
+		defer os.close(handle)
+		infos, read_err := os.read_dir(handle, -1, context.allocator)
+		testing.expect(t, read_err == nil)
+		testing.expect_value(t, len(infos), 1)
+		if len(infos) == 1 {
+			saved, _ := filepath.join({downloads, infos[0].name}, context.allocator)
+			defer delete(saved)
+			data, read_file_err := os.read_entire_file(saved, context.allocator)
+			testing.expect(t, read_file_err == nil)
+			if read_file_err == nil {
+				testing.expect_value(t, string(data), "nota")
+				delete(data)
+			}
+		}
+		for info in infos do os.file_info_delete(info, context.allocator)
+		delete(infos)
+	}
+	agnt_types.message_destroy(&msg)
 }
