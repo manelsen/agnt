@@ -34,10 +34,10 @@ MAX_TOOL_OUTPUT :: 32 * 1024
 
 // Teto de saída de um TURNO inteiro. Um turno pode ter até
 // MAX_TOOL_ITERATIONS rounds de MAX_PARALLEL_TOOLS tools cada; sem teto
-// agregado, o histórico chegaria a 12 * 4 * 32 KiB = 1,5 MiB (~384k tokens)
-// ANTES de qualquer poda — `trim_history` só roda uma vez por mensagem do
-// usuário, não durante o turno. Medido: 8 shells de 32 KiB num round somavam
-// 256 KiB; 12 rounds, 3,0 MiB.
+// agregado, o histórico chegaria a MAX_TOOL_ITERATIONS * 4 * 32 KiB (30
+// rounds: ~3,6 MiB) ANTES de qualquer poda — `trim_history` só roda uma vez
+// por mensagem do usuário, não durante o turno. O orçamento abaixo é o que
+// impede esse crescimento; o teto de 30 rounds não é um teto de memória.
 //
 // 256 KiB = 8 * MAX_TOOL_OUTPUT: uma tool sozinha continua com seus 32 KiB
 // inteiros; o orçamento só aperta quando o turno acumula.

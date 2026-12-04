@@ -51,7 +51,42 @@ MEMORY_DIRECTIVE: string : "DIRETRIZ DE MEMÓRIA: Seja proativo. Sempre que apre
 // Quantos ciclos de tool call um único turno pode dar. Sem teto, um modelo que
 // insiste em chamar ferramenta nunca devolve resposta final e o turno gira para
 // sempre — o usuário fica sem retorno e o processo queima CPU e tokens.
-MAX_TOOL_ITERATIONS :: 12
+//
+// 30 é o teto de ciclos (rodadas), não de tool calls individuais: uma rodada
+// pode executar várias tools em paralelo. O progresso no Telegram mostra o
+// trabalho enquanto ele acontece; o prazo do turno continua sendo a outra
+// barreira.
+MAX_TOOL_ITERATIONS :: 30
+
+// Resumo de uma tool para o progresso. Não expõe argumentos nem saída: apenas
+// o nome, o resultado e o tamanho. O detalhe fica no `session.json`.
+progress_line :: proc(outcome: ^Tool_Outcome) -> agnt_ports.Tool_Progress_Line {
+    line := agnt_ports.Tool_Progress_Line {
+        tool = outcome.call.function.name,
+    }
+    if !outcome.found {
+        line.success = false
+        line.summary = "não encontrada"
+        return line
+    }
+    n := len(outcome.result.output) if outcome.result.success else len(outcome.result.error)
+    line.success = outcome.result.success
+    line.summary = outcome.result.success ? fmt.aprintf("ok · %d B", n, allocator = context.temp_allocator) : fmt.aprintf("falhou · %d B", n, allocator = context.temp_allocator)
+    return line
+}
+
+// Emite o progresso sem acoplar o agente ao Telegram. Canais sem callback
+// (CLI, testes antigos) simplesmente ignoram.
+emit_progress :: proc(a: ^Agent, lines: []agnt_ports.Tool_Progress_Line, round, total: int, done: bool) {
+    if a.channel.progress == nil || total == 0 do return
+    _ = a.channel.progress(a.channel.data, agnt_ports.Tool_Progress {
+        round = round,
+        max_rounds = MAX_TOOL_ITERATIONS,
+        total = total,
+        lines = lines,
+        done = done,
+    })
+}
 
 // Descarta as mensagens mais antigas quando o histórico cresce demais,
 // evitando estourar a janela de contexto do modelo em sessões longas.
@@ -85,6 +120,34 @@ trim_history :: proc(a: ^Agent) {
     remaining := len(msgs) - cut
     copy(msgs[:remaining], msgs[cut:])
     resize(&a.session.messages, remaining)
+}
+
+// Visão do histórico enviada ao provider. O `session.json` guarda a conversa
+// inteira; podar o arquivo destruía a continuidade ("acordar sem lembrar o que
+// estava fazendo"). A visão é uma cópia rasa da cauda, sempre começando numa
+// mensagem de usuário para não mandar `assistant(tool_calls)` sem resultados.
+//
+// As mensagens são emprestadas; o array vive no temp allocator do turno.
+context_session :: proc(s: ^agnt_types.Session, max_messages: int) -> agnt_types.Session {
+    view := s^
+    view.messages = make([dynamic]agnt_types.Message, context.temp_allocator)
+    if len(s.messages) == 0 do return view
+
+    start := 0
+    if len(s.messages) > max_messages {
+        start = len(s.messages) - max_messages
+        for start > 0 && s.messages[start].role != .User {
+            start -= 1
+        }
+        // Sem fronteira de usuário: é mais seguro mandar tudo do que começar
+        // no meio de um turno de tools.
+        if s.messages[start].role != .User do start = 0
+    }
+
+    for i in start ..< len(s.messages) {
+        append(&view.messages, s.messages[i])
+    }
+    return view
 }
 
 // Monta o bloco de "contexto relevante" da memória no alocador temporário do
@@ -174,6 +237,7 @@ agent_run_turn :: proc(a: ^Agent, msg: agnt_types.Message) -> (should_exit: bool
                       "  /help      - mostra esta ajuda\n" +
                       "  /bootstrap - reativa o modo de configuração de identidade\n" +
                       "  /memory    - lista o que está na memória SQLite\n" +
+                      "  /progress on|off - mostra as tool calls no Telegram\n" +
                       "  /exit      - encerra o agente\n" +
                       "Qualquer outra coisa é enviada ao modelo."),
             timestamp = time.now(),
@@ -192,6 +256,49 @@ agent_run_turn :: proc(a: ^Agent, msg: agnt_types.Message) -> (should_exit: bool
             content = dump,
             timestamp = time.now(),
             tool_calls = make([dynamic]agnt_types.Tool_Call, context.temp_allocator),
+        }
+        a.channel.send(a.channel.data, notice)
+        agnt_types.message_destroy(&notice)
+        return false
+    }
+
+    // Progresso das tool calls (Telegram). O canal CLI não implementa;
+    // nesse caso o comando apenas informa que não há suporte.
+    if strings.has_prefix(trimmed, "/progress") {
+        arg := strings.trim_space(trimmed[len("/progress"):])
+        enabled := false
+        valid := true
+        switch arg {
+        case "on", "1", "true":
+            enabled = true
+        case "off", "0", "false":
+            enabled = false
+        case:
+            valid = false
+        }
+
+        notice: agnt_types.Message
+        if !valid {
+            notice = agnt_types.Message {
+                role = .Assistant,
+                content = strings.clone("Use /progress on ou /progress off."),
+                timestamp = time.now(),
+                tool_calls = make([dynamic]agnt_types.Tool_Call, context.temp_allocator),
+            }
+        } else if a.channel.set_progress == nil || !a.channel.set_progress(a.channel.data, enabled) {
+            notice = agnt_types.Message {
+                role = .Assistant,
+                content = strings.clone("Este canal não suporta progresso de tools."),
+                timestamp = time.now(),
+                tool_calls = make([dynamic]agnt_types.Tool_Call, context.temp_allocator),
+            }
+        } else {
+            notice = agnt_types.Message {
+                role = .Assistant,
+                content = strings.clone(enabled ? "Progresso de tools ligado." : "Progresso de tools desligado."),
+                timestamp = time.now(),
+                tool_calls = make([dynamic]agnt_types.Tool_Call, context.temp_allocator),
+            }
         }
         a.channel.send(a.channel.data, notice)
         agnt_types.message_destroy(&notice)
@@ -217,16 +324,14 @@ agent_run_turn :: proc(a: ^Agent, msg: agnt_types.Message) -> (should_exit: bool
         dbg("[Debug Agent] Adicionando msg à sessão...")
         append(&a.session.messages, owned_msg)
         msg_owned = false
-        when #config(DEBUG_MEM, false) {
-            fmt.printf("[DBG mem] antes do trim: %d msgs, RSS? (build debug)\n", len(a.session.messages))
-        }
-        trim_history(a)
-        when #config(DEBUG_MEM, false) {
-            fmt.printf("[DBG mem] depois do trim: %d msgs\n", len(a.session.messages))
-        }
+        // O histórico persistido não é podado. A visão limitada fica só na
+        // chamada do provider (`context_session`), preservando a continuidade
+        // entre turnos e no session.json.
 
         // Loop de processamento (incluindo possíveis chamadas de ferramentas)
         tool_rounds := 0
+        progress_lines := make([dynamic]agnt_ports.Tool_Progress_Line, context.temp_allocator)
+        progress_total := 0
         clock := turn_clock_begin(a.turn_deadline)
         for {
             // 1. Prepara mensagens de sistema temporárias na arena do turno
@@ -317,7 +422,8 @@ agent_run_turn :: proc(a: ^Agent, msg: agnt_types.Message) -> (should_exit: bool
             // 3. Solicita resposta do LLM
             dbg("[Debug Agent] Chamando complete do provider...")
             if a.provider.status_hint != nil do a.provider.status_hint(a.provider.data)
-            reply, success := a.provider.complete(a.provider.data, a.session, a.tools[:], extra_system[:])
+            context_view := context_session(a.session, MAX_HISTORY_MESSAGES)
+            reply, success := a.provider.complete(a.provider.data, &context_view, a.tools[:], extra_system[:])
             dbg(fmt.tprintf("[Debug Agent] Complete retornado. Success: %v", success))
 
             // Enquanto não entrar na sessão, o `reply` é desta função. Um
@@ -385,6 +491,9 @@ agent_run_turn :: proc(a: ^Agent, msg: agnt_types.Message) -> (should_exit: bool
                 outcomes := run_tool_calls(reply.tool_calls[:], a.tools[:])
                 for i in 0..<len(outcomes) {
                     outcome := &outcomes[i]
+                    // Antes de qualquer destroy: o resumo lê só o nome e o
+                    // tamanho, mas o resultado ainda precisa estar válido.
+                    append(&progress_lines, progress_line(outcome))
 
                     if !outcome.found {
                         append(&a.session.messages, agnt_types.Message {
@@ -412,6 +521,12 @@ agent_run_turn :: proc(a: ^Agent, msg: agnt_types.Message) -> (should_exit: bool
                         tool_calls = make([dynamic]agnt_types.Tool_Call),
                     })
                 }
+                // Atualiza a janela de progresso depois de cada rodada. As
+                // linhas são emprestadas ao canal e morrem com o temp allocator
+                // do turno; o Telegram formata imediatamente.
+                progress_total += len(outcomes)
+                emit_progress(a, progress_lines[:], tool_rounds, progress_total, false)
+
                 delete(outcomes)
 
                 // Continua no loop para enviar os resultados de volta ao LLM
@@ -422,6 +537,7 @@ agent_run_turn :: proc(a: ^Agent, msg: agnt_types.Message) -> (should_exit: bool
             fmt.printf("[Core] Resposta gerada: %s\n", reply.content)
             append(&a.session.messages, reply)
             reply_owned = false
+            emit_progress(a, progress_lines[:], tool_rounds, progress_total, true)
             a.channel.send(a.channel.data, reply)
             break
         }

@@ -166,7 +166,7 @@ Workspace:    ~/.agnt/workspace`)
     if tg_ok {
         fmt.println("[Init] Usando Telegram Channel.")
         tg_api_base, tg_base_ok := config.get_env("TELEGRAM_API_BASE")
-        channel = channels.make_telegram_channel(telegram_token, tg_base_ok ? tg_api_base : "")
+        channel = channels.make_telegram_channel(telegram_token, tg_base_ok ? tg_api_base : "", config.get_workspace_path())
     } else {
         fmt.println("[Init] Usando CLI Channel.")
         channel = channels.make_cli_channel("Agnt> ")
@@ -223,6 +223,7 @@ if !model_ok {
     // Tools
     workspace_tools := tools.make_workspace_tools(workspace)
     web_tools := tools.make_web_tools(workspace)
+    net_tools := tools.make_net_tools(workspace, config.get_config_path())
     mem_tools := tools.make_memory_tools(persistent_mem)
     exec_tools := tools.make_execution_tools(workspace, config.get_state_root())
     delegate_tools := tools.make_delegation_tools(compat_base, compat_key, model, workspace, config.get_state_root())
@@ -232,6 +233,7 @@ if !model_ok {
     // de longa duração nunca libera o `data` das tools criadas uma vez no boot.
     defer tools.destroy_workspace_tools(&workspace_tools)
     defer tools.destroy_web_tools(&web_tools)
+    defer tools.destroy_net_tools(&net_tools)
     defer tools.destroy_memory_tools(&mem_tools)
     defer tools.destroy_execution_tools(&exec_tools)
     defer tools.destroy_delegation_tools(&delegate_tools)
@@ -250,6 +252,7 @@ if !model_ok {
     all_tools := make([dynamic]agnt_ports.Tool)
     for t in workspace_tools do append(&all_tools, t)
     for t in web_tools       do append(&all_tools, t)
+    for t in net_tools       do append(&all_tools, t)
     for t in mem_tools       do append(&all_tools, t)
     for t in exec_tools      do append(&all_tools, t)
     for t in delegate_tools  do append(&all_tools, t)
