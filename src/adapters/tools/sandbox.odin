@@ -240,6 +240,19 @@ sandbox_build_argv :: proc(
     }
     argv_push_clone(&argv, "--die-with-parent") // agente morre → sandbox morre
     argv_push_clone(&argv, "--new-session")     // TIOCSTI não injeta no pai
+    // `--unshare-all` isola rede/PID/mounts, mas NÃO limpa o ambiente. Sem
+    // `--clearenv`, o bwrap herda SSH_CONNECTION, SSH_TTY, PI_SESSION_FILE e
+    // outras variáveis do operador. Só o necessário é recolocado abaixo.
+    argv_push_clone(&argv, "--clearenv")
+    argv_push_clone(&argv, "--setenv")
+    argv_push_clone(&argv, "PATH")
+    argv_push_clone(&argv, "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin")
+    argv_push_clone(&argv, "--setenv")
+    argv_push_clone(&argv, "LANG")
+    argv_push_clone(&argv, "C.UTF-8")
+    argv_push_clone(&argv, "--setenv")
+    argv_push_clone(&argv, "TERM")
+    argv_push_clone(&argv, "xterm-256color")
     argv_push_clone(&argv, "--proc")
     argv_push_clone(&argv, "/proc")
     argv_push_clone(&argv, "--dev")

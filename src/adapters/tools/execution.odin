@@ -25,17 +25,6 @@ import "core:sys/linux"
 Shell_Timeout    :: 60 * time.Second
 Shell_Max_Output :: 256 * 1024   // o runner corta para 32 KB depois
 
-// Rede no shell é uma decisão do operador, não do modelo: um prompt
-// injetado não pode abrir o netns do host sozinho. `AGNT_SHELL_NETWORK=1`
-// habilita a propriedade `network` do schema.
-@(private)
-shell_network_allowed :: proc() -> bool {
-    raw, ok := os.lookup_env("AGNT_SHELL_NETWORK", context.temp_allocator)
-    if !ok do return false
-    v := strings.to_lower(strings.trim_space(raw), context.temp_allocator)
-    return v == "1" || v == "true" || v == "on" || v == "yes"
-}
-
 run_shell_command_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.Tool_Result {
     args := agnt_util.args_parse(args_json)
     defer agnt_util.args_destroy(&args)
@@ -47,11 +36,12 @@ run_shell_command_exec :: proc(self: rawptr, args_json: string) -> agnt_ports.To
         return {false, "", strings.clone("Comando vazio.")}
     }
     timeout_seconds := agnt_util.args_int(&args, "timeout_seconds")
-    network_requested := agnt_util.args_bool(&args, "network")
-    if network_requested && !shell_network_allowed() {
-        return {false, "", strings.clone("network=true desabilitado; defina AGNT_SHELL_NETWORK=1 no operador se a rede for intencional")}
+    // Nível 0: o shell nunca recebe rota para o host. Rede mediada é
+    // `run_net`; `AGNT_SHELL_NETWORK` não é mais um escape.
+    if agnt_util.args_bool(&args, "network") {
+        return {false, "", strings.clone("rede do shell desabilitada; use run_net para egresso mediado")}
     }
-    network := network_requested
+    network := false
 
     // O workspace vem no `data` do tool; nil em teste roda no cwd do agente.
     workspace := ""
@@ -230,9 +220,6 @@ make_execution_tools :: proc(workspace_path := "", state_root := "") -> [dynamic
     shell_data.state_root = strings.clone(state_root)
 
     parameters_json := `{"type": "object", "properties": {"command": {"type": "string", "description": "Comando bash a ser executado."}, "timeout_seconds": {"type": "integer", "description": "Teto de tempo em segundos (padrão 60)."}}, "required": ["command"]}`
-    if shell_network_allowed() {
-        parameters_json = `{"type": "object", "properties": {"command": {"type": "string", "description": "Comando bash a ser executado."}, "timeout_seconds": {"type": "integer", "description": "Teto de tempo em segundos (padrão 60)."}, "network": {"type": "boolean", "description": "Libera a rede do host dentro do sandbox (padrão false)."}}, "required": ["command"]}`
-    }
 
     append(&tools, agnt_ports.Tool{
         data = shell_data,

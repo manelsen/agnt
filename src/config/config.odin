@@ -585,3 +585,14 @@ get_env :: proc(key: string) -> (string, bool) {
     // 2. Fallback to OS env
     return os.lookup_env(key, context.allocator)
 }
+
+// Igual a `get_env`, mas sempre devolve uma cópia que o chamador pode liberar.
+// Use quando o valor for guardado além do escopo ou quando a origem (mapa ou
+// ambiente do processo) não importa. `get_env` devolve string emprestada do
+// mapa ou alocada pelo SO, sem como o chamador saber qual.
+get_env_clone :: proc(key: string, allocator := context.allocator) -> (string, bool) {
+    if val, ok := _env_map[key]; ok {
+        return strings.clone(val, allocator), true
+    }
+    return os.lookup_env(key, allocator)
+}

@@ -31,19 +31,13 @@ shell :: proc(command: string, timeout_seconds := 0) -> agnt_ports.Tool_Result {
 }
 
 @(test)
-test_shell_network_so_aparece_com_opt_in :: proc(t: ^testing.T) {
-	os.unset_env("AGNT_SHELL_NETWORK")
-	defer os.unset_env("AGNT_SHELL_NETWORK")
-	tools_sem := agnt_tools.make_execution_tools("/tmp", "/tmp")
-	defer agnt_tools.destroy_execution_tools(&tools_sem)
-	testing.expect(t, !strings.contains(tools_sem[0].parameters_json, `"network"`),
-		"modelo não pode ver network sem opt-in do operador")
-
+test_shell_network_never_exposed :: proc(t: ^testing.T) {
 	os.set_env("AGNT_SHELL_NETWORK", "1")
+	defer os.unset_env("AGNT_SHELL_NETWORK")
 	tools_com := agnt_tools.make_execution_tools("/tmp", "/tmp")
 	defer agnt_tools.destroy_execution_tools(&tools_com)
-	testing.expect(t, strings.contains(tools_com[0].parameters_json, `"network"`),
-		"opt-in precisa expor network no schema")
+	testing.expect(t, !strings.contains(tools_com[0].parameters_json, `"network"`),
+		"rede do shell não pode ser exposta; use run_net")
 }
 
 @(test)
@@ -52,7 +46,7 @@ test_shell_rejeita_network_sem_opt_in :: proc(t: ^testing.T) {
 	defer os.unset_env("AGNT_SHELL_NETWORK")
 	res := agnt_tools.run_shell_command_exec(nil, `{"command":"true","network":true}`)
 	testing.expect(t, !res.success)
-	testing.expect(t, strings.contains(res.error, "AGNT_SHELL_NETWORK"))
+	testing.expect(t, strings.contains(res.error, "run_net"))
 	agnt_ports.tool_result_destroy(&res)
 }
 
@@ -277,4 +271,39 @@ test_delegation_tools_destroy_unico :: proc(t: ^testing.T) {
 
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
 	testing.expect_value(t, len(track.bad_free_array), 0)
+}
+
+@(test)
+test_shell_nao_herda_ambiente_do_host :: proc(t: ^testing.T) {
+	dir := "/tmp/agnt_shell_env_test"
+	_ = os.make_directory(dir)
+	defer os.remove_all(dir)
+
+	os.set_env("SSH_CONNECTION", "203.0.113.10 12345 198.51.100.20 22")
+	os.set_env("PI_SESSION_FILE", "/tmp/sessao-do-operador.jsonl")
+	os.set_env("CLAUDECODE", "1")
+	defer {
+		os.unset_env("SSH_CONNECTION")
+		os.unset_env("PI_SESSION_FILE")
+		os.unset_env("CLAUDECODE")
+	}
+
+	// `shell()` roda com self=nil (sem sandbox). Este teste precisa do plano
+	// real do tool para provar o `--clearenv`.
+	tools := agnt_tools.make_execution_tools(dir, "")
+	defer agnt_tools.destroy_execution_tools(&tools)
+	data := cast(^agnt_tools.Workspace_Tool_Data)tools[0].data
+
+	res := agnt_tools.run_shell_command_exec(data, `{"command":"env | grep -E '^(SSH_CONNECTION|PI_SESSION_FILE|CLAUDECODE)=' || true"}`)
+	defer {
+		delete(res.output)
+		if len(res.error) > 0 do delete(res.error)
+	}
+	testing.expect(t, res.success, "o shell precisa executar para o teste medir o ambiente")
+	testing.expect(t, !strings.contains(res.output, "SSH_CONNECTION"),
+		"SSH_CONNECTION do operador não pode chegar ao shell")
+	testing.expect(t, !strings.contains(res.output, "PI_SESSION_FILE"),
+		"PI_SESSION_FILE do harness não pode chegar ao shell")
+	testing.expect(t, !strings.contains(res.output, "CLAUDECODE"),
+		"CLAUDECODE do harness não pode chegar ao shell")
 }
